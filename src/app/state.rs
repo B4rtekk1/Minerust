@@ -44,19 +44,6 @@ pub(super) fn depth_resolve_source(samples: u32) -> String {
     }
 }
 
-/// Hi-Z SSR shader source specialised for `samples` per pixel.
-pub(super) fn ssr_hiz_source(samples: u32) -> String {
-    let source = include_str!("../shaders/ssr_hiz.wgsl").replace(
-        "const SAMPLE_COUNT: i32 = 4;",
-        &format!("const SAMPLE_COUNT: i32 = {samples};"),
-    );
-    if samples > 1 {
-        source
-    } else {
-        source.replace("texture_depth_multisampled_2d", "texture_depth_2d")
-    }
-}
-
 /// Tracks block placement while RMB is held so repeat placement stays in one line.
 #[derive(Default)]
 pub struct BlockPlacementState {
@@ -374,6 +361,12 @@ pub struct State {
     pub render_pipeline: wgpu::RenderPipeline,
     /// Terrain pipeline for alpha-tested blocks (leaves, dead bushes).
     pub cutout_pipeline: wgpu::RenderPipeline,
+    /// Depth-only prepass of opaque terrain (no fragment shader).
+    pub terrain_depth_pipeline: wgpu::RenderPipeline,
+    /// Depth prepass of alpha-tested terrain (alpha test only).
+    pub terrain_depth_cutout_pipeline: wgpu::RenderPipeline,
+    /// Deferred sun-shadow mask traced between the prepass and shading.
+    pub shadow_mask: super::shadow_mask::ShadowMask,
     /// Legacy vertex-input pipeline used only by dynamic player models.
     pub player_model_pipeline: wgpu::RenderPipeline,
     /// Transparent water render pipeline (blended over opaque geometry).
@@ -388,11 +381,10 @@ pub struct State {
     pub crosshair_pipeline: wgpu::RenderPipeline,
     /// Full-screen composite pipeline that resolves MSAA and applies post-FX.
     pub composite_pipeline: wgpu::RenderPipeline,
-    /// Compute pipeline that resolves the MSAA depth buffer into Hi-Z seed
-    /// half-resolution Hi-Z base in one pass.
+    /// Compute pipeline that resolves the MSAA depth buffer in one pass into
+    /// the full-resolution nearest depth (`ssr_hiz`) and the half-resolution
+    /// Hi-Z seed.
     pub depth_resolve_pipeline: wgpu::ComputePipeline,
-    /// Full-resolution minimum-depth resolve pipeline used by water SSR.
-    pub ssr_hiz_resolve_pipeline: wgpu::ComputePipeline,
 
     // -------------------------------------------------------------------------
     // Static geometry buffers
@@ -441,8 +433,6 @@ pub struct State {
     pub menu_composite_bind_group: wgpu::BindGroup,
     /// Bind group for the depth-resolve compute pass.
     pub depth_resolve_bind_group: wgpu::BindGroup,
-    /// Bind group that resolves opaque depth into mip zero of the SSR pyramid.
-    pub ssr_hiz_resolve_bind_group: wgpu::BindGroup,
 
     // -------------------------------------------------------------------------
     // Render targets and textures
@@ -482,6 +472,11 @@ pub struct State {
     pub god_rays_size: [u32; 2],
     pub god_rays_pipeline: wgpu::ComputePipeline,
     pub god_rays_bind_group: wgpu::BindGroup,
+    /// Raw (jittered) march output, filtered into `god_rays_view`.
+    pub god_rays_raw_texture: wgpu::Texture,
+    pub god_rays_raw_view: wgpu::TextureView,
+    pub god_rays_denoise_pipeline: wgpu::ComputePipeline,
+    pub god_rays_denoise_bind_group: wgpu::BindGroup,
     /// Sampler used when reading SSR textures in the water and composite passes.
     pub ssr_sampler: wgpu::Sampler,
     /// The 16-layer `Texture2DArray` holding all block textures.
@@ -737,6 +732,8 @@ pub struct State {
     /// `1.0` when the camera eye is inside a water block; `0.0` otherwise.
     /// Passed to the composite shader to apply the underwater color tint.
     pub is_underwater: f32,
+    /// Time accumulated towards the next dynamic-water tick.
+    pub fluid_tick_accum: f32,
     /// Smoothed open-sky visibility at the camera position.
     pub sky_visibility: f32,
 
@@ -825,22 +822,6 @@ mod depth_resolve_tests {
     }
 
     #[test]
-    fn ssr_hiz_variants_validate_for_every_sample_count() {
-        for samples in [1, 2, 4] {
-            let source = super::ssr_hiz_source(samples);
-            let module = wgpu::naga::front::wgsl::parse_str(&source)
-                .unwrap_or_else(|e| panic!("{samples}x: {e:?}"));
-            wgpu::naga::valid::Validator::new(
-                wgpu::naga::valid::ValidationFlags::all(),
-                wgpu::naga::valid::Capabilities::all(),
-            )
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("{samples}x: {e:?}"));
-            assert!(source.contains(&format!("SAMPLE_COUNT: i32 = {samples};")));
-        }
-    }
-
-    #[test]
     fn water_shader_parses_and_validates() {
         let source = include_str!("../shaders/water.wgsl");
         let module = wgpu::naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{e:?}"));
@@ -866,8 +847,8 @@ mod depth_resolve_tests {
 
     #[test]
     fn god_rays_shader_parses_and_validates() {
-        let source = include_str!("../shaders/god_rays.wgsl");
-        let module = wgpu::naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{e:?}"));
+        let source = minerust::render::shadow_grid::god_rays_source();
+        let module = wgpu::naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{e:?}"));
         wgpu::naga::valid::Validator::new(
             wgpu::naga::valid::ValidationFlags::all(),
             wgpu::naga::valid::Capabilities::all(),

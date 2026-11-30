@@ -49,18 +49,22 @@ var<storage, read> shadow_grid: ShadowGrid;
 @group(0) @binding(4)
 var god_rays_out: texture_storage_2d<rgba16float, write>;
 
-const SHADOW_SLOT_WORDS: u32 = 2320u;
-const SHADOW_BIT_WORDS: u32 = 2048u;
-const SHADOW_COLUMN_WORDS: u32 = 8u;
-const SHADOW_COLUMNS: u32 = 256u;
+// `denoise` pass: raw march result in, filtered shafts out.
+@group(0) @binding(5)
+var rays_in: texture_2d<f32>;
+
+@group(0) @binding(6)
+var rays_out: texture_storage_2d<rgba16float, write>;
+
+// Same depth weighting as the composite upsample.
+const DENOISE_DEPTH_EXP2_SCALE: f32 = 34.617359;
+
 const SHADOW_TRACE_STEPS: i32 = 24;
 const SHADOW_TRACE_DISTANCE: f32 = 64.0;
-const SDF_DIM: i32 = 64;
-const SDF_OFFSET: u32 = 593920u;
-const SDF_HEADER_WORDS: u32 = 4u;
-const SDF_DISTANCE_OFFSET: u32 = SDF_OFFSET + SDF_HEADER_WORDS;
 
-const MARCH_STEPS: i32 = 16;
+// Few, jittered steps: the `denoise` pass below and the composite's
+// depth-aware upsample smooth the remaining noise.
+const MARCH_STEPS: i32 = 10;
 const MARCH_DISTANCE: f32 = 96.0;
 const SCATTERING: f32 = 0.02;
 const HG_G: f32 = 0.55;
@@ -77,121 +81,13 @@ fn interleaved_gradient_noise(pixel: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(pixel, vec2<f32>(0.06711056, 0.00583715))));
 }
 
-fn shadow_box_exit(p: vec3<f32>, origin: vec3<f32>, inv_dir: vec3<f32>, positive: vec3<bool>,
-                   moving: vec3<bool>, size: f32) -> f32 {
-    let bound = floor(p.xz / size) * size + select(vec2<f32>(0.0), vec2<f32>(size), positive.xz);
-    let t = select(vec2<f32>(1e30), (bound - origin.xz) * inv_dir.xz, moving.xz);
-    return min(t.x, t.y);
-}
-
-fn shadow_sdf_distance(p: vec3<f32>, sdf_valid: bool, sdf_origin: vec2<i32>) -> u32 {
-    if !sdf_valid {
-        return 0u;
-    }
-    let brick = vec3<i32>(floor(p / vec3<f32>(4.0)));
-    let local = brick.xz - sdf_origin;
-    if brick.y < 0 || brick.y >= SDF_DIM || any(local < vec2<i32>(0)) || any(local >= vec2<i32>(SDF_DIM)) {
-        return 0u;
-    }
-    let index = u32(local.x) + 64u * (u32(local.y) + 64u * u32(brick.y));
-    return shadow_bits[SDF_DISTANCE_OFFSET + index];
-}
-
-fn shadow_sdf_box_exit(origin: vec3<f32>, inv_dir: vec3<f32>, positive: vec3<bool>, moving: vec3<bool>,
-                       brick: vec3<i32>, radius: i32) -> f32 {
-    let radius_f = f32(radius);
-    let lower = (vec3<f32>(brick) - vec3<f32>(radius_f)) * 4.0;
-    let upper = (vec3<f32>(brick) + vec3<f32>(radius_f + 1.0)) * 4.0;
-    let bound = select(lower, upper, positive);
-    let hit = (bound - origin) * inv_dir;
-    let t = select(vec3<f32>(1e30), hit, moving);
-    return min(min(t.x, t.y), t.z);
-}
-
-fn shadow_run_hit(base: u32, y0: u32, y1: u32) -> bool {
-    var y = y0;
-    loop {
-        let word = y >> 5u;
-        let last = min(y1, word * 32u + 31u);
-        let count = (last & 31u) - (y & 31u) + 1u;
-        let mask = select((1u << count) - 1u, 0xffffffffu, count == 32u) << (y & 31u);
-        if (shadow_bits[base + word] & mask) != 0u {
-            return true;
-        }
-        if last >= y1 {
-            return false;
-        }
-        y = last + 1u;
-    }
-    return false;
-}
-
-// 1.0 when `pos` sees the light, 0.0 when a shadow-casting block is in the way.
-// Same hierarchical (chunk → 4×4 tile → column) traversal as terrain.wgsl.
+// 1.0 when `pos` sees the light, 0.0 when a shadow-casting block is in the
+// way: the brick tracer shared with terrain.wgsl (`trace_sun_steps`, appended
+// by `god_rays_source()` in shadow_grid.rs). Out of steps counts as lit, so
+// long grazing traces at a low sun do not turn into false shadows.
 fn light_visible(pos: vec3<f32>, light_dir: vec3<f32>, max_t: f32) -> f32 {
-    let origin = pos + light_dir * 0.04;
-    let positive = light_dir > vec3<f32>(0.0);
-    let moving = abs(light_dir) > vec3<f32>(1e-5);
-    let inv_dir = 1.0 / select(vec3<f32>(1.0), light_dir, moving);
-    let top = shadow_grid.params.z;
-    let sdf_valid = shadow_bits[SDF_OFFSET + 2u] != 0u;
-    let sdf_origin = vec2<i32>(bitcast<i32>(shadow_bits[SDF_OFFSET]), bitcast<i32>(shadow_bits[SDF_OFFSET + 1u]));
-    var t = 0.0;
-    var slot_index = -1;
-    var slot = vec4<i32>(0);
-    var slot_valid = false;
-
-    for (var i = 0; i < SHADOW_TRACE_STEPS; i++) {
-        let p = origin + light_dir * t;
-        if p.y >= top || t > max_t {
-            return 1.0;
-        }
-        let column = vec2<i32>(floor(p.xz));
-        let chunk = column >> vec2<u32>(4u);
-        let index = (chunk.x & 15) + (chunk.y & 15) * 16;
-        if index != slot_index {
-            slot_index = index;
-            slot = shadow_grid.slots[index];
-            slot_valid = slot.x == chunk.x && slot.y == chunk.y;
-        }
-        if !slot_valid {
-            return 1.0;
-        }
-        let sdf_distance = shadow_sdf_distance(p, sdf_valid, sdf_origin);
-        if sdf_distance > 0u {
-            let brick = vec3<i32>(floor(p / vec3<f32>(4.0)));
-            let radius = i32(sdf_distance) - 1;
-            t = max(t, shadow_sdf_box_exit(origin, inv_dir, positive, moving, brick, radius)) + 1e-3;
-            continue;
-        }
-        if p.y >= f32(slot.z) {
-            t = shadow_box_exit(p, origin, inv_dir, positive, moving, 16.0) + 1e-3;
-            continue;
-        }
-
-        let base = u32(index) * SHADOW_SLOT_WORDS;
-        let local = column & vec2<i32>(15);
-        let tile = u32((local.y >> 2u) * 4 + (local.x >> 2u));
-        if p.y >= f32(shadow_bits[base + SHADOW_BIT_WORDS + SHADOW_COLUMNS + tile]) {
-            t = shadow_box_exit(p, origin, inv_dir, positive, moving, 4.0) + 1e-3;
-            continue;
-        }
-
-        let column_id = u32(local.y * 16 + local.x);
-        let height = shadow_bits[base + SHADOW_BIT_WORDS + column_id] & 0xffffu;
-        let t_out = shadow_box_exit(p, origin, inv_dir, positive, moving, 1.0);
-        if p.y < f32(height) {
-            let y0 = u32(floor(max(p.y, 0.0)));
-            let y1 = max(min(u32(floor(origin.y + light_dir.y * (t_out - 1e-4))), height - 1u), y0);
-            if shadow_run_hit(base + column_id * SHADOW_COLUMN_WORDS, y0, y1) {
-                return 0.0;
-            }
-        }
-        t = t_out + 1e-3;
-    }
-    // Out of steps: long, grazing traces at a low sun would otherwise turn
-    // into false shadows across open terrain.
-    return 1.0;
+    // A normal of 4 × the light direction starts the ray 0.04 towards the light.
+    return trace_sun_steps(pos, light_dir * 4.0, light_dir, max_t, SHADOW_TRACE_STEPS);
 }
 
 fn world_from_ndc(ndc: vec2<f32>, depth: f32) -> vec3<f32> {
@@ -300,4 +196,33 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let rays = march(id.xy, out_size);
     textureStore(god_rays_out, vec2<i32>(id.xy), rays);
+}
+
+// 3×3 depth-aware blur at the god-rays resolution (1/16 of the pixels). It
+// removes the march jitter so the composite pass can upsample with a cheap
+// 2×2 bilateral filter instead of a wide 4×4 one at full resolution.
+@compute @workgroup_size(8, 8)
+fn denoise(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = vec2<i32>(textureDimensions(rays_in));
+    let pixel = vec2<i32>(id.xy);
+    if any(pixel >= size) {
+        return;
+    }
+    let center = textureLoad(rays_in, pixel, 0);
+    var sum = center.rgb * 4.0;
+    var weight_sum = 4.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            if x == 0 && y == 0 {
+                continue;
+            }
+            let tap = textureLoad(rays_in, clamp(pixel + vec2<i32>(x, y), vec2<i32>(0), size - vec2<i32>(1)), 0);
+            let spatial = select(1.0, 2.0, x == 0 || y == 0);
+            let depth_inv_scale = 1.0 / max(max(tap.a, center.a), 1.0);
+            let weight = spatial * exp2(-abs(tap.a - center.a) * depth_inv_scale * DENOISE_DEPTH_EXP2_SCALE);
+            sum += tap.rgb * weight;
+            weight_sum += weight;
+        }
+    }
+    textureStore(rays_out, pixel, vec4<f32>(sum / weight_sum, center.a));
 }

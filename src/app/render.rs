@@ -492,10 +492,118 @@ impl State {
             [self.config.width as f32, self.config.height as f32],
         );
 
-        // ── Opaque pass ───────────────────────────────────────────────────── //
-        // Renders: sky dome → terrain chunks → remote player models → sun/moon.
-        // Writes to the 4× MSAA color target which is resolved simultaneously
-        // into `ssr_color_view` (used by the water pass for reflections).
+        // ── Terrain depth prepass ─────────────────────────────────────────── //
+        // Depth only. The resolved depth lets the shadow mask trace one sun
+        // ray per visible pixel before any terrain is shaded, and the
+        // shading pass then runs with an `Equal` depth test (no overdraw).
+        {
+            let mut depth_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Terrain Depth Prepass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_texture,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                // The "opaque" GPU interval spans prepass, depth resolve,
+                // shadow mask and shading, i.e. all opaque terrain work.
+                timestamp_writes: timestamp_query_set.as_ref().map(|query_set| {
+                    wgpu::RenderPassTimestampWrites {
+                        query_set,
+                        beginning_of_pass_write_index: Some(2),
+                        end_of_pass_write_index: None,
+                    }
+                }),
+                ..Default::default()
+            });
+            depth_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+            depth_pass.set_bind_group(1, &self.terrain_quad_bind_group, &[]);
+            depth_pass.set_index_buffer(
+                self.indirect_manager.quad_index_buffer().slice(..),
+                wgpu::IndexFormat::Uint32,
+            );
+            self.draw_terrain_lists(
+                &mut depth_pass,
+                &self.terrain_depth_pipeline,
+                &self.terrain_depth_cutout_pipeline,
+            );
+        }
+
+        // ── Depth resolve + Hi-Z + shadow mask ────────────────────────────── //
+        // One pass reads every depth sample once and writes both the
+        // full-resolution nearest depth (shadow mask, god rays, water,
+        // composite) and the Hi-Z seed. Culling at the start of this frame
+        // read the previous pyramid; this one is consumed next frame.
+        if render_world_scene {
+            let mut depth_resolve_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Depth Resolve Compute Pass"),
+                timestamp_writes: timestamp_query_set.as_ref().map(|query_set| {
+                    wgpu::ComputePassTimestampWrites {
+                        query_set,
+                        beginning_of_pass_write_index: Some(4),
+                        end_of_pass_write_index: Some(5),
+                    }
+                }),
+            });
+            depth_resolve_pass.set_pipeline(&self.depth_resolve_pipeline);
+            depth_resolve_pass.set_bind_group(0, &self.depth_resolve_bind_group, &[]);
+            depth_resolve_pass.dispatch_workgroups(
+                self.hiz_size[0].div_ceil(16),
+                self.hiz_size[1].div_ceil(16),
+                1,
+            );
+            drop(depth_resolve_pass);
+
+            if self.occlusion_culling_enabled {
+                for i in 0..self.hiz_bind_groups.len() {
+                    let mut hiz_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("Hi-Z Generation Pass Level"),
+                        timestamp_writes: timestamp_query_set.as_ref().and_then(|query_set| {
+                            if i == 0 || i + 1 == self.hiz_bind_groups.len() {
+                                Some(wgpu::ComputePassTimestampWrites {
+                                    query_set,
+                                    beginning_of_pass_write_index: (i == 0).then_some(6),
+                                    end_of_pass_write_index: (i + 1 == self.hiz_bind_groups.len())
+                                        .then_some(7),
+                                })
+                            } else {
+                                None
+                            }
+                        }),
+                    });
+                    hiz_pass.set_pipeline(&self.hiz_pipeline);
+                    hiz_pass.set_bind_group(0, &self.hiz_bind_groups[i], &[]);
+                    let div = 1 << (i + 1);
+                    let mip_width = (self.hiz_size[0] / div).max(1);
+                    let mip_height = (self.hiz_size[1] / div).max(1);
+                    hiz_pass.dispatch_workgroups((mip_width + 15) / 16, (mip_height + 15) / 16, 1);
+                }
+                // A 1x1 base has no downsampling passes but still needs fresh
+                // timestamps; otherwise the HUD would reuse queries from old frames.
+                if self.hiz_bind_groups.is_empty() {
+                    write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 6, 7);
+                }
+                self.hiz_valid = true;
+            } else {
+                self.hiz_valid = false;
+                write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 6, 7);
+            }
+
+            self.shadow_mask.encode(&mut encoder);
+        } else {
+            self.hiz_valid = false;
+            write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 4, 5);
+            write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 6, 7);
+        }
+
+        // ── Opaque shading pass ───────────────────────────────────────────── //
+        // Renders: terrain (depth `Equal`, prepass depth) → remote player
+        // models → sky dome → sun/moon. Writes to the 4× MSAA color target
+        // which is resolved simultaneously into `ssr_color_view` (used by
+        // the water pass for reflections).
         {
             let mut opaque_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Opaque Pass"),
@@ -520,9 +628,9 @@ impl State {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.depth_texture,
                     depth_ops: Some(wgpu::Operations {
-                        // This is the only terrain rasterization. Its depth is
-                        // resolved into Hi-Z after the pass for next-frame culling.
-                        load: wgpu::LoadOp::Clear(1.0),
+                        // Terrain depth from the prepass; player models and
+                        // the sky still depth-test against it.
+                        load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
@@ -530,7 +638,7 @@ impl State {
                 timestamp_writes: timestamp_query_set.as_ref().map(|query_set| {
                     wgpu::RenderPassTimestampWrites {
                         query_set,
-                        beginning_of_pass_write_index: Some(2),
+                        beginning_of_pass_write_index: None,
                         end_of_pass_write_index: Some(3),
                     }
                 }),
@@ -540,40 +648,15 @@ impl State {
             // --- Terrain chunks (indirect) ---
             // The GPU cull pass emits one draw per visible subchunk face
             // direction (back-facing directions are skipped).
-            // Opaque blocks first (no `discard`, so early-Z works), then the
-            // alpha-tested leaves and dead bushes with their own pipeline.
             opaque_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
             opaque_pass.set_bind_group(1, &self.terrain_quad_bind_group, &[]);
+            opaque_pass.set_bind_group(2, self.shadow_mask.terrain_bind_group(), &[]);
             // Indexed: 4 pulled vertices per quad via a shared index pattern.
             opaque_pass.set_index_buffer(
                 self.indirect_manager.quad_index_buffer().slice(..),
                 wgpu::IndexFormat::Uint32,
             );
-            for (pipeline, commands, count, max_count) in [
-                (
-                    &self.render_pipeline,
-                    self.indirect_manager.draw_commands(),
-                    self.indirect_manager.visible_count_buffer(),
-                    self.indirect_manager.max_terrain_draws(),
-                ),
-                (
-                    &self.cutout_pipeline,
-                    self.indirect_manager.cutout_draw_commands(),
-                    self.indirect_manager.cutout_count_buffer(),
-                    self.indirect_manager.max_cutout_draws(),
-                ),
-            ] {
-                if max_count == 0 {
-                    continue;
-                }
-                opaque_pass.set_pipeline(pipeline);
-                if self.supports_indirect_count {
-                    opaque_pass.multi_draw_indexed_indirect_count(commands, 0, count, 0, max_count);
-                } else {
-                    // Unused entries were cleared to zero-index draws.
-                    opaque_pass.multi_draw_indexed_indirect(commands, 0, max_count);
-                }
-            }
+            self.draw_terrain_lists(&mut opaque_pass, &self.render_pipeline, &self.cutout_pipeline);
 
             // --- Remote player models ---
             // Drawn with the terrain pipeline so lighting and fog stay
@@ -616,23 +699,8 @@ impl State {
         self.copy_single_sample_color(&mut encoder, &self.ssr_color_view);
 
         if render_world_scene {
-            let mut ssr_resolve_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Scene Depth Resolve Pass"),
-                timestamp_writes: None,
-            });
-            ssr_resolve_pass.set_pipeline(&self.ssr_hiz_resolve_pipeline);
-            ssr_resolve_pass.set_bind_group(0, &self.ssr_hiz_resolve_bind_group, &[]);
-            ssr_resolve_pass.dispatch_workgroups(
-                self.ssr_hiz_size[0].div_ceil(16),
-                self.ssr_hiz_size[1].div_ceil(16),
-                1,
-            );
-            // Water reflections reuse this depth for visible hits and the
-            // god-rays pass reconstructs world positions from it.
-            drop(ssr_resolve_pass);
-
-            // Quarter-resolution ray-marched light shafts, upsampled and
-            // added by the composite pass.
+            // Quarter-resolution ray-marched light shafts, denoised at that
+            // resolution, then upsampled and added by the composite pass.
             let mut god_rays_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("God Rays Pass"),
                 timestamp_writes: None,
@@ -645,65 +713,18 @@ impl State {
                 1,
             );
             drop(god_rays_pass);
-        }
 
-        // ── Depth resolve + Hi-Z generation ───────────────────────────────── //
-        // The opaque pass above produced the depth buffer, eliminating the
-        // former terrain depth prepass. Culling at the start of this frame reads
-        // the previous pyramid; this freshly built pyramid is consumed next frame.
-        if render_world_scene && self.occlusion_culling_enabled {
-            let mut depth_resolve_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Depth Resolve Compute Pass"),
-                timestamp_writes: timestamp_query_set.as_ref().map(|query_set| {
-                    wgpu::ComputePassTimestampWrites {
-                        query_set,
-                        beginning_of_pass_write_index: Some(4),
-                        end_of_pass_write_index: Some(5),
-                    }
-                }),
+            let mut denoise_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("God Rays Denoise Pass"),
+                timestamp_writes: None,
             });
-            depth_resolve_pass.set_pipeline(&self.depth_resolve_pipeline);
-            depth_resolve_pass.set_bind_group(0, &self.depth_resolve_bind_group, &[]);
-            depth_resolve_pass.dispatch_workgroups(
-                self.hiz_size[0].div_ceil(16),
-                self.hiz_size[1].div_ceil(16),
+            denoise_pass.set_pipeline(&self.god_rays_denoise_pipeline);
+            denoise_pass.set_bind_group(0, &self.god_rays_denoise_bind_group, &[]);
+            denoise_pass.dispatch_workgroups(
+                self.god_rays_size[0].div_ceil(8),
+                self.god_rays_size[1].div_ceil(8),
                 1,
             );
-            drop(depth_resolve_pass);
-
-            for i in 0..self.hiz_bind_groups.len() {
-                let mut hiz_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("Hi-Z Generation Pass Level"),
-                    timestamp_writes: timestamp_query_set.as_ref().and_then(|query_set| {
-                        if i == 0 || i + 1 == self.hiz_bind_groups.len() {
-                            Some(wgpu::ComputePassTimestampWrites {
-                                query_set,
-                                beginning_of_pass_write_index: (i == 0).then_some(6),
-                                end_of_pass_write_index: (i + 1 == self.hiz_bind_groups.len())
-                                    .then_some(7),
-                            })
-                        } else {
-                            None
-                        }
-                    }),
-                });
-                hiz_pass.set_pipeline(&self.hiz_pipeline);
-                hiz_pass.set_bind_group(0, &self.hiz_bind_groups[i], &[]);
-                let div = 1 << (i + 1);
-                let mip_width = (self.hiz_size[0] / div).max(1);
-                let mip_height = (self.hiz_size[1] / div).max(1);
-                hiz_pass.dispatch_workgroups((mip_width + 15) / 16, (mip_height + 15) / 16, 1);
-            }
-            // A 1x1 base has no downsampling passes but still needs fresh
-            // timestamps; otherwise the HUD would reuse queries from old frames.
-            if self.hiz_bind_groups.is_empty() {
-                write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 6, 7);
-            }
-            self.hiz_valid = true;
-        } else {
-            self.hiz_valid = false;
-            write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 4, 5);
-            write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 6, 7);
         }
 
         // ── Transparent (water) pass ──────────────────────────────────────── //
@@ -1553,16 +1574,107 @@ impl State {
         {
             profiler.encode_resolve(&mut encoder, slot);
         }
+        // TEMP-CAPTURE-BEGIN
+        let capture = {
+            use std::sync::Mutex;
+            static PLAN: Mutex<Option<(Instant, Vec<f32>, usize)>> = Mutex::new(None);
+            let mut plan = PLAN.lock().unwrap();
+            if plan.is_none() {
+                let times: Vec<f32> = std::env::var("MINERUST_CAPTURE").unwrap_or_default()
+                    .split(',').filter_map(|t| t.trim().parse().ok()).collect();
+                *plan = Some((Instant::now(), times, 0));
+            }
+            let (start, times, next) = plan.as_mut().unwrap();
+            if *next < times.len() && start.elapsed().as_secs_f32() >= times[*next] {
+                *next += 1;
+                let w = output.texture.width();
+                let h = output.texture.height();
+                let padded = (w * 4 + 255) / 256 * 256;
+                let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("capture"),
+                    size: (padded * h) as u64,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo { texture: &output.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(h) } },
+                    wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                );
+                Some((buffer, w, h, padded, *next))
+            } else {
+                None
+            }
+        };
+        // TEMP-CAPTURE-END
         self.queue.submit(std::iter::once(encoder.finish()));
         if let (Some(profiler), Some(slot)) =
             (&mut self.gpu_timestamp_profiler, timestamp_readback_slot)
         {
             profiler.request_readback(slot);
         }
+        // TEMP-CAPTURE-BEGIN
+        if let Some((buffer, w, h, padded, index)) = capture {
+            let (tx, rx) = std::sync::mpsc::channel();
+            buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+            let _ = self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(10)) });
+            if rx.recv().unwrap().is_ok() {
+                let data = buffer.slice(..).get_mapped_range().unwrap();
+                let bgra = matches!(output.texture.format(), wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+                let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+                for y in 0..h {
+                    let row = &data[(y * padded) as usize..(y * padded + w * 4) as usize];
+                    for px in row.chunks_exact(4) {
+                        if bgra { rgba.extend_from_slice(&[px[2], px[1], px[0], 255]); } else { rgba.extend_from_slice(&[px[0], px[1], px[2], 255]); }
+                    }
+                }
+                let dir = std::env::var("MINERUST_CAPTURE_DIR").unwrap_or_else(|_| ".".into());
+                let path = format!("{dir}/capture_{index}.png");
+                let _ = image::save_buffer(&path, &rgba, w, h, image::ColorType::Rgba8);
+                eprintln!("CAPTURED {path}");
+            }
+        }
+        // TEMP-CAPTURE-END
         self.queue.present(output);
         self.frame_profile.submit_ms = submit_start.elapsed().as_secs_f32() * 1000.0;
         self.frame_profile.render_ms = render_start.elapsed().as_secs_f32() * 1000.0;
         Ok(())
+    }
+
+    /// Draws the GPU-culled terrain lists: fully opaque blocks with
+    /// `opaque`, then alpha-tested ones with `cutout`. Bind groups and the
+    /// quad index buffer must already be set.
+    fn draw_terrain_lists(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        opaque: &wgpu::RenderPipeline,
+        cutout: &wgpu::RenderPipeline,
+    ) {
+        for (pipeline, commands, count, max_count) in [
+            (
+                opaque,
+                self.indirect_manager.draw_commands(),
+                self.indirect_manager.visible_count_buffer(),
+                self.indirect_manager.max_terrain_draws(),
+            ),
+            (
+                cutout,
+                self.indirect_manager.cutout_draw_commands(),
+                self.indirect_manager.cutout_count_buffer(),
+                self.indirect_manager.max_cutout_draws(),
+            ),
+        ] {
+            if max_count == 0 {
+                continue;
+            }
+            pass.set_pipeline(pipeline);
+            if self.supports_indirect_count {
+                pass.multi_draw_indexed_indirect_count(commands, 0, count, 0, max_count);
+            } else {
+                // Unused entries were cleared to zero-index draws.
+                pass.multi_draw_indexed_indirect(commands, 0, max_count);
+            }
+        }
     }
 
     /// Updates the main-menu labels and the optional server-address input.

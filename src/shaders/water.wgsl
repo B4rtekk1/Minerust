@@ -46,9 +46,12 @@ struct Uniforms {
 
 // ── Voxel reflections ─────────────────────────────────────────────────────── //
 // The sun-shadow occupancy grid (src/render/shadow_grid.rs) is shared with the
-// terrain shader. A ray reflected off water always climbs, so it is traced
-// with the same column walk + max-height pyramid as sun shadows: over open
-// water with nothing around, it leaves through the top in a few steps.
+// terrain shader. A ray reflected off water always climbs, and it is traced
+// with the same two-level brick DDA as sun shadows (`trace_sun_steps` in
+// terrain.wgsl): one cell word per 4×4×4 brick (empty: leap, full: hit at the
+// brick entry), and an incremental column walk inside partly filled bricks.
+// Unlike a shadow ray it needs the *first* hit: its distance, the face it
+// entered through and what the column looks like there.
 struct ShadowGrid {
     params: vec4<f32>,
     slots: array<vec4<i32>, 256>,
@@ -59,13 +62,14 @@ struct ShadowGrid {
 const GRID_SLOT_WORDS: u32 = 2320u;
 const GRID_BIT_WORDS: u32 = 2048u;
 const GRID_COLUMN_WORDS: u32 = 8u;
-const GRID_COLUMNS: u32 = 256u;
 const GRID_MAX_ITERATIONS: i32 = 128;
 const GRID_STEP_EPSILON: f32 = 1e-3;
 const SDF_DIM: i32 = 64;
 const SDF_OFFSET: u32 = 593920u;
 const SDF_HEADER_WORDS: u32 = 4u;
 const SDF_DISTANCE_OFFSET: u32 = SDF_OFFSET + SDF_HEADER_WORDS;
+const SDF_EMPTY_FLAG: u32 = 0x80000000u;
+const SDF_FULL_FLAG: u32 = 0x40000000u;
 
 struct ReflectionHit {
     found: bool,
@@ -77,31 +81,21 @@ struct ReflectionHit {
     layer: u32,
 };
 
-/// Ray parameter where the ray leaves the horizontal `size`-aligned square
-/// containing `p` (x), and the normal of the face it enters next (yzw).
-fn grid_box_exit(p: vec3<f32>, origin: vec3<f32>, inv_dir: vec3<f32>, positive: vec3<bool>,
-                 moving: vec3<bool>, size: f32) -> vec4<f32> {
-    let bound = floor(p.xz / size) * size + select(vec2<f32>(0.0), vec2<f32>(size), positive.xz);
-    let t = select(vec2<f32>(1e30), (bound - origin.xz) * inv_dir.xz, moving.xz);
-    if t.x < t.y {
-        return vec4<f32>(t.x, select(1.0, -1.0, positive.x), 0.0, 0.0);
-    }
-    return vec4<f32>(t.y, 0.0, 0.0, select(1.0, -1.0, positive.z));
-}
-
-fn grid_sdf_distance(p: vec3<f32>, sdf_valid: bool, sdf_origin: vec2<i32>) -> u32 {
+/// Cell word of a brick (see voxel_sdf.wgsl), or 0 where no field exists.
+fn grid_cell(brick: vec3<i32>, sdf_valid: bool, sdf_origin: vec2<i32>) -> u32 {
     if !sdf_valid {
         return 0u;
     }
-    let brick = vec3<i32>(floor(p / vec3<f32>(4.0)));
     let local = brick.xz - sdf_origin;
     if brick.y < 0 || brick.y >= SDF_DIM || any(local < vec2<i32>(0)) || any(local >= vec2<i32>(SDF_DIM)) {
         return 0u;
     }
-    let index = u32(local.x) + 64u * (u32(local.y) + 64u * u32(brick.y));
-    return shadow_bits[SDF_DISTANCE_OFFSET + index];
+    return shadow_bits[SDF_DISTANCE_OFFSET + u32(local.x) + 64u * (u32(local.y) + 64u * u32(brick.y))];
 }
 
+/// Ray parameter where the ray leaves the cube of bricks within Chebyshev
+/// distance `radius` of `brick` (x), and the normal of the face it enters
+/// next (yzw).
 fn grid_sdf_box_exit(origin: vec3<f32>, inv_dir: vec3<f32>, positive: vec3<bool>, moving: vec3<bool>,
                      brick: vec3<i32>, radius: i32) -> vec4<f32> {
     let radius_f = f32(radius);
@@ -126,28 +120,18 @@ fn grid_sdf_box_exit(origin: vec3<f32>, inv_dir: vec3<f32>, positive: vec3<bool>
     return vec4<f32>(exit_t, normal);
 }
 
-/// Lowest filled cell among `y0..=y1` of the column starting at word
-/// `base`, or 0xffffffff.
-fn grid_first_hit(base: u32, y0: u32, y1: u32) -> u32 {
-    var y = y0;
-    loop {
-        let word = y >> 5u;
-        let last = min(y1, word * 32u + 31u);
-        let count = (last & 31u) - (y & 31u) + 1u;
-        let mask = select((1u << count) - 1u, 0xffffffffu, count == 32u) << (y & 31u);
-        let bits = shadow_bits[base + word] & mask;
-        if bits != 0u {
-            return word * 32u + firstTrailingBit(bits);
-        }
-        if last >= y1 {
-            return 0xffffffffu;
-        }
-        y = last + 1u;
-    }
-    return 0xffffffffu;
+/// What a ray sees when it hits cell `hit_y` of a column: the top texture
+/// near the column's top, the wall texture further down.
+fn grid_hit_layer(slot_base: u32, column_id: u32, hit_y: u32) -> u32 {
+    let word = shadow_bits[slot_base + GRID_BIT_WORDS + column_id];
+    let near_top = hit_y + 2u >= (word & 0xffffu);
+    return select((word >> 24u) & 0xffu, (word >> 16u) & 0xffu, near_top);
 }
 
-/// Traces a climbing ray through the voxel grid.
+/// Traces a climbing ray through the voxel grid to its first hit: the same
+/// incremental 3-D brick DDA as sun shadows (`trace_sun_near` in
+/// terrain.wgsl), keeping track of the face each brick and column is
+/// entered through.
 fn trace_reflection(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> ReflectionHit {
     var result: ReflectionHit;
     result.found = false;
@@ -158,79 +142,134 @@ fn trace_reflection(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> Reflection
     let positive = dir > vec3<f32>(0.0);
     let moving = abs(dir) > vec3<f32>(1e-5);
     let inv_dir = 1.0 / select(vec3<f32>(1.0), dir, moving);
+    // Brick DDA: t to cross one brick per axis, the step direction, and the
+    // normal of the face a step enters through.
+    let brick_delta = select(vec3<f32>(1e30), abs(inv_dir) * 4.0, moving);
+    let brick_step = select(vec3<i32>(-1), vec3<i32>(1), positive);
+    let step_normal = -vec3<f32>(brick_step);
+    let brick_offset = select(vec3<i32>(0), vec3<i32>(1), positive);
+    // Column DDA inside a brick.
+    let column_delta = select(vec2<f32>(1e30), abs(inv_dir.xz), moving.xz);
+    let column_offset = select(vec2<f32>(0.0), vec2<f32>(1.0), positive.xz);
     let top = shadow_grid.params.z;
     let sdf_valid = shadow_bits[SDF_OFFSET + 2u] != 0u;
     let sdf_origin = vec2<i32>(bitcast<i32>(shadow_bits[SDF_OFFSET]), bitcast<i32>(shadow_bits[SDF_OFFSET + 1u]));
 
     var t = 0.0;
+    var brick = vec3<i32>(floor(origin / 4.0));
+    var t_brick = select(vec3<f32>(1e30), (vec3<f32>(brick + brick_offset) * 4.0 - origin) * inv_dir, moving);
+    // Face the ray entered the current brick through (the water surface
+    // below the origin at the start).
     var entry_normal = vec3<f32>(0.0, -1.0, 0.0);
-    var entered_side = false;
     var slot_index = -1;
-    var slot = vec4<i32>(0);
     var slot_valid = false;
     for (var i = 0; i < GRID_MAX_ITERATIONS; i++) {
-        let p = origin + dir * t;
-        if p.y >= top || t > max_t {
+        let y = origin.y + dir.y * t;
+        if y >= top || t > max_t {
             return result;
         }
-        let column = vec2<i32>(floor(p.xz));
-        let chunk = column >> vec2<u32>(4u);
+        let chunk = brick.xz >> vec2<u32>(2u);
         let index = (chunk.x & 15) + (chunk.y & 15) * 16;
         if index != slot_index {
             slot_index = index;
-            slot = shadow_grid.slots[index];
+            let slot = shadow_grid.slots[index];
             slot_valid = slot.x == chunk.x && slot.y == chunk.y;
         }
         if !slot_valid {
             return result;
         }
-        let sdf_distance = grid_sdf_distance(p, sdf_valid, sdf_origin);
-        if sdf_distance > 0u {
-            let brick = vec3<i32>(floor(p / vec3<f32>(4.0)));
-            let radius = i32(sdf_distance) - 1;
-            let sdf_exit = grid_sdf_box_exit(origin, inv_dir, positive, moving, brick, radius);
-            t = max(t, sdf_exit.x) + GRID_STEP_EPSILON;
-            entry_normal = sdf_exit.yzw;
-            entered_side = abs(entry_normal.y) < 0.5;
+        let slot_base = u32(index) * GRID_SLOT_WORDS;
+        let cell = grid_cell(brick, sdf_valid, sdf_origin);
+        if (cell & SDF_EMPTY_FLAG) != 0u {
+            let exit = grid_sdf_box_exit(origin, inv_dir, positive, moving, brick, i32(cell & 0xffffu) - 1);
+            t = max(t, exit.x);
+            entry_normal = exit.yzw;
+            // Re-seed the DDA in the brick past the leap.
+            brick = vec3<i32>(floor((origin + dir * (t + GRID_STEP_EPSILON)) / 4.0));
+            t_brick = select(vec3<f32>(1e30), (vec3<f32>(brick + brick_offset) * 4.0 - origin) * inv_dir, moving);
             continue;
         }
-        var exit: vec4<f32>;
-        let base = u32(index) * GRID_SLOT_WORDS;
-        let local = column & vec2<i32>(15);
-        let tile = u32((local.y >> 2u) * 4 + (local.x >> 2u));
-        if p.y >= f32(slot.z) {
-            exit = grid_box_exit(p, origin, inv_dir, positive, moving, 16.0);
-        } else if p.y >= f32(shadow_bits[base + GRID_BIT_WORDS + GRID_COLUMNS + tile]) {
-            exit = grid_box_exit(p, origin, inv_dir, positive, moving, 4.0);
-        } else {
-            let column_id = u32(local.y * 16 + local.x);
-            let word = shadow_bits[base + GRID_BIT_WORDS + column_id];
-            let height = word & 0xffffu;
-            exit = grid_box_exit(p, origin, inv_dir, positive, moving, 1.0);
-            if p.y < f32(height) {
-                let y0 = u32(floor(max(p.y, 0.0)));
-                let y1 = max(min(u32(floor(origin.y + dir.y * (exit.x - 1e-4))), height - 1u), y0);
-                let hit_y = grid_first_hit(base + column_id * GRID_COLUMN_WORDS, y0, y1);
-                if hit_y != 0xffffffffu {
-                    result.found = true;
-                    if hit_y == y0 && entered_side {
-                        // Entered the column through a side face.
-                        result.t = t;
-                        result.normal = entry_normal;
-                    } else {
-                        // Rose into the cell through its bottom face.
-                        result.t = (f32(hit_y) - origin.y) * inv_dir.y;
-                        result.normal = vec3<f32>(0.0, -1.0, 0.0);
+        let entry_point = origin + dir * (t + GRID_STEP_EPSILON);
+        if (cell & SDF_FULL_FLAG) != 0u {
+            // Every cell is filled: the hit is where the ray entered.
+            let local = vec2<i32>(floor(entry_point.xz)) & vec2<i32>(15);
+            result.found = true;
+            result.t = t;
+            result.normal = entry_normal;
+            result.layer = grid_hit_layer(slot_base, u32(local.y * 16 + local.x), u32(max(floor(entry_point.y), 0.0)));
+            return result;
+        }
+
+        // Partly filled brick. Entering above the highest occluder of its
+        // 4×4 columns (one tile of the height pyramid), a climbing ray
+        // crosses it without a hit; otherwise walk its columns, lowest
+        // filled cell first.
+        let brick_exit = min(min(t_brick.x, t_brick.y), t_brick.z);
+        let tile = u32((brick.z & 3) * 4 + (brick.x & 3));
+        if y < f32(shadow_bits[slot_base + GRID_BIT_WORDS + 256u + tile]) {
+            let bits_base = slot_base + (u32(max(brick.y, 0)) >> 3u);
+            let brick_bottom = brick.y * 4;
+            let brick_min = brick.xz * 4;
+            var column = clamp(vec2<i32>(floor(entry_point.xz)), brick_min, brick_min + vec2<i32>(3));
+            var t_column = select(
+                vec2<f32>(1e30),
+                (vec2<f32>(column) + column_offset - origin.xz) * inv_dir.xz,
+                moving.xz,
+            );
+            var t_in = t;
+            var column_normal = entry_normal;
+            for (var j = 0; j < 8; j++) {
+                let t_out = min(min(t_column.x, t_column.y), brick_exit);
+                let y0 = max(max(i32(floor(origin.y + dir.y * t_in)), brick_bottom), 0);
+                let y1 = min(i32(floor(origin.y + dir.y * (t_out - 1e-4))), brick_bottom + 3);
+                if y1 >= y0 {
+                    let local = column & vec2<i32>(15);
+                    let column_id = u32(local.y * 16 + local.x);
+                    let mask = ((1u << u32(y1 - y0 + 1)) - 1u) << (u32(y0) & 31u);
+                    let bits = shadow_bits[bits_base + column_id * GRID_COLUMN_WORDS] & mask;
+                    if bits != 0u {
+                        let hit_y = (u32(y0) & ~31u) + firstTrailingBit(bits);
+                        result.found = true;
+                        if hit_y == u32(y0) && abs(column_normal.y) < 0.5 {
+                            // Entered the cell through a side face.
+                            result.t = t_in;
+                            result.normal = column_normal;
+                        } else {
+                            // Rose into the cell through its bottom face.
+                            result.t = (f32(hit_y) - origin.y) * inv_dir.y;
+                            result.normal = vec3<f32>(0.0, -1.0, 0.0);
+                        }
+                        result.layer = grid_hit_layer(slot_base, column_id, hit_y);
+                        return result;
                     }
-                    let near_top = hit_y + 2u >= height;
-                    result.layer = select((word >> 24u) & 0xffu, (word >> 16u) & 0xffu, near_top);
-                    return result;
+                }
+                if t_out >= brick_exit {
+                    break;
+                }
+                t_in = t_out;
+                if t_column.x <= t_column.y {
+                    t_column.x += column_delta.x;
+                    column.x += brick_step.x;
+                    column_normal = vec3<f32>(step_normal.x, 0.0, 0.0);
+                } else {
+                    t_column.y += column_delta.y;
+                    column.y += brick_step.z;
+                    column_normal = vec3<f32>(0.0, 0.0, step_normal.z);
+                }
+                if any((column >> vec2<u32>(2u)) != brick.xz) {
+                    break;
                 }
             }
         }
-        t = exit.x + GRID_STEP_EPSILON;
-        entry_normal = exit.yzw;
-        entered_side = true;
+
+        // 3-D DDA step into the neighbouring brick (branchless axis pick).
+        let step_x = t_brick.x <= t_brick.y && t_brick.x <= t_brick.z;
+        let step_y = !step_x && t_brick.y <= t_brick.z;
+        let axis = vec3<bool>(step_x, step_y, !step_x && !step_y);
+        t = brick_exit;
+        t_brick += select(vec3<f32>(0.0), brick_delta, axis);
+        brick += select(vec3<i32>(0), brick_step, axis);
+        entry_normal = select(vec3<f32>(0.0), step_normal, axis);
     }
     return result;
 }
@@ -465,8 +504,15 @@ fn vs_water(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) subc
     var normal = face_normal(normal_index);
 
     let depth = f32((quad.light >> (corner * 4u)) & 0xfu);
+    // Flowing water: how far this corner's surface sits below the block top,
+    // in sixteenths (block-light slot; 0 = still water / not a top corner).
+    let drop = f32((quad.light >> (16u + corner * 4u)) & 0xfu) / 16.0;
+    if normal_index != 3u && drop > 0.0 {
+        // Top edge of a side face follows the sloped surface.
+        pos.y -= max(WATER_LEVEL_OFFSET, drop);
+    }
     if normal_index == 3u {
-        pos.y -= WATER_LEVEL_OFFSET;
+        pos.y -= max(WATER_LEVEL_OFFSET, drop);
         normal = cheap_water_normal(pos.xz, uniforms.time);
         if uniforms.water_quality > 0.5 {
             // Displace by the swell; the exact per-pixel normal is computed

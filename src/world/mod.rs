@@ -1,4 +1,5 @@
 mod device_info;
+pub mod fluid;
 pub mod generator;
 pub mod item_entity;
 pub mod loader;

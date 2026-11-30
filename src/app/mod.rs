@@ -7,6 +7,7 @@ mod performance;
 mod render;
 mod resize;
 mod server;
+mod shadow_mask;
 mod state;
 mod texture_cache;
 mod update;

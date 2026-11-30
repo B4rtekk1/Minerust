@@ -13,6 +13,10 @@ use crate::ui::menu::GameState;
 
 use super::state::{State, WorldSnapshot, WorldWriteOps};
 
+/// Fluid ticks touching at most this many subchunks rebuild them on the
+/// main thread at once; larger ones go through the mesh workers.
+const MAX_SYNC_FLUID_REMESHES: usize = 6;
+
 impl State {
     /// Runs world-drop physics and transfers as much as fits, leaving the
     /// remainder in the physical world entity.
@@ -621,6 +625,7 @@ impl State {
 
             for (px, py, pz, block_to_place) in std::mem::take(&mut write_ops.block_places) {
                 let covered_grass = block_to_place != BlockType::Air
+                    && !block_to_place.is_water()
                     && py > 0
                     && world.get_block(px, py - 1, pz) == BlockType::Grass;
 
@@ -695,8 +700,11 @@ impl State {
         }
         self.rebuild_player_dirty_meshes_now(&player_dirty_blocks);
 
+        // --- 7b. Dynamic water ---
+        self.update_fluids(dt);
+
         // Update the underwater post-process uniform.
-        self.is_underwater = if snapshot.eye_block == BlockType::Water {
+        self.is_underwater = if snapshot.eye_block.is_water() {
             1.0
         } else {
             0.0
@@ -726,6 +734,112 @@ impl State {
         }
         self.frame_profile.mesh_commit_ms = section_start.elapsed().as_secs_f32() * 1000.0;
         self.frame_profile.update_ms = update_start.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    /// Advances dynamic water at a fixed tick rate and rebuilds the meshes
+    /// its changes touch.
+    fn update_fluids(&mut self, dt: f32) {
+        use minerust::world::fluid::FLUID_TICK_SECONDS;
+        // TEMP-WATER-DEMO-BEGIN
+        if std::env::var("MINERUST_WATER_DEMO").is_ok() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static DONE: AtomicBool = AtomicBool::new(false);
+            static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            let start = *START.get_or_init(Instant::now);
+            if !DONE.load(Ordering::Relaxed) && start.elapsed().as_secs_f32() > 5.0 {
+                DONE.store(true, Ordering::Relaxed);
+                let mut world = self.world.write();
+                let ground = |world: &minerust::World, x: i32, z: i32| {
+                    (0..minerust::constants::WORLD_HEIGHT).rev().find(|&y| {
+                        let b = world.get_block(x, y, z);
+                        b.is_solid() && !b.is_leaves() && !b.is_log() && b != BlockType::Cactus
+                    })
+                };
+                let (cx, cz) = (self.camera.position.x as i32, self.camera.position.z as i32);
+                let mut best = (cx, cz, 0);
+                for x in cx - 24..=cx + 24 {
+                    for z in cz - 24..=cz + 24 {
+                        if let Some(y) = ground(&world, x, z) {
+                            if y > best.2 { best = (x, z, y); }
+                        }
+                    }
+                }
+                let (hx, hz, hy) = best;
+                world.set_block_player(hx, hy + 1, hz, BlockType::Water);
+                let off: i32 = std::env::var("MINERUST_WATER_DEMO").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
+                let (ex, ez) = (hx + off, hz + off / 2);
+                let ey = hy + 8;
+                world.set_block(ex, ey - 1, ez, BlockType::Stone);
+                drop(world);
+                self.camera.position = Vec3::new(ex as f32 + 0.5, ey as f32 + 0.1, ez as f32 + 0.5);
+                let eye = self.camera.eye_position();
+                let d = Vec3::new(hx as f32 + 0.5, hy as f32 - 6.0, hz as f32 + 0.5) - eye;
+                self.camera.yaw = d.z.atan2(d.x);
+                self.camera.pitch = (d.y / d.length()).asin();
+                eprintln!("WATER DEMO source at {hx},{} ,{hz}; camera {ex},{ey},{ez}", hy + 1);
+            }
+        }
+        // TEMP-WATER-DEMO-END
+        self.fluid_tick_accum += dt;
+        if self.fluid_tick_accum < FLUID_TICK_SECONDS {
+            return;
+        }
+        // One tick per frame at most; a long stall does not trigger a burst.
+        self.fluid_tick_accum = (self.fluid_tick_accum - FLUID_TICK_SECONDS).min(FLUID_TICK_SECONDS);
+        let changed = self.world.write().tick_fluids();
+        if changed.is_empty() {
+            return;
+        }
+
+        // Light can change within the light radius around each changed
+        // cell; collect every touched subchunk once.
+        let reach = minerust::world::skylight::LIGHT_PAD;
+        let mut light_keys = FxHashSet::default();
+        let mut geometry_keys = Vec::new();
+        for &(x, y, z) in &changed {
+            let sy0 = (y - reach).div_euclid(SUBCHUNK_HEIGHT).max(0);
+            let sy1 = (y + reach).div_euclid(SUBCHUNK_HEIGHT).min(NUM_SUBCHUNKS - 1);
+            for cx in (x - reach).div_euclid(CHUNK_SIZE)..=(x + reach).div_euclid(CHUNK_SIZE) {
+                for cz in (z - reach).div_euclid(CHUNK_SIZE)..=(z + reach).div_euclid(CHUNK_SIZE) {
+                    for sy in sy0..=sy1 {
+                        light_keys.insert((cx, cz, sy));
+                    }
+                }
+            }
+            Self::collect_affected_subchunk_keys(x, y, z, &mut geometry_keys);
+        }
+        geometry_keys.sort_unstable();
+        geometry_keys.dedup();
+
+        let mut queued = Vec::with_capacity(light_keys.len());
+        {
+            let mut world = self.world.write();
+            for (cx, cz, sy) in light_keys {
+                let Some(subchunk) = world
+                    .chunks
+                    .get_mut(&(cx, cz))
+                    .and_then(|chunk| chunk.subchunks.get_mut(sy as usize))
+                else {
+                    continue;
+                };
+                subchunk.mark_mesh_dirty();
+                if !subchunk.is_empty {
+                    queued.push(SubchunkKey {
+                        chunk_x: cx,
+                        chunk_z: cz,
+                        subchunk_y: sy,
+                    });
+                }
+            }
+        }
+        for key in queued {
+            self.enqueue_dirty_mesh(key);
+        }
+        // Small streams are rebuilt right away so the water visibly moves
+        // every tick; floods fall back to the asynchronous mesh workers.
+        if geometry_keys.len() <= MAX_SYNC_FLUID_REMESHES {
+            self.rebuild_player_dirty_meshes_now(&changed);
+        }
     }
 
     /// Removes all GPU terrain and water mesh data for the given chunk columns.

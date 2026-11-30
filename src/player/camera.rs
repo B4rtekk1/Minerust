@@ -129,7 +129,7 @@ impl Camera {
             (self.position.y + 0.9).floor() as i32,
             self.position.z.floor() as i32,
         );
-        feet_block == BlockType::Water || body_block == BlockType::Water
+        feet_block.is_water() || body_block.is_water()
     }
 
     /// Returns `true` if the block at the eye position is [`BlockType::Water`].
@@ -142,7 +142,7 @@ impl Camera {
             eye.y.floor() as i32,
             eye.z.floor() as i32,
         );
-        block == BlockType::Water
+        block.is_water()
     }
 
     /// Advances the player simulation by one frame.

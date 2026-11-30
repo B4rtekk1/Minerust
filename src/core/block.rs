@@ -2,6 +2,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::constants::*;
 
+/// Pattern matching every water block (source, flowing and falling).
+macro_rules! any_water {
+    () => {
+        BlockType::Water
+            | BlockType::WaterFlow1
+            | BlockType::WaterFlow2
+            | BlockType::WaterFlow3
+            | BlockType::WaterFlow4
+            | BlockType::WaterFlow5
+            | BlockType::WaterFlow6
+            | BlockType::WaterFlow7
+            | BlockType::WaterFalling
+    };
+}
+
 /// All block types that can exist in the world.
 ///
 /// [`BlockType::Air`] is the default and represents empty space. Every other
@@ -118,11 +133,29 @@ pub enum BlockType {
     Basalt,
     /// Dense, glassy volcanic rock.
     Obsidian,
+    // ── Dynamic water. A source block is [`BlockType::Water`]; these are
+    // the flowing states it spreads into (see `crate::world::fluid`). ──
+    /// Flowing water, level 1 (strongest, next to a source).
+    WaterFlow1,
+    /// Flowing water, level 2.
+    WaterFlow2,
+    /// Flowing water, level 3.
+    WaterFlow3,
+    /// Flowing water, level 4.
+    WaterFlow4,
+    /// Flowing water, level 5.
+    WaterFlow5,
+    /// Flowing water, level 6.
+    WaterFlow6,
+    /// Flowing water, level 7 (weakest, the last cell of a stream).
+    WaterFlow7,
+    /// Water falling straight down (a waterfall column).
+    WaterFalling,
 }
 
 impl BlockType {
     /// Every block type, in id order (`ALL[id as usize] as u8 == id`).
-    pub const ALL: [BlockType; 52] = [
+    pub const ALL: [BlockType; 60] = [
         BlockType::Air,
         BlockType::Grass,
         BlockType::Dirt,
@@ -175,7 +208,78 @@ impl BlockType {
         BlockType::Tuff,
         BlockType::Basalt,
         BlockType::Obsidian,
+        BlockType::WaterFlow1,
+        BlockType::WaterFlow2,
+        BlockType::WaterFlow3,
+        BlockType::WaterFlow4,
+        BlockType::WaterFlow5,
+        BlockType::WaterFlow6,
+        BlockType::WaterFlow7,
+        BlockType::WaterFalling,
     ];
+
+    /// Level reported by [`Self::water_level`] for falling water.
+    pub const WATER_FALLING_LEVEL: u8 = 8;
+    /// Weakest flowing level; water does not spread past it.
+    pub const WATER_MAX_FLOW_LEVEL: u8 = 7;
+
+    /// `true` for any water: a source, flowing or falling.
+    #[inline]
+    pub fn is_water(&self) -> bool {
+        matches!(self, any_water!())
+    }
+
+    /// Water level: `0` for a source, `1..=7` for flowing water (larger is
+    /// weaker), [`Self::WATER_FALLING_LEVEL`] for falling water, `None` for
+    /// anything that is not water.
+    #[inline]
+    pub fn water_level(&self) -> Option<u8> {
+        match self {
+            BlockType::Water => Some(0),
+            BlockType::WaterFlow1 => Some(1),
+            BlockType::WaterFlow2 => Some(2),
+            BlockType::WaterFlow3 => Some(3),
+            BlockType::WaterFlow4 => Some(4),
+            BlockType::WaterFlow5 => Some(5),
+            BlockType::WaterFlow6 => Some(6),
+            BlockType::WaterFlow7 => Some(7),
+            BlockType::WaterFalling => Some(Self::WATER_FALLING_LEVEL),
+            _ => None,
+        }
+    }
+
+    /// Water block for `level` (see [`Self::water_level`]); levels past
+    /// [`Self::WATER_MAX_FLOW_LEVEL`] other than the falling level are air.
+    pub fn water_with_level(level: u8) -> BlockType {
+        match level {
+            0 => BlockType::Water,
+            1 => BlockType::WaterFlow1,
+            2 => BlockType::WaterFlow2,
+            3 => BlockType::WaterFlow3,
+            4 => BlockType::WaterFlow4,
+            5 => BlockType::WaterFlow5,
+            6 => BlockType::WaterFlow6,
+            7 => BlockType::WaterFlow7,
+            Self::WATER_FALLING_LEVEL => BlockType::WaterFalling,
+            _ => BlockType::Air,
+        }
+    }
+
+    /// `true` for flowing or falling water (water that is not a source).
+    #[inline]
+    pub fn is_flowing_water(&self) -> bool {
+        self.is_water() && *self != BlockType::Water
+    }
+
+    /// Surface height of a water cell as a fraction of the block, used for
+    /// the lowered tops of flowing water. Sources and falling water are
+    /// (nearly) full; each flowing level is a ninth lower.
+    pub fn water_surface_height(&self) -> Option<f32> {
+        match self.water_level()? {
+            0 | Self::WATER_FALLING_LEVEL => Some(8.0 / 9.0),
+            level => Some((8 - level) as f32 / 9.0),
+        }
+    }
 
     /// Converts a numeric id (as sent over the network) back to a block.
     /// Unknown ids become [`BlockType::Air`].
@@ -227,7 +331,7 @@ impl BlockType {
             BlockType::Dirt => [0.52, 0.37, 0.26],
             BlockType::Stone => [0.55, 0.55, 0.55],
             BlockType::Sand => [0.89, 0.83, 0.61],
-            BlockType::Water => [0.25, 0.46, 0.82],
+            any_water!() => [0.25, 0.46, 0.82],
             BlockType::Wood | BlockType::WoodLogX | BlockType::WoodLogZ => [0.6, 0.4, 0.2],
             BlockType::Leaves => [0.3, 0.6, 0.2],
             BlockType::Bedrock => [0.2, 0.2, 0.2],
@@ -302,10 +406,7 @@ impl BlockType {
     /// [`BlockType::Air`], [`BlockType::Water`], and [`BlockType::DeadBush`]
     /// are non-solid; everything else is solid.
     pub fn is_solid(&self) -> bool {
-        !matches!(
-            self,
-            BlockType::Air | BlockType::Water | BlockType::DeadBush
-        )
+        !(self.is_water() || matches!(self, BlockType::Air | BlockType::DeadBush))
     }
 
     /// Returns `true` if this block allows light (and visibility) to pass through.
@@ -313,10 +414,10 @@ impl BlockType {
     /// Transparent blocks include: `Air`, `Water`, `Leaves`, `Ice`,
     /// `DeadBush`, and `WoodStairs`.
     pub fn is_transparent(&self) -> bool {
-        matches!(
+        self.is_water()
+            || matches!(
             self,
             BlockType::Air
-                | BlockType::Water
                 | BlockType::Leaves
                 | BlockType::CherryLeaves
                 | BlockType::Ice
@@ -348,10 +449,10 @@ impl BlockType {
         if neighbor == BlockType::Air {
             return true;
         }
-        if *self == BlockType::Water {
+        if self.is_water() {
             return false;
         }
-        if neighbor == BlockType::Water {
+        if neighbor.is_water() {
             return true;
         }
         if self.is_leaves() && neighbor.is_leaves() {
@@ -375,7 +476,7 @@ impl BlockType {
             BlockType::Dirt => 0.5,
             BlockType::Stone => 2.5,
             BlockType::Sand => 0.5,
-            BlockType::Water => 0.0,
+            any_water!() => 0.0,
             BlockType::Wood | BlockType::WoodLogX | BlockType::WoodLogZ => 2.0,
             BlockType::Leaves => 0.2,
             BlockType::Bedrock => f32::INFINITY,
@@ -444,7 +545,7 @@ impl BlockType {
             BlockType::Dirt => TEX_DIRT,
             BlockType::Stone => TEX_STONE,
             BlockType::Sand => TEX_SAND,
-            BlockType::Water => TEX_WATER,
+            any_water!() => TEX_WATER,
             BlockType::Wood => TEX_WOOD_TOP,
             BlockType::WoodLogX | BlockType::WoodLogZ => TEX_WOOD_SIDE,
             BlockType::Leaves => TEX_LEAVES,
@@ -587,7 +688,8 @@ impl BlockType {
             BlockType::Grass | BlockType::Dirt | BlockType::DeadBush => 1.0,
             BlockType::Leaves => 0.5,
             BlockType::Snow => 0.8,
-            BlockType::Ice | BlockType::Water => 0.1,
+            any_water!() => 0.1,
+            BlockType::Ice => 0.1,
             BlockType::Wood
             | BlockType::WoodLogX
             | BlockType::WoodLogZ
@@ -609,7 +711,8 @@ impl BlockType {
     /// (`0.05`) to produce a subtle specular sheen. All other blocks return `0.0`.
     pub fn metallic(&self) -> f32 {
         match self {
-            BlockType::Ice | BlockType::Water => 0.05,
+            BlockType::Ice => 0.05,
+            any_water!() => 0.05,
             _ => 0.0,
         }
     }
@@ -625,6 +728,14 @@ impl BlockType {
             BlockType::Stone => "Stone",
             BlockType::Sand => "Sand",
             BlockType::Water => "Water",
+            BlockType::WaterFalling => "Falling Water",
+            BlockType::WaterFlow1
+            | BlockType::WaterFlow2
+            | BlockType::WaterFlow3
+            | BlockType::WaterFlow4
+            | BlockType::WaterFlow5
+            | BlockType::WaterFlow6
+            | BlockType::WaterFlow7 => "Flowing Water",
             BlockType::Wood => "Wood",
             BlockType::WoodLogX | BlockType::WoodLogZ => "Fallen Wood",
             BlockType::Leaves => "Leaves",

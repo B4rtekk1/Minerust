@@ -70,6 +70,9 @@ pub struct World {
     /// coordinates (the sun-shadow grid) notice when a new world replaces
     /// this one.
     pub instance_id: u64,
+
+    /// Scheduled dynamic-water updates (see [`crate::world::fluid`]).
+    pub(crate) fluid: crate::world::fluid::FluidQueue,
 }
 
 /// Evicted column keys and the rendered geometry removed with them.
@@ -131,6 +134,7 @@ impl World {
                     std::sync::atomic::AtomicU64::new(1);
                 NEXT_WORLD_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             },
+            fluid: Default::default(),
         }
     }
 
@@ -395,12 +399,19 @@ impl World {
             chunk.player_modified = true; // flag for save-on-F5
         }
 
-        if block != BlockType::Air && y > 0 && self.get_block(x, y - 1, z) == BlockType::Grass {
+        if block != BlockType::Air
+            && !block.is_water()
+            && y > 0
+            && self.get_block(x, y - 1, z) == BlockType::Grass
+        {
             if let Some(chunk) = self.chunks.get_mut(&(cx, cz)) {
                 chunk.set_block(lx, y - 1, lz, BlockType::Dirt);
                 chunk.player_modified = true;
             }
         }
+
+        // Opening or filling a cell may let nearby water move.
+        self.schedule_fluid_around(x, y, z);
     }
 
     /// Returns `true` if the block at `(x, y, z)` is solid (i.e., has
@@ -967,6 +978,58 @@ impl World {
             })
         };
 
+        // Lowered surface of flowing water at one top corner of the water
+        // layer `wy`, in sixteenths of a block below the block top (0 = no
+        // lowering; the water shader then uses its usual surface offset).
+        // The four cells sharing the corner are averaged, so neighbouring
+        // faces meet without gaps; sources dominate the average. A corner
+        // touched only by sources stays flat, keeping still water unchanged.
+        let water_corner_drop = |cx: i32, wy: i32, cz: i32| -> u8 {
+            let mut any_flowing = false;
+            let mut sum = 0.0f32;
+            let mut weight = 0.0f32;
+            for (dx, dz) in [(-1, -1), (0, -1), (-1, 0), (0, 0)] {
+                let cell = get_block_world_safe(cx + dx, wy, cz + dz);
+                if let Some(height) = cell.water_surface_height() {
+                    if get_block_world_safe(cx + dx, wy + 1, cz + dz).is_water() {
+                        // Water continues above: the corner is full height.
+                        return 0;
+                    }
+                    any_flowing |= cell.is_flowing_water();
+                    let w = if cell == BlockType::Water { 10.0 } else { 1.0 };
+                    sum += height * w;
+                    weight += w;
+                } else if !cell.is_solid() {
+                    // Open air pulls the corner down towards the floor.
+                    weight += 1.0;
+                }
+            }
+            if !any_flowing || weight == 0.0 {
+                return 0;
+            }
+            (((1.0 - sum / weight) * 16.0).round() as i32).clamp(1, 15) as u8
+        };
+        // Drops of the two top corners (2 and 3, see the water shader) of a
+        // water side face; the bottom corners stay at the block bottom.
+        let water_side_drops = |face_dir: i32, wx: i32, wy: i32, wz: i32| -> [u8; 4] {
+            let ((ax, az), (bx, bz)) = match face_dir {
+                0 => ((wx, wz + 1), (wx, wz)),
+                1 => ((wx + 1, wz), (wx + 1, wz + 1)),
+                4 => ((wx, wz), (wx + 1, wz)),
+                5 => ((wx + 1, wz + 1), (wx, wz + 1)),
+                _ => return [0; 4],
+            };
+            if get_block_world_safe(wx, wy + 1, wz).is_water() {
+                return [0; 4];
+            }
+            [
+                0,
+                0,
+                water_corner_drop(ax, wy, az),
+                water_corner_drop(bx, wy, bz),
+            ]
+        };
+
         let occludes_ao = |wx: i32, wy: i32, wz: i32| -> bool {
             get_block_world_safe(wx, wy, wz).is_solid_opaque()
         };
@@ -1381,9 +1444,13 @@ impl World {
                         // Keep them as 1x1 quads so the wave deformation has
                         // enough tessellation and does not produce large planar
                         // facets across merged surfaces.
-                        if block == BlockType::Water && face_dir == 3 {
+                        if block.is_water() && face_dir == 3 {
                             let neighbor = get_block_world(world_x, y + 1, world_z);
-                            if block.should_render_face_against(neighbor) {
+                            // A lowered flowing surface also shows under
+                            // a solid block; water above hides it.
+                            let visible = block.should_render_face_against(neighbor)
+                                || (block.is_flowing_water() && !neighbor.is_water());
+                            if visible {
                                 // Water quads carry the water depth below each
                                 // corner (in the light slot), averaged over the
                                 // four columns touching it. Shores average in
@@ -1402,6 +1469,15 @@ impl World {
                                     corner_depth(world_x + 1, world_z + 1),
                                     corner_depth(world_x + 1, world_z),
                                 ];
+                                // Corner lowering of flowing water travels
+                                // in the (otherwise unused) block-light slot.
+                                let drops = [
+                                    water_corner_drop(world_x, y, world_z),
+                                    water_corner_drop(world_x, y, world_z + 1),
+                                    water_corner_drop(world_x + 1, y, world_z + 1),
+                                    water_corner_drop(world_x + 1, y, world_z),
+                                ];
+                                let sloped = drops != [0; 4];
                                 emit_packed_quad(
                                     &mut water_quads,
                                     subchunk_origin,
@@ -1413,12 +1489,26 @@ impl World {
                                     [7, 7, 7],
                                     [3; 4],
                                     depths,
-                                    [0; 4],
+                                    drops,
                                     0,
                                 );
-                                // Y slices: d1 = x, d2 = z.
-                                water_far_mask[(d1 * dim2_size + d2) as usize] =
-                                    water_depth(world_x, y, world_z) + 1;
+                                if sloped {
+                                    // Split the sloped quad along the diagonal
+                                    // whose corners differ least, so the
+                                    // surface folds with the flow.
+                                    let quad = water_quads.last_mut().unwrap();
+                                    let along_02 = drops[0].abs_diff(drops[2])
+                                        <= drops[1].abs_diff(drops[3]);
+                                    quad.origin_and_face = (quad.origin_and_face & !(1 << 30))
+                                        | (u32::from(!along_02) << 30);
+                                    // Sloped streams keep their exact shape
+                                    // in the distant set too.
+                                    water_far_quads.push(*water_quads.last().unwrap());
+                                } else {
+                                    // Y slices: d1 = x, d2 = z.
+                                    water_far_mask[(d1 * dim2_size + d2) as usize] =
+                                        water_depth(world_x, y, world_z) + 1;
+                                }
                             }
                             continue;
                         }
@@ -1449,9 +1539,14 @@ impl World {
                         }
 
                         let light = face_corner_light(&light_at, face_dir, world_x, y, world_z);
-                        let block_light =
-                            face_corner_light(&block_light_at, face_dir, world_x, y, world_z);
-                        let ao = if block == BlockType::Water {
+                        // Water side faces carry their top-corner lowering in
+                        // the block-light slot (the water shader is unlit).
+                        let block_light = if block.is_water() {
+                            water_side_drops(face_dir, world_x, y, world_z)
+                        } else {
+                            face_corner_light(&block_light_at, face_dir, world_x, y, world_z)
+                        };
+                        let ao = if block.is_water() {
                             [3; 4]
                         } else {
                             face_corner_ao(face_dir, world_x, y, world_z)
@@ -1536,7 +1631,7 @@ impl World {
                             }
                         }
 
-                        let target_quads = if face.block == BlockType::Water {
+                        let target_quads = if face.block.is_water() {
                             &mut water_quads
                         } else {
                             &mut terrain_quads
@@ -1606,7 +1701,7 @@ impl World {
                     let mut d2 = 0;
                     while d2 < dim2_size {
                         let face = far_mask[(d1 * dim2_size + d2) as usize];
-                        if !face.is_active || face.block == BlockType::Water {
+                        if !face.is_active || face.block.is_water() {
                             d2 += 1;
                             continue;
                         }
@@ -1898,7 +1993,7 @@ fn build_lod_terrain_quads(
                 for dz in 0..SCALE {
                     let local = [x * SCALE + dx, y * SCALE + dy, z * SCALE + dz];
                     let block = block_at(local[0], local[1], local[2]);
-                    if matches!(block, BlockType::Air | BlockType::Water) {
+                    if block == BlockType::Air || block.is_water() {
                         continue;
                     }
                     let index = block as usize;

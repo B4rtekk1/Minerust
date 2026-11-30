@@ -125,6 +125,29 @@ pub(super) fn create_god_rays_bind_group(
     })
 }
 
+/// Bind group of the god-rays `denoise` pass (raw march in, filtered out).
+pub(super) fn create_god_rays_denoise_bind_group(
+    device: &wgpu::Device,
+    pipeline: &wgpu::ComputePipeline,
+    raw_view: &wgpu::TextureView,
+    output_view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("God Rays Denoise Bind Group"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(raw_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(output_view),
+            },
+        ],
+    })
+}
+
 impl State {
     /// Responds to a window resize event by rebuilding every GPU resource
     /// whose dimensions are tied to the surface size.
@@ -270,37 +293,38 @@ impl State {
 
     fn recreate_ssr_hiz_targets(&mut self) {
         let (texture, view, mips, size) = create_ssr_hiz_targets(&self.device, &self.config);
-        let resolve_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("SSR Hi-Z Resolve Bind Group"),
-            layout: &self.ssr_hiz_resolve_pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&self.depth_texture),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&mips[0]),
-                },
-            ],
-        });
         self.ssr_hiz_texture = texture;
         self.ssr_hiz_view = view;
         self.ssr_hiz_mips = mips;
         self.ssr_hiz_size = size;
-        self.ssr_hiz_resolve_bind_group = resolve_bind_group;
+        self.shadow_mask.resize(
+            &self.device,
+            &self.config,
+            &self.uniform_buffer,
+            &self.ssr_hiz_view,
+            &self.shadow_grid,
+        );
 
         let (texture, view, size) = create_god_rays_target(&self.device, &self.config);
+        let (raw_texture, raw_view, _) = create_god_rays_target(&self.device, &self.config);
         self.god_rays_bind_group = create_god_rays_bind_group(
             &self.device,
             &self.god_rays_pipeline.get_bind_group_layout(0),
             &self.uniform_buffer,
             &self.ssr_hiz_view,
             &self.shadow_grid,
+            &raw_view,
+        );
+        self.god_rays_denoise_bind_group = create_god_rays_denoise_bind_group(
+            &self.device,
+            &self.god_rays_denoise_pipeline,
+            &raw_view,
             &view,
         );
         self.god_rays_texture = texture;
         self.god_rays_view = view;
+        self.god_rays_raw_texture = raw_texture;
+        self.god_rays_raw_view = raw_view;
         self.god_rays_size = size;
     }
 
@@ -450,6 +474,10 @@ impl State {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::TextureView(&self.hiz_mips[0]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&self.ssr_hiz_mips[0]),
                 },
             ],
         });

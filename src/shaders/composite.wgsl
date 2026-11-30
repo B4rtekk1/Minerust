@@ -112,8 +112,8 @@ fn load_god_rays(pixel: vec2<i32>, size: vec2<u32>) -> vec4<f32> {
     return textureLoad(god_rays_texture, clamped_pixel, 0);
 }
 
-// Wider bilateral upsample smooths quarter-resolution march noise while
-// keeping shafts from bleeding across depth discontinuities such as leaves.
+// Quarter-resolution light shafts (already denoised), upsampled with a
+// depth-aware 2×2 filter.
 fn god_rays(uv: vec2<f32>, blur: f32) -> vec3<f32> {
     if uniforms.is_underwater > 0.5 || blur >= 0.999 {
         return vec3<f32>(0.0);
@@ -138,48 +138,31 @@ fn god_rays(uv: vec2<f32>, blur: f32) -> vec3<f32> {
     let ray_coord = uv * vec2<f32>(size_u) - vec2<f32>(0.5);
     let base = vec2<i32>(floor(ray_coord));
     let blend = fract(ray_coord);
-    let spatial_weights_x = vec4<f32>(
-        (1.0 - blend.x) * 0.5,
-        1.0 - blend.x * 0.5,
-        0.5 + blend.x * 0.5,
-        blend.x * 0.5,
-    );
-    let spatial_weights_y = vec4<f32>(
-        (1.0 - blend.y) * 0.5,
-        1.0 - blend.y * 0.5,
-        0.5 + blend.y * 0.5,
-        blend.y * 0.5,
-    );
     let target_depth = scene_view_distance(uv);
+
+    // 2×2 bilateral upsample: bilinear weights scaled by depth similarity,
+    // so shafts do not bleed across silhouettes such as leaves. The source
+    // was already denoised at its own resolution (god_rays.wgsl `denoise`).
     var weighted_rays = vec3<f32>(0.0);
     var weight_sum = 0.0;
-
-    for (var y = -1; y <= 2; y++) {
-        let spatial_weight_y = spatial_weights_y[u32(y + 1)];
-        for (var x = -1; x <= 2; x++) {
-            let pixel = base + vec2<i32>(x, y);
-            let ray = load_god_rays(pixel, size_u);
-            let spatial_weight_x = spatial_weights_x[u32(x + 1)];
+    var bilinear_rays = vec3<f32>(0.0);
+    for (var y = 0; y <= 1; y++) {
+        let wy = select(1.0 - blend.y, blend.y, y == 1);
+        for (var x = 0; x <= 1; x++) {
+            let wx = select(1.0 - blend.x, blend.x, x == 1);
+            let ray = load_god_rays(base + vec2<i32>(x, y), size_u);
             let depth_inv_scale = 1.0 / max(max(ray.a, target_depth), 1.0);
             let depth_weight = exp2(-abs(ray.a - target_depth) * depth_inv_scale * GOD_RAYS_DEPTH_EXP2_SCALE);
-            let weight = spatial_weight_x * spatial_weight_y * depth_weight;
+            let weight = wx * wy * depth_weight;
             weighted_rays += ray.rgb * weight;
             weight_sum += weight;
+            bilinear_rays += ray.rgb * (wx * wy);
         }
     }
 
     if weight_sum > 1e-4 {
         return weighted_rays / weight_sum * (1.0 - blur);
     }
-
-    let ray_00 = load_god_rays(base, size_u).rgb;
-    let ray_10 = load_god_rays(base + vec2<i32>(1, 0), size_u).rgb;
-    let ray_01 = load_god_rays(base + vec2<i32>(0, 1), size_u).rgb;
-    let ray_11 = load_god_rays(base + vec2<i32>(1, 1), size_u).rgb;
-    let bilinear_rays = ray_00 * (1.0 - blend.x) * (1.0 - blend.y)
-        + ray_10 * blend.x * (1.0 - blend.y)
-        + ray_01 * (1.0 - blend.x) * blend.y
-        + ray_11 * blend.x * blend.y;
     return bilinear_rays * (1.0 - blur);
 }
 

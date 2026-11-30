@@ -43,6 +43,15 @@ struct ShadowGrid {
 @group(0) @binding(3) var<storage, read> shadow_bits: array<u32>;
 @group(0) @binding(4) var<storage, read> shadow_grid: ShadowGrid;
 
+// ── Deferred shadow mask (terrain pipelines only) ─────────────────────────── //
+// Sun visibility traced per visible pixel by shadow_mask.wgsl after the depth
+// prepass, plus the nearest-sample depth it was traced from. A fragment whose
+// depth does not match (the far side of an anti-aliased silhouette, or
+// geometry missing from the prepass) traces its own ray instead.
+@group(2) @binding(0) var shadow_mask: texture_2d<f32>;
+@group(2) @binding(1) var resolved_depth: texture_2d<f32>;
+
+// @shadow-trace-begin (shared verbatim with shadow_mask.wgsl and god_rays.wgsl, see shadow_grid.rs)
 const SHADOW_SLOT_WORDS: u32 = 2320u;
 const SHADOW_BIT_WORDS: u32 = 2048u;
 const SHADOW_COLUMN_WORDS: u32 = 8u;
@@ -53,29 +62,31 @@ const SDF_DIM: i32 = 64;
 const SDF_OFFSET: u32 = 593920u;
 const SDF_HEADER_WORDS: u32 = 4u;
 const SDF_DISTANCE_OFFSET: u32 = SDF_OFFSET + SDF_HEADER_WORDS;
+/// Cell word of an empty 4×4×4 brick; the low 16 bits hold the Chebyshev
+/// distance d (in bricks, >= 1) to the nearest brick that is not empty *at
+/// the same height or above*: bricks within d - 1 sideways and up to d - 1
+/// above are empty. Only valid for climbing rays, which all of these are.
+const SDF_EMPTY_FLAG: u32 = 0x80000000u;
+/// Cell word of a brick whose 64 cells all cast shadows.
+const SDF_FULL_FLAG: u32 = 0x40000000u;
 
-/// Ray parameter where the ray leaves the horizontal `size`-aligned square
-/// containing `p`.
-fn shadow_box_exit(p: vec3<f32>, origin: vec3<f32>, inv_dir: vec3<f32>, positive: vec3<bool>,
-                   moving: vec3<bool>, size: f32) -> f32 {
-    let bound = floor(p.xz / size) * size + select(vec2<f32>(0.0), vec2<f32>(size), positive.xz);
-    let t = select(vec2<f32>(1e30), (bound - origin.xz) * inv_dir.xz, moving.xz);
-    return min(t.x, t.y);
-}
-
-fn shadow_sdf_distance(p: vec3<f32>, sdf_valid: bool, sdf_origin: vec2<i32>) -> u32 {
+/// Cell word of the brick at `brick` (see voxel_sdf.wgsl): empty with a
+/// distance, full, or 0 = "look at the occupancy bits". Also 0 wherever no
+/// field is available, which is always safe.
+fn shadow_cell(brick: vec3<i32>, sdf_valid: bool, sdf_origin: vec2<i32>) -> u32 {
     if !sdf_valid {
         return 0u;
     }
-    let brick = vec3<i32>(floor(p / vec3<f32>(4.0)));
     let local = brick.xz - sdf_origin;
     if brick.y < 0 || brick.y >= SDF_DIM || any(local < vec2<i32>(0)) || any(local >= vec2<i32>(SDF_DIM)) {
         return 0u;
     }
-    let index = u32(local.x) + 64u * (u32(local.y) + 64u * u32(brick.y));
-    return shadow_bits[SDF_DISTANCE_OFFSET + index];
+    return shadow_bits[SDF_DISTANCE_OFFSET + u32(local.x) + 64u * (u32(local.y) + 64u * u32(brick.y))];
 }
 
+/// Ray parameter where a climbing ray leaves the bricks within `radius`
+/// sideways and above `brick` (radius 0: the brick itself). The region's
+/// bottom (`brick - radius` in y) is never reached by a climbing ray.
 fn shadow_sdf_box_exit(origin: vec3<f32>, inv_dir: vec3<f32>, positive: vec3<bool>, moving: vec3<bool>,
                        brick: vec3<i32>, radius: i32) -> f32 {
     let radius_f = f32(radius);
@@ -87,97 +98,158 @@ fn shadow_sdf_box_exit(origin: vec3<f32>, inv_dir: vec3<f32>, positive: vec3<boo
     return min(min(t.x, t.y), t.z);
 }
 
-/// `true` if any of cells `y0..=y1` of the column starting at word `base` is
-/// filled.
-fn shadow_run_hit(base: u32, y0: u32, y1: u32) -> bool {
-    var y = y0;
-    loop {
-        let word = y >> 5u;
-        let last = min(y1, word * 32u + 31u);
-        let count = (last & 31u) - (y & 31u) + 1u;
-        let mask = select((1u << count) - 1u, 0xffffffffu, count == 32u) << (y & 31u);
-        if (shadow_bits[base + word] & mask) != 0u {
-            return true;
-        }
-        if last >= y1 {
-            return false;
-        }
-        y = last + 1u;
-    }
-    return false;
+/// Brick-boundary ray parameters of the 3-D DDA: t at which the ray crosses
+/// into the next brick along each axis (1e30 on an axis it does not move).
+fn shadow_brick_bounds(brick: vec3<i32>, origin: vec3<f32>, inv_dir: vec3<f32>, positive: vec3<bool>,
+                       moving: vec3<bool>) -> vec3<f32> {
+    let bound = vec3<f32>(brick + select(vec3<i32>(0), vec3<i32>(1), positive)) * 4.0;
+    return select(vec3<f32>(1e30), (bound - origin) * inv_dir, moving);
 }
 
-/// 1 when `pos` (on a face with normal `normal`) sees the sun, 0 in shadow.
-/// `sun` must point upwards.
-fn trace_sun(pos: vec3<f32>, normal: vec3<f32>, sun: vec3<f32>, max_t: f32) -> f32 {
+/// Sun visibility through the near grid: 0 in shadow, 1 lit, or `-1 - t`
+/// when the ray leaves the near grid's data at parameter `t` (outside the
+/// loaded window, or above its highest occluder) with nothing hit so far,
+/// so a caller with coarser far data can continue from there. `sun` must
+/// point upwards. Gives up (lit) after `max_steps` bricks or beyond `max_t`.
+///
+/// Two-level DDA, as in a brickmap ray tracer. The outer level is an
+/// incremental 3-D DDA over 4×4×4 bricks reading one cell word per brick:
+/// an empty brick leaps to where the ray leaves the empty box above and
+/// around it, a full brick is a hit at once. A partly filled brick is
+/// skipped when the ray enters above its tile's height; otherwise the inner
+/// level steps its block columns incrementally, and since the bricks are
+/// 4-aligned the cells the ray crosses in one column of one brick are a
+/// single masked word read.
+fn trace_sun_near(pos: vec3<f32>, normal: vec3<f32>, sun: vec3<f32>, max_t: f32, max_steps: i32) -> f32 {
     // Start in the open cell in front of the face.
     let origin = pos + normal * 0.01;
     let positive = sun > vec3<f32>(0.0);
     let moving = abs(sun) > vec3<f32>(1e-5);
     let inv_dir = 1.0 / select(vec3<f32>(1.0), sun, moving);
+    // Brick DDA: t to cross one brick per axis, and the step direction.
+    let brick_delta = select(vec3<f32>(1e30), abs(inv_dir) * 4.0, moving);
+    let brick_step = select(vec3<i32>(-1), vec3<i32>(1), positive);
+    // Column DDA inside a brick.
+    let column_delta = select(vec2<f32>(1e30), abs(inv_dir.xz), moving.xz);
+    let column_offset = select(vec2<f32>(0.0), vec2<f32>(1.0), positive.xz);
     let top = shadow_grid.params.z;
     let sdf_valid = shadow_bits[SDF_OFFSET + 2u] != 0u;
     let sdf_origin = vec2<i32>(bitcast<i32>(shadow_bits[SDF_OFFSET]), bitcast<i32>(shadow_bits[SDF_OFFSET + 1u]));
 
     var t = 0.0;
+    var brick = vec3<i32>(floor(origin / 4.0));
+    var t_brick = shadow_brick_bounds(brick, origin, inv_dir, positive, moving);
     var slot_index = -1;
-    var slot = vec4<i32>(0);
     var slot_valid = false;
-    for (var i = 0; i < SHADOW_MAX_ITERATIONS; i++) {
-        let p = origin + sun * t;
-        // Above every occluder in the grid: nothing left to hit.
-        if p.y >= top || t > max_t {
+    for (var i = 0; i < max_steps; i++) {
+        if t > max_t {
             return 1.0;
         }
-        let column = vec2<i32>(floor(p.xz));
-        let chunk = column >> vec2<u32>(4u);
+        let y = origin.y + sun.y * t;
+        // Above every occluder of the near grid: nothing left to hit here.
+        if y >= top {
+            return -1.0 - t;
+        }
+        let chunk = brick.xz >> vec2<u32>(2u);
         let index = (chunk.x & 15) + (chunk.y & 15) * 16;
         if index != slot_index {
             slot_index = index;
-            slot = shadow_grid.slots[index];
+            let slot = shadow_grid.slots[index];
             slot_valid = slot.x == chunk.x && slot.y == chunk.y;
         }
-        // Left the loaded window: nothing known to block the sun.
+        // Left the loaded window.
         if !slot_valid {
-            return 1.0;
+            return -1.0 - t;
         }
-        let sdf_distance = shadow_sdf_distance(p, sdf_valid, sdf_origin);
-        if sdf_distance > 0u {
-            let brick = vec3<i32>(floor(p / vec3<f32>(4.0)));
-            let radius = i32(sdf_distance) - 1;
-            t = max(t, shadow_sdf_box_exit(origin, inv_dir, positive, moving, brick, radius))
-                + SHADOW_STEP_EPSILON;
+        let cell = shadow_cell(brick, sdf_valid, sdf_origin);
+        if (cell & SDF_EMPTY_FLAG) != 0u {
+            let radius = i32(cell & 0xffffu) - 1;
+            t = max(t, shadow_sdf_box_exit(origin, inv_dir, positive, moving, brick, radius));
+            // Re-seed the DDA in the brick past the leap.
+            brick = vec3<i32>(floor((origin + sun * (t + SHADOW_STEP_EPSILON)) / 4.0));
+            t_brick = shadow_brick_bounds(brick, origin, inv_dir, positive, moving);
             continue;
         }
-        // Above the whole chunk: cross it in one step.
-        if p.y >= f32(slot.z) {
-            t = shadow_box_exit(p, origin, inv_dir, positive, moving, 16.0) + SHADOW_STEP_EPSILON;
-            continue;
+        if (cell & SDF_FULL_FLAG) != 0u {
+            return 0.0;
         }
-        let base = u32(index) * SHADOW_SLOT_WORDS;
-        let local = column & vec2<i32>(15);
-        let tile = u32((local.y >> 2u) * 4 + (local.x >> 2u));
-        // Above this 4×4 tile.
-        if p.y >= f32(shadow_bits[base + SHADOW_BIT_WORDS + SHADOW_COLUMNS + tile]) {
-            t = shadow_box_exit(p, origin, inv_dir, positive, moving, 4.0) + SHADOW_STEP_EPSILON;
-            continue;
-        }
-        let column_id = u32(local.y * 16 + local.x);
-        // Low 16 bits: height (the rest holds materials for water reflections).
-        let height = shadow_bits[base + SHADOW_BIT_WORDS + column_id] & 0xffffu;
-        let t_out = shadow_box_exit(p, origin, inv_dir, positive, moving, 1.0);
-        if p.y < f32(height) {
-            // The vertical run of cells crossed inside this column.
-            let y0 = u32(floor(max(p.y, 0.0)));
-            let y1 = max(min(u32(floor(origin.y + sun.y * (t_out - 1e-4))), height - 1u), y0);
-            if shadow_run_hit(base + column_id * SHADOW_COLUMN_WORDS, y0, y1) {
-                return 0.0;
+
+        // Partly filled brick. Its 4×4 columns are exactly one tile of the
+        // slot's height pyramid: a climbing ray that enters above the
+        // tile's highest occluder cannot hit anything in it (one read
+        // instead of a column walk; matters for low, grazing rays).
+        let brick_exit = min(min(t_brick.x, t_brick.y), t_brick.z);
+        let slot_base = u32(index) * SHADOW_SLOT_WORDS;
+        let tile = u32((brick.z & 3) * 4 + (brick.x & 3));
+        if y < f32(shadow_bits[slot_base + SHADOW_BIT_WORDS + SHADOW_COLUMNS + tile]) {
+            // Otherwise walk its columns.
+            let bits_base = slot_base + (u32(max(brick.y, 0)) >> 3u);
+            let brick_bottom = brick.y * 4;
+            let brick_min = brick.xz * 4;
+            var column = clamp(
+                vec2<i32>(floor(origin.xz + sun.xz * (t + SHADOW_STEP_EPSILON))),
+                brick_min,
+                brick_min + vec2<i32>(3),
+            );
+            var t_column = select(
+                vec2<f32>(1e30),
+                (vec2<f32>(column) + column_offset - origin.xz) * inv_dir.xz,
+                moving.xz,
+            );
+            var t_in = t;
+            for (var j = 0; j < 8; j++) {
+                let t_out = min(min(t_column.x, t_column.y), brick_exit);
+                // The cells of this column the ray crosses inside the brick.
+                let y0 = max(max(i32(floor(origin.y + sun.y * t_in)), brick_bottom), 0);
+                let y1 = min(i32(floor(origin.y + sun.y * (t_out - 1e-4))), brick_bottom + 3);
+                if y1 >= y0 {
+                    let local = column & vec2<i32>(15);
+                    let word = shadow_bits[bits_base + u32(local.y * 16 + local.x) * SHADOW_COLUMN_WORDS];
+                    let mask = ((1u << u32(y1 - y0 + 1)) - 1u) << (u32(y0) & 31u);
+                    if (word & mask) != 0u {
+                        return 0.0;
+                    }
+                }
+                if t_out >= brick_exit {
+                    break;
+                }
+                t_in = t_out;
+                if t_column.x <= t_column.y {
+                    t_column.x += column_delta.x;
+                    column.x += brick_step.x;
+                } else {
+                    t_column.y += column_delta.y;
+                    column.y += brick_step.z;
+                }
+                if any((column >> vec2<u32>(2u)) != brick.xz) {
+                    break;
+                }
             }
         }
-        t = t_out + SHADOW_STEP_EPSILON;
+
+        // 3-D DDA step into the neighbouring brick (branchless axis pick).
+        let step_x = t_brick.x <= t_brick.y && t_brick.x <= t_brick.z;
+        let step_y = !step_x && t_brick.y <= t_brick.z;
+        let axis = vec3<bool>(step_x, step_y, !step_x && !step_y);
+        t = brick_exit;
+        t_brick += select(vec3<f32>(0.0), brick_delta, axis);
+        brick += select(vec3<i32>(0), brick_step, axis);
     }
     return 1.0;
 }
+
+/// 1 when `pos` (on a face with normal `normal`) sees the sun, 0 in shadow,
+/// using the near grid only (anything it cannot see counts as lit).
+fn trace_sun_steps(pos: vec3<f32>, normal: vec3<f32>, sun: vec3<f32>, max_t: f32, max_steps: i32) -> f32 {
+    let visibility = trace_sun_near(pos, normal, sun, max_t, max_steps);
+    return select(visibility, 1.0, visibility < 0.0);
+}
+
+/// [`trace_sun_steps`] with the default step limit.
+fn trace_sun(pos: vec3<f32>, normal: vec3<f32>, sun: vec3<f32>, max_t: f32) -> f32 {
+    return trace_sun_steps(pos, normal, sun, max_t, SHADOW_MAX_ITERATIONS);
+}
+// @shadow-trace-end
 
 fn fast_global_illumination(
     normal:          vec3<f32>,
@@ -309,7 +381,9 @@ fn aerial_fog(world_pos: vec3<f32>) -> vec4<f32> {
 }
 
 struct VertexOutput {
-    @builtin(position) clip_position: vec4<f32>,
+    // Invariant: the depth prepass (`vs_depth`) and the shading pass must
+    // produce bit-identical depth for the `Equal` depth test.
+    @invariant @builtin(position) clip_position: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) uv:        vec2<f32>,
     @location(2) @interpolate(flat) tex_index: u32,
@@ -465,19 +539,54 @@ fn emissive_glow(t_idx: u32) -> vec3<f32> {
     return vec3<f32>(0.0);
 }
 
+struct QuadCorner {
+    quad: PackedQuad,
+    corner: u32,
+    n_idx: u32,
+    t_idx: u32,
+    width: f32,
+    height: f32,
+    world_position: vec3<f32>,
+};
+
+/// Position of one pulled quad corner; shared by `vs_main` and `vs_depth`
+/// so both compute the clip position with the same expression.
+fn quad_corner(vertex_id: u32, subchunk_id: u32) -> QuadCorner {
+    var c: QuadCorner;
+    c.quad = quads[vertex_id / 4u];
+    let diagonal = (c.quad.origin_and_face >> 30u) & 0x1u;
+    c.corner = (vertex_id + diagonal) % 4u;
+    c.n_idx = (c.quad.origin_and_face >> 18u) & 0x7u;
+    c.t_idx = (c.quad.size_material_ao >> 12u) & 0xffu;
+    c.width = f32(c.quad.size_material_ao & 0x3fu) * 0.5;
+    c.height = f32((c.quad.size_material_ao >> 6u) & 0x3fu) * 0.5;
+    let local_origin = vec3<f32>(
+        f32(c.quad.origin_and_face & 0x3fu), f32((c.quad.origin_and_face >> 6u) & 0x3fu), f32((c.quad.origin_and_face >> 12u) & 0x3fu),
+    ) * 0.5;
+    let edge_u = array<vec3<f32>, 6>(vec3(0.,0.,1.), vec3(0.,0.,-1.), vec3(0.,0.,-1.), vec3(0.,0.,1.), vec3(-1.,0.,0.), vec3(1.,0.,0.))[c.n_idx];
+    let edge_v = array<vec3<f32>, 6>(vec3(0.,1.,0.), vec3(0.,1.,0.), vec3(1.,0.,0.), vec3(1.,0.,0.), vec3(0.,1.,0.), vec3(0.,1.,0.))[c.n_idx];
+    let position_corners = array<vec2<f32>, 4>(vec2(0.,0.), vec2(1.,0.), vec2(1.,1.), vec2(0.,1.));
+    let local_position = local_origin + edge_u * (position_corners[c.corner].x * c.width) + edge_v * (position_corners[c.corner].y * c.height);
+    c.world_position = subchunks[subchunk_id].aabb_min.xyz + local_position;
+    return c;
+}
+
+fn corner_uv(c: QuadCorner) -> vec2<f32> {
+    let texture_corners = array<vec2<f32>, 4>(vec2(0.,1.), vec2(1.,1.), vec2(1.,0.), vec2(0.,0.));
+    return texture_corners[c.corner] * vec2(c.width, c.height);
+}
+
 fn pulled_vertex(vertex_id: u32, draw_instance_id: u32) -> VertexOutput {
-    let subchunk_id = draw_instance_id;
+    let c = quad_corner(vertex_id, draw_instance_id);
+    let quad = c.quad;
+    let corner = c.corner;
+    let n_idx = c.n_idx;
+    let t_idx = c.t_idx;
+    let world_position = c.world_position;
     // Indexed: 4 unique vertices per quad, triangulated by the shared index
     // pattern (0,1,2)(0,2,3). Rotating the corners by one turns that into
     // the other diagonal (1,2,3)(1,3,0), so AO-driven diagonal flips need no
     // second index pattern.
-    let quad = quads[vertex_id / 4u];
-    let diagonal = (quad.origin_and_face >> 30u) & 0x1u;
-    let corner = (vertex_id + diagonal) % 4u;
-    let n_idx = (quad.origin_and_face >> 18u) & 0x7u;
-    let t_idx = (quad.size_material_ao >> 12u) & 0xffu;
-    let width = f32(quad.size_material_ao & 0x3fu) * 0.5;
-    let height = f32((quad.size_material_ao >> 6u) & 0x3fu) * 0.5;
     let ao_raw = (quad.size_material_ao >> (20u + corner * 2u)) & 0x3u;
     let color_bits = (quad.origin_and_face >> 21u) & 0x1ffu;
     let color = vec3<f32>(
@@ -485,21 +594,11 @@ fn pulled_vertex(vertex_id: u32, draw_instance_id: u32) -> VertexOutput {
         f32((color_bits >> 3u) & 0x7u),
         f32((color_bits >> 6u) & 0x7u),
     ) / 7.0;
-    let local_origin = vec3<f32>(
-        f32(quad.origin_and_face & 0x3fu), f32((quad.origin_and_face >> 6u) & 0x3fu), f32((quad.origin_and_face >> 12u) & 0x3fu),
-    ) * 0.5;
-
-    let edge_u = array<vec3<f32>, 6>(vec3(0.,0.,1.), vec3(0.,0.,-1.), vec3(0.,0.,-1.), vec3(0.,0.,1.), vec3(-1.,0.,0.), vec3(1.,0.,0.))[n_idx];
-    let edge_v = array<vec3<f32>, 6>(vec3(0.,1.,0.), vec3(0.,1.,0.), vec3(1.,0.,0.), vec3(1.,0.,0.), vec3(0.,1.,0.), vec3(0.,1.,0.))[n_idx];
-    let position_corners = array<vec2<f32>, 4>(vec2(0.,0.), vec2(1.,0.), vec2(1.,1.), vec2(0.,1.));
-    let texture_corners = array<vec2<f32>, 4>(vec2(0.,1.), vec2(1.,1.), vec2(1.,0.), vec2(0.,0.));
-    let local_position = local_origin + edge_u * (position_corners[corner].x * width) + edge_v * (position_corners[corner].y * height);
-    let world_position = subchunks[subchunk_id].aabb_min.xyz + local_position;
 
     var out: VertexOutput;
     out.clip_position = uniforms.view_proj * vec4<f32>(world_position, 1.0);
     out.world_pos     = world_position;
-    out.uv = texture_corners[corner] * vec2(width, height);
+    out.uv = corner_uv(c);
     out.tex_index = t_idx;
     out.tint = quad.size_material_ao >> 28u;
     out.tint_color = climate_tint_color(t_idx, out.tint);
@@ -520,6 +619,31 @@ fn pulled_vertex(vertex_id: u32, draw_instance_id: u32) -> VertexOutput {
 @vertex
 fn vs_main(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) subchunk_id: u32) -> VertexOutput {
     return pulled_vertex(vertex_id, subchunk_id);
+}
+
+struct DepthOutput {
+    @invariant @builtin(position) clip_position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) tex_index: u32,
+};
+
+/// Depth prepass: position only (plus the atlas lookup for cutouts), none
+/// of the per-vertex lighting.
+@vertex
+fn vs_depth(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) subchunk_id: u32) -> DepthOutput {
+    let c = quad_corner(vertex_id, subchunk_id);
+    var out: DepthOutput;
+    out.clip_position = uniforms.view_proj * vec4<f32>(c.world_position, 1.0);
+    out.uv = corner_uv(c);
+    out.tex_index = c.t_idx;
+    return out;
+}
+
+/// Depth prepass of alpha-tested blocks: only the alpha test.
+@fragment
+fn fs_depth_cutout(in: DepthOutput) {
+    let alpha = textureSample(texture_atlas, texture_sampler, fract(in.uv), i32(in.tex_index)).a;
+    if alpha < 0.5 { discard; }
 }
 
 /// Recolours grass and leaves texels to the column's climate colour while
@@ -545,21 +669,22 @@ fn shadow_ray(in: VertexOutput, pos: vec3<f32>) -> f32 {
     return trace_sun(pos, NORMALS[in.normal_index], uniforms.sun_dir, 256.0);
 }
 
-/// Everything after the texture fetch: the sun shadow ray (only for
-/// surfaces facing the sun), the tint, the lighting multiply and fog.
-fn shade(in: VertexOutput, texel: vec3<f32>) -> vec4<f32> {
-    // Screen-space footprint of the pixel on its face, taken in uniform
-    // control flow (needed for the edge anti-aliasing below).
-    let footprint_x = dpdx(in.world_pos);
-    let footprint_y = dpdy(in.world_pos);
-
-    // Surfaces facing away from the sun (or lit so faintly that the
-    // difference is invisible) and fully fogged pixels skip the ray.
+/// True when this fragment needs the traced sun visibility: it faces the
+/// sun, is not fully fogged, and lies within the traced range.
+fn sun_trace_wanted(in: VertexOutput) -> bool {
     let wants_sun = max(in.sun.r, max(in.sun.g, in.sun.b)) > 0.01 && in.fog.a < 0.98;
     let params = shadow_grid.params;
     let dist = length(in.world_pos - uniforms.camera_pos);
-    let traced_here = wants_sun && params.x > 0.5 && uniforms.sun_dir.y > 0.0 && dist < params.y;
+    return wants_sun && params.x > 0.5 && uniforms.sun_dir.y > 0.0 && dist < params.y;
+}
 
+/// Sun visibility traced in the fragment shader itself (dynamic models,
+/// which are not part of the depth prepass). Must be called in uniform
+/// control flow (it uses screen-space derivatives).
+fn traced_visibility(in: VertexOutput) -> f32 {
+    let footprint_x = dpdx(in.world_pos);
+    let footprint_y = dpdy(in.world_pos);
+    let traced_here = sun_trace_wanted(in);
     var traced = 1.0;
     if traced_here {
         traced = shadow_ray(in, in.world_pos);
@@ -578,6 +703,42 @@ fn shade(in: VertexOutput, texel: vec3<f32>) -> vec4<f32> {
             + shadow_ray(in, in.world_pos + o2)
             + shadow_ray(in, in.world_pos - o2)) * 0.2;
     }
+    return traced;
+}
+
+/// Sun visibility from the deferred shadow mask. The mask was traced from
+/// the pixel's nearest depth sample; a fragment that is not that surface
+/// (the far side of an anti-aliased silhouette) traces its own ray.
+/// Within this distance a fragment the mask does not describe traces its own
+/// ray; further away it takes the mask anyway (a coarse far shadow is not
+/// worth a ray). Mirrors `NEAR_RAY_DISTANCE` in shadow_grid.rs.
+const NEAR_RAY_DISTANCE: f32 = 96.0;
+
+/// `footprint` is the world-space size of the pixel on its face: the
+/// nearest depth sample may lie up to about that far from the pixel centre
+/// on the same (steeply viewed) face.
+fn masked_visibility(in: VertexOutput, footprint: f32) -> f32 {
+    let pixel = vec2<i32>(in.clip_position.xy);
+    let nearest = textureLoad(resolved_depth, pixel, 0).r;
+    let uv = in.clip_position.xy / vec2<f32>(textureDimensions(resolved_depth));
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let h = uniforms.inv_view_proj * vec4<f32>(ndc, nearest, 1.0);
+    let dist = length(in.world_pos - uniforms.camera_pos);
+    if dist >= NEAR_RAY_DISTANCE
+        || (nearest < 1.0 && length(h.xyz / h.w - in.world_pos) <= 0.05 + dist * 0.01 + footprint) {
+        return textureLoad(shadow_mask, pixel, 0).r;
+    }
+    return shadow_ray(in, in.world_pos);
+}
+
+/// Everything after the texture fetch and the shadow lookup: the tint, the
+/// lighting multiply and fog. `traced` is the sun visibility, used only
+/// where `sun_trace_wanted` holds.
+fn shade(in: VertexOutput, texel: vec3<f32>, traced: f32) -> vec4<f32> {
+    let wants_sun = max(in.sun.r, max(in.sun.g, in.sun.b)) > 0.01 && in.fog.a < 0.98;
+    let params = shadow_grid.params;
+    let dist = length(in.world_pos - uniforms.camera_pos);
+    let traced_here = sun_trace_wanted(in);
 
     var light = in.light;
     if wants_sun {
@@ -610,17 +771,27 @@ fn shade(in: VertexOutput, texel: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(color, 1.0);
 }
 
-/// Fully opaque blocks: no `discard`, so early depth testing stays on.
+/// Terrain shading pass. Runs after the depth prepass with an `Equal` depth
+/// test, so alpha-tested blocks need no `discard` here (their cut-out texels
+/// never reached the depth buffer) and early depth testing stays on for all
+/// terrain. Sun visibility comes from the deferred shadow mask.
 @fragment
 fn fs_opaque(in: VertexOutput) -> @location(0) vec4<f32> {
     let tex = textureSample(texture_atlas, texture_sampler, fract(in.uv), i32(in.tex_index));
-    return shade(in, tex.rgb);
+    let footprint = max(length(dpdx(in.world_pos)), length(dpdy(in.world_pos)));
+    var traced = 1.0;
+    if sun_trace_wanted(in) {
+        traced = masked_visibility(in, footprint);
+    }
+    return shade(in, tex.rgb, traced);
 }
 
-/// Alpha-tested blocks (leaves, dead bushes) and dynamic models.
+/// Alpha-tested dynamic models (remote players): no prepass, so they keep
+/// the alpha test and trace their own shadow rays.
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let tex = textureSample(texture_atlas, texture_sampler, fract(in.uv), i32(in.tex_index));
+    let traced = traced_visibility(in);
     if tex.a < 0.5 { discard; }
-    return shade(in, tex.rgb);
+    return shade(in, tex.rgb, traced);
 }
