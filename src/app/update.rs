@@ -227,6 +227,15 @@ impl State {
             subchunk_y: sy,
         };
 
+        // Exact extents of what this subchunk draws, for culling.
+        let cull_bounds = minerust::render::indirect::CullBounds::from_mesh(
+            &result.terrain,
+            &result.terrain_far,
+            &result.terrain_lod,
+            &result.water,
+            &result.water_far,
+        );
+
         let terrain_uploaded = self.indirect_manager.upload_terrain_variants(
             &self.device,
             &self.queue,
@@ -265,6 +274,7 @@ impl State {
             &self.queue,
             key,
             &aabb_copy,
+            cull_bounds,
             &self.water_indirect_manager,
         );
 

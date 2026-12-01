@@ -490,6 +490,8 @@ impl State {
             eye_pos.into(),
             hiz_size_f,
             [self.config.width as f32, self.config.height as f32],
+            // Underwater, terrain beyond this range is already fully fogged.
+            if is_underwater > 0.5 { minerust::UNDERWATER_RANGE } else { 0.0 },
         );
 
         // ── Terrain depth prepass ─────────────────────────────────────────── //

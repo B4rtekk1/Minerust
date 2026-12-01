@@ -13,6 +13,9 @@ struct SubchunkMeta {
     terrain_far_groups_b: vec4<u32>,
     terrain_lod_groups_a: vec4<u32>,
     terrain_lod_groups_b: vec4<u32>,
+    // Per near-terrain draw group: [min corner | valid << 31, max corner]
+    // as packed 6-bit half-block coordinates (see CullBounds in indirect.rs).
+    group_bounds: array<vec4<u32>, 4>,
 }
 
 struct DrawIndirect {
@@ -39,6 +42,9 @@ struct CullUniforms {
     subchunk_count: u32,
     hiz_size: vec2<f32>,
     screen_size: vec2<f32>,
+    /// Underwater only: terrain at least this far away (horizontally) is
+    /// fully fogged, so it is not drawn. 0 above water.
+    underwater_range: f32,
 }
 
 @group(0) @binding(0)
@@ -249,8 +255,20 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         return;
     }
 
-    let aabb_min = subchunk.aabb_min.xyz;
-    let aabb_max = subchunk.aabb_max.xyz;
+    // The cell's corner is the origin of the quads' local coordinates; the
+    // geometry usually fills only part of the cell, and its exact extent
+    // (see `pack_tight_bounds` in indirect.rs) makes every test below sharper.
+    let tight_max_bits = bitcast<u32>(subchunk.aabb_max.w);
+    var aabb_min = subchunk.aabb_min.xyz;
+    var aabb_max = subchunk.aabb_max.xyz;
+    if ((tight_max_bits >> 22u) & 1u) != 0u {
+        let tight_min_bits = bitcast<u32>(subchunk.aabb_min.w);
+        let origin = subchunk.aabb_min.xyz;
+        let lo = vec3<u32>(tight_min_bits & 63u, (tight_min_bits >> 6u) & 63u, (tight_min_bits >> 12u) & 63u);
+        let hi = vec3<u32>(tight_max_bits & 63u, (tight_max_bits >> 6u) & 63u, (tight_max_bits >> 12u) & 63u);
+        aabb_min = max(origin + vec3<f32>(lo) * 0.5, origin);
+        aabb_max = min(origin + vec3<f32>(hi) * 0.5, subchunk.aabb_max.xyz);
+    }
 
     if !is_frustum_visible(aabb_min, aabb_max) {
         return;
@@ -264,13 +282,19 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var terrain_draw_data = subchunk.terrain_draw_data;
     var terrain_groups_a = subchunk.terrain_groups_a;
     var terrain_groups_b = subchunk.terrain_groups_b;
+    var near_variant = true;
     if terrain_distance >= TERRAIN_FAR_DISTANCE && subchunk.terrain_far_draw_data.w != 0u {
+        near_variant = false;
         terrain_draw_data = subchunk.terrain_far_draw_data;
         terrain_groups_a = subchunk.terrain_far_groups_a;
         terrain_groups_b = subchunk.terrain_far_groups_b;
     }
 
-    if terrain_draw_data.w != 0u {
+    // Underwater, everything this far away is fully fogged: skip it.
+    let fogged_out = cull_uniforms.underwater_range > 0.0
+        && terrain_distance >= cull_uniforms.underwater_range;
+
+    if terrain_draw_data.w != 0u && !fogged_out {
         // One draw per face direction that can face the camera: roughly half
         // of all faces are skipped before vertex work and rasterization.
         let groups = array<u32, 7>(
@@ -280,19 +304,47 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             terrain_groups_b.z,
         );
         let bucket = distance_bucket(aabb_min, aabb_max);
+        // Each near draw group has its own exact extent: a Hi-Z test of the
+        // group alone rejects e.g. the side faces of a subchunk that lie
+        // behind a hill even though its top faces are visible. The far
+        // variants have no per-group bounds (distant, cheap geometry).
         // `terrain_draw_data.y` is the first vertex of the 6-per-quad
         // stream; terrain draws are indexed and address quads directly.
         var first_quad = terrain_draw_data.y / 6u;
-        for (var dir = 0u; dir < 6u; dir++) {
+        for (var dir = 0u; dir < 7u; dir++) {
             let quads = groups[dir];
-            if quads != 0u && direction_visible(dir, aabb_min, aabb_max) {
-                emit_terrain(quads, first_quad, idx, bucket);
+            if quads != 0u {
+                var group_min = aabb_min;
+                var group_max = aabb_max;
+                var bounded = false;
+                if near_variant {
+                    let word = dir * 2u;
+                    let lo_word = subchunk.group_bounds[word >> 2u][word & 3u];
+                    let hi_word = subchunk.group_bounds[(word + 1u) >> 2u][(word + 1u) & 3u];
+                    if (lo_word >> 31u) != 0u {
+                        let origin = subchunk.aabb_min.xyz;
+                        let lo = vec3<u32>(lo_word & 63u, (lo_word >> 6u) & 63u, (lo_word >> 12u) & 63u);
+                        let hi = vec3<u32>(hi_word & 63u, (hi_word >> 6u) & 63u, (hi_word >> 12u) & 63u);
+                        group_min = origin + vec3<f32>(lo) * 0.5;
+                        group_max = origin + vec3<f32>(hi) * 0.5;
+                        bounded = true;
+                    }
+                }
+                // The cutout group (7th) draws every direction.
+                var visible = dir == 6u || direction_visible(dir, group_min, group_max);
+                if visible && bounded {
+                    visible = is_occlusion_visible(group_min, group_max);
+                }
+                if visible {
+                    if dir == 6u {
+                        let slot = atomicAdd(&cutout_visible_count, 1u);
+                        cutout_draw_commands[slot] = indexed_draw(quads, first_quad, idx);
+                    } else {
+                        emit_terrain(quads, first_quad, idx, bucket);
+                    }
+                }
             }
             first_quad += quads;
-        }
-        if groups[6] != 0u {
-            let slot = atomicAdd(&cutout_visible_count, 1u);
-            cutout_draw_commands[slot] = indexed_draw(groups[6], first_quad, idx);
         }
     }
     if subchunk.water_draw_data.w != 0u {

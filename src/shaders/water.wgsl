@@ -316,6 +316,9 @@ struct SubchunkMeta {
     terrain_far_groups_b: vec4<u32>,
     terrain_lod_groups_a: vec4<u32>,
     terrain_lod_groups_b: vec4<u32>,
+    // Per near-terrain draw group: [min corner | valid << 31, max corner]
+    // as packed 6-bit half-block coordinates (see CullBounds in indirect.rs).
+    group_bounds: array<vec4<u32>, 4>,
 }
 @group(1) @binding(0) var<storage, read> quads: array<PackedQuad>;
 @group(1) @binding(1) var<storage, read> subchunks: array<SubchunkMeta>;

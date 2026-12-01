@@ -94,9 +94,11 @@ pub const SORT_BUCKETS: usize = 8;
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct SubchunkGpuMeta {
-    /// World-space AABB minimum corner (w component unused, set to 0).
+    /// World-space AABB minimum corner. This is also the origin of the
+    /// subchunk's local quad coordinates. `w` carries the minimum corner of
+    /// the tight geometry bounds, see [`pack_tight_bounds`].
     pub aabb_min: [f32; 4],
-    /// World-space AABB maximum corner (w component unused).
+    /// World-space AABB maximum corner; `w` carries the tight maximum corner.
     pub aabb_max: [f32; 4],
     /// Terrain draw arguments: `[vertex_count, first_vertex, unused, active]`.
     pub terrain_draw_data: [u32; 4],
@@ -116,6 +118,121 @@ pub struct SubchunkGpuMeta {
     /// LOD quad counts, split into the same seven draw groups.
     pub terrain_lod_groups_a: [u32; 4],
     pub terrain_lod_groups_b: [u32; 4],
+    /// Exact extent of each near terrain draw group (see [`CullBounds`]): two
+    /// words per group, minimum corner (bit 31 marks it valid) then maximum.
+    pub group_bounds: [[u32; 4]; 4],
+}
+
+/// Exact geometry extents of one subchunk, for the culling shader.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct CullBounds {
+    /// Whole-subchunk bounds, packed by [`pack_tight_bounds`].
+    pub tight: [f32; 2],
+    /// Per near-terrain draw group (face directions and cutout) bounds.
+    pub groups: [[u32; 4]; 4],
+}
+
+impl CullBounds {
+    /// Bounds of a freshly meshed subchunk. Water gets a margin for its wave
+    /// displacement.
+    pub fn from_mesh(
+        terrain: &[PackedQuad],
+        terrain_far: &[PackedQuad],
+        terrain_lod: &[PackedQuad],
+        water: &[PackedQuad],
+        water_far: &[PackedQuad],
+    ) -> Self {
+        let tight = pack_tight_bounds(&[
+            (terrain, 0),
+            (terrain_far, 0),
+            (terrain_lod, 0),
+            (water, 2),
+            (water_far, 2),
+        ]);
+        let mut extents: [Option<([i32; 3], [i32; 3])>; TERRAIN_GROUPS] = [None; TERRAIN_GROUPS];
+        for quad in terrain {
+            let (lo, hi) = quad_extent(quad, 0);
+            let slot = &mut extents[quad.terrain_group()];
+            *slot = Some(match *slot {
+                None => (lo, hi),
+                Some((l, h)) => (
+                    [l[0].min(lo[0]), l[1].min(lo[1]), l[2].min(lo[2])],
+                    [h[0].max(hi[0]), h[1].max(hi[1]), h[2].max(hi[2])],
+                ),
+            });
+        }
+        let mut words = [0u32; 16];
+        for (group, extent) in extents.iter().enumerate() {
+            if let Some((lo, hi)) = extent {
+                words[group * 2] = pack_corner(*lo) | (1 << 31);
+                words[group * 2 + 1] = pack_corner(*hi);
+            }
+        }
+        let groups = std::array::from_fn(|row| std::array::from_fn(|i| words[row * 4 + i]));
+        Self { tight, groups }
+    }
+}
+
+/// Three 6-bit half-block coordinates in one word.
+fn pack_corner(v: [i32; 3]) -> u32 {
+    let c = |x: i32| x.clamp(0, 63) as u32;
+    c(v[0]) | (c(v[1]) << 6) | (c(v[2]) << 12)
+}
+
+/// Extent of one quad in half blocks relative to its subchunk, grown by
+/// `margin` on every side.
+fn quad_extent(quad: &PackedQuad, margin: i32) -> ([i32; 3], [i32; 3]) {
+    // Edge directions of each face, as in `quad_corner` in terrain.wgsl.
+    const EDGE_U: [[i32; 3]; 6] =
+        [[0, 0, 1], [0, 0, -1], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]];
+    const EDGE_V: [[i32; 3]; 6] =
+        [[0, 1, 0], [0, 1, 0], [1, 0, 0], [1, 0, 0], [0, 1, 0], [0, 1, 0]];
+    let bits = quad.origin_and_face;
+    let origin = [(bits & 63) as i32, ((bits >> 6) & 63) as i32, ((bits >> 12) & 63) as i32];
+    let face = ((bits >> 18) & 7) as usize % 6;
+    let width = (quad.size_material_ao & 63) as i32;
+    let height = ((quad.size_material_ao >> 6) & 63) as i32;
+    let mut lo = [0; 3];
+    let mut hi = [0; 3];
+    for axis in 0..3 {
+        let du = EDGE_U[face][axis] * width;
+        let dv = EDGE_V[face][axis] * height;
+        lo[axis] = origin[axis] + du.min(0) + dv.min(0) - margin;
+        hi[axis] = origin[axis] + du.max(0) + dv.max(0) + margin;
+    }
+    (lo, hi)
+}
+
+/// Packs the exact extent of a subchunk's geometry for the culling shader.
+///
+/// Quads are positioned in half blocks relative to the subchunk origin, so
+/// the extent is three 6-bit values per corner. Each corner travels in the
+/// otherwise unused `w` of the AABB corners, as the mantissa of a float with
+/// a fixed exponent (a plain integer bit pattern would be a denormal) and
+/// bit 22 of the maximum set to mark the bounds valid. `groups` pairs each
+/// quad list with a safety margin in half blocks (water is displaced by waves).
+/// Returns `[0.0, 0.0]` (no bounds: the shader falls back to the full cell)
+/// when there is no geometry.
+pub fn pack_tight_bounds(groups: &[(&[PackedQuad], i32)]) -> [f32; 2] {
+    let mut lo = [i32::MAX; 3];
+    let mut hi = [i32::MIN; 3];
+    for &(quads, margin) in groups {
+        for quad in quads {
+            let (l, h) = quad_extent(quad, margin);
+            for axis in 0..3 {
+                lo[axis] = lo[axis].min(l[axis]);
+                hi[axis] = hi[axis].max(h[axis]);
+            }
+        }
+    }
+    if lo[0] == i32::MAX {
+        return [0.0, 0.0];
+    }
+    const EXPONENT: u32 = 0x3F80_0000;
+    [
+        f32::from_bits(EXPONENT | pack_corner(lo)),
+        f32::from_bits(EXPONENT | pack_corner(hi) | (1 << 22)),
+    ]
 }
 
 /// Terrain draws emitted per visible subchunk at most: one per face direction.
@@ -141,6 +258,10 @@ pub struct CullUniforms {
     pub hiz_size: [f32; 2],
     /// Dimensions of the render target in pixels.
     pub screen_size: [f32; 2],
+    /// Horizontal range (blocks) beyond which terrain is fully fogged while
+    /// the camera is underwater and is not drawn; 0 when above water.
+    pub underwater_range: f32,
+    pub _pad: [f32; 3],
 }
 
 /// Uniquely identifies a subchunk by its chunk column and vertical slice index.
@@ -419,7 +540,7 @@ pub struct IndirectManager {
     cull_allocations: FxHashMap<SubchunkKey, usize>,
     /// CPU copy of the AABB for every shared metadata slot. This lets a quad
     /// arena relocation rebuild draw ranges for all live subchunks.
-    cull_aabbs: FxHashMap<SubchunkKey, AABB>,
+    cull_aabbs: FxHashMap<SubchunkKey, (AABB, CullBounds)>,
     /// One past the highest culling slot, bounding the single dispatch.
     max_slot_bound: u32,
     free_slots: Vec<usize>,
@@ -1257,6 +1378,7 @@ impl IndirectManager {
         queue: &wgpu::Queue,
         key: SubchunkKey,
         aabb: &AABB,
+        bounds: CullBounds,
         water: &IndirectManager,
     ) {
         let terrain_ranges = self
@@ -1321,10 +1443,10 @@ impl IndirectManager {
         };
 
         let meta = if has_geometry {
-            self.cull_aabbs.insert(key, *aabb);
+            self.cull_aabbs.insert(key, (*aabb, bounds));
             SubchunkGpuMeta {
-                aabb_min: [aabb.min.x, aabb.min.y, aabb.min.z, 0.0],
-                aabb_max: [aabb.max.x, aabb.max.y, aabb.max.z, 0.0],
+                aabb_min: [aabb.min.x, aabb.min.y, aabb.min.z, bounds.tight[0]],
+                aabb_max: [aabb.max.x, aabb.max.y, aabb.max.z, bounds.tight[1]],
                 terrain_draw_data: terrain_draw,
                 water_draw_data: water_draw,
                 terrain_far_draw_data: terrain_far_draw,
@@ -1335,6 +1457,7 @@ impl IndirectManager {
                 terrain_far_groups_b: far_range.group_fields().1,
                 terrain_lod_groups_a: lod_range.group_fields().0,
                 terrain_lod_groups_b: lod_range.group_fields().1,
+                group_bounds: bounds.groups,
             }
         } else {
             self.cull_aabbs.remove(&key);
@@ -1352,7 +1475,7 @@ impl IndirectManager {
     /// records are shared by the terrain and water managers.
     pub fn refresh_cull_metadata(&self, queue: &wgpu::Queue, water: &IndirectManager) {
         for (key, &slot) in &self.cull_allocations {
-            let aabb = self
+            let (aabb, bounds) = *self
                 .cull_aabbs
                 .get(key)
                 .expect("active culling slot is missing its AABB");
@@ -1380,8 +1503,8 @@ impl IndirectManager {
                 })
                 .unwrap_or([0; 4]);
             let meta = SubchunkGpuMeta {
-                aabb_min: [aabb.min.x, aabb.min.y, aabb.min.z, 0.0],
-                aabb_max: [aabb.max.x, aabb.max.y, aabb.max.z, 0.0],
+                aabb_min: [aabb.min.x, aabb.min.y, aabb.min.z, bounds.tight[0]],
+                aabb_max: [aabb.max.x, aabb.max.y, aabb.max.z, bounds.tight[1]],
                 terrain_draw_data: terrain_draw,
                 water_draw_data: water_draw,
                 terrain_far_draw_data: terrain_far_draw,
@@ -1392,6 +1515,7 @@ impl IndirectManager {
                 terrain_far_groups_b: far_range.group_fields().1,
                 terrain_lod_groups_a: lod_range.group_fields().0,
                 terrain_lod_groups_b: lod_range.group_fields().1,
+                group_bounds: bounds.groups,
             };
             queue.write_buffer(
                 self.subchunk_meta_buffer(),
@@ -1507,6 +1631,7 @@ impl IndirectManager {
         camera_pos: [f32; 3],
         hiz_size: [f32; 2],
         screen_size: [f32; 2],
+        underwater_range: f32,
     ) {
         // Counters are reset on the GPU timeline: no per-frame staging
         // uploads (each `queue.write_buffer` allocates a staging copy).
@@ -1534,6 +1659,7 @@ impl IndirectManager {
             camera_pos,
             hiz_size,
             screen_size,
+            underwater_range,
             &self.cull_uniforms_buffer,
             &self.visible_count_buffer,
             &self.visible_draw_commands_buffer,
@@ -1554,6 +1680,7 @@ impl IndirectManager {
         camera_pos: [f32; 3],
         hiz_size: [f32; 2],
         screen_size: [f32; 2],
+        underwater_range: f32,
         uniforms_buffer: &wgpu::Buffer,
         count_buffer: &wgpu::Buffer,
         commands_buffer: &wgpu::Buffer,
@@ -1590,6 +1717,8 @@ impl IndirectManager {
             subchunk_count: active,
             hiz_size,
             screen_size,
+            underwater_range,
+            _pad: [0.0; 3],
         };
         queue.write_buffer(uniforms_buffer, 0, bytemuck::bytes_of(&uniforms));
 
@@ -1726,7 +1855,7 @@ mod tests {
 
     #[test]
     fn terrain_variant_ranges_keep_grouped_offsets_and_fallbacks() {
-        assert_eq!(size_of::<SubchunkGpuMeta>(), 192);
+        assert_eq!(size_of::<SubchunkGpuMeta>(), 256);
 
         let near = [terrain_quad(0), terrain_quad(5)];
         let far = [terrain_quad(1)];

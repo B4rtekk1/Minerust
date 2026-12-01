@@ -64,7 +64,7 @@ const SHADOW_TRACE_DISTANCE: f32 = 64.0;
 
 // Few, jittered steps: the `denoise` pass below and the composite's
 // depth-aware upsample smooth the remaining noise.
-const MARCH_STEPS: i32 = 10;
+const MARCH_STEPS: i32 = 7;
 const MARCH_DISTANCE: f32 = 96.0;
 const SCATTERING: f32 = 0.02;
 const HG_G: f32 = 0.55;
@@ -95,12 +95,23 @@ fn world_from_ndc(ndc: vec2<f32>, depth: f32) -> vec3<f32> {
     return world_h.xyz / select(world_h.w, 1e-5, abs(world_h.w) < 1e-5);
 }
 
-fn depth_distance(pixel: vec2<u32>, depth_size: vec2<u32>) -> f32 {
-    let depth = textureLoad(scene_depth, vec2<i32>(pixel), 0).r;
+/// Distance of the nearest of the four depth samples of a 2×2 footprint
+/// (`MARCH_DISTANCE` for sky). The nearest sample is found in depth space and
+/// unprojected once, instead of unprojecting all four.
+fn footprint_distance(pixel: vec2<u32>, depth_size: vec2<u32>) -> f32 {
+    let last = depth_size - vec2<u32>(1u);
+    let next = min(pixel + vec2<u32>(1u), last);
+    let depth = min(
+        min(textureLoad(scene_depth, vec2<i32>(pixel), 0).r,
+            textureLoad(scene_depth, vec2<i32>(vec2<u32>(next.x, pixel.y)), 0).r),
+        min(textureLoad(scene_depth, vec2<i32>(vec2<u32>(pixel.x, next.y)), 0).r,
+            textureLoad(scene_depth, vec2<i32>(next), 0).r));
     if depth >= 0.9999 {
         return MARCH_DISTANCE;
     }
-    let uv = (vec2<f32>(pixel) + vec2<f32>(0.5)) / vec2<f32>(depth_size);
+    // Position of the pixel that holds the nearest depth is approximated by
+    // the footprint centre; the offset is under one depth pixel.
+    let uv = (vec2<f32>(pixel) + vec2<f32>(1.0)) / vec2<f32>(depth_size);
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     return min(length(world_from_ndc(ndc, depth) - uniforms.camera_pos), MARCH_DISTANCE);
 }
@@ -131,11 +142,7 @@ fn march(texel: vec2<u32>, out_size: vec2<u32>) -> vec4<f32> {
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let depth_size = textureDimensions(scene_depth);
     let depth_pixel = min(vec2<u32>(uv * vec2<f32>(depth_size)), depth_size - vec2<u32>(1u));
-    let depth_pixel_next = min(depth_pixel + vec2<u32>(1u), depth_size - vec2<u32>(1u));
-    let march_distance = min(
-        min(depth_distance(depth_pixel, depth_size), depth_distance(vec2<u32>(depth_pixel_next.x, depth_pixel.y), depth_size)),
-        min(depth_distance(vec2<u32>(depth_pixel.x, depth_pixel_next.y), depth_size), depth_distance(depth_pixel_next, depth_size))
-    );
+    let march_distance = footprint_distance(depth_pixel, depth_size);
 
     // Direction from a mid-depth point keeps sky texels stable; use the nearest
     // depth in a 2x2 footprint to avoid marching across foliage into the sky.
@@ -146,8 +153,8 @@ fn march(texel: vec2<u32>, out_size: vec2<u32>) -> vec4<f32> {
 
     let cos_theta = clamp(dot(ray_dir, light_dir), -1.0, 1.0);
     let g2 = HG_G * HG_G;
-    let phase = (1.0 - g2) / (12.56637 * pow(max(1.0 + g2 - 2.0 * HG_G * cos_theta, 1e-3), 1.5))
-        + 0.06;
+    let hg = max(1.0 + g2 - 2.0 * HG_G * cos_theta, 1e-3);
+    let phase = (1.0 - g2) / (12.56637 * hg * sqrt(hg)) + 0.06;
     let sun_color = mix(vec3<f32>(1.0, 0.62, 0.32), vec3<f32>(1.0, 0.93, 0.80),
         smoothstep(0.06, 0.55, sun_dir.y));
     let light_color = select(sun_color, vec3<f32>(0.42, 0.56, 1.0), use_moon);

@@ -82,12 +82,13 @@ fn luminance(color: vec3<f32>) -> f32 {
 }
 
 fn bright_pass(color: vec3<f32>) -> vec3<f32> {
-    let weight = smoothstep(0.68, 0.96, luminance(color));
-    return color * weight;
+    let t = clamp((luminance(color) - 0.68) * 3.5714286, 0.0, 1.0);
+    return color * (t * t);
 }
 
 fn screen_hash(pixel: vec2<f32>) -> f32 {
-    return fract(sin(dot(pixel, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+    // Interleaved gradient noise: no `sin`, well distributed for dithering.
+    return fract(52.9829189 * fract(dot(pixel, vec2<f32>(0.06711056, 0.00583715))));
 }
 
 fn world_from_ndc(ndc: vec2<f32>, depth: f32) -> vec3<f32> {
@@ -138,7 +139,22 @@ fn god_rays(uv: vec2<f32>, blur: f32) -> vec3<f32> {
     let ray_coord = uv * vec2<f32>(size_u) - vec2<f32>(0.5);
     let base = vec2<i32>(floor(ray_coord));
     let blend = fract(ray_coord);
+
+    let r00 = load_god_rays(base, size_u);
+    let r10 = load_god_rays(base + vec2<i32>(1, 0), size_u);
+    let r01 = load_god_rays(base + vec2<i32>(0, 1), size_u);
+    let r11 = load_god_rays(base + vec2<i32>(1, 1), size_u);
+
+    // No shafts anywhere in this footprint (sky, caves, shade): skip the
+    // depth unprojection and the weights altogether.
+    let peak = max(max(max(r00.r, r00.g), max(r00.b, r10.r)),
+                   max(max(r10.g, r10.b), max(max(r01.r, r01.g), max(r01.b, max(r11.r, max(r11.g, r11.b))))));
+    if peak < 0.0004 {
+        return vec3<f32>(0.0);
+    }
+
     let target_depth = scene_view_distance(uv);
+    let rays = array<vec4<f32>, 4>(r00, r10, r01, r11);
 
     // 2×2 bilateral upsample: bilinear weights scaled by depth similarity,
     // so shafts do not bleed across silhouettes such as leaves. The source
@@ -146,18 +162,18 @@ fn god_rays(uv: vec2<f32>, blur: f32) -> vec3<f32> {
     var weighted_rays = vec3<f32>(0.0);
     var weight_sum = 0.0;
     var bilinear_rays = vec3<f32>(0.0);
-    for (var y = 0; y <= 1; y++) {
+    for (var i = 0; i < 4; i++) {
+        let x = i & 1;
+        let y = i >> 1;
+        let wx = select(1.0 - blend.x, blend.x, x == 1);
         let wy = select(1.0 - blend.y, blend.y, y == 1);
-        for (var x = 0; x <= 1; x++) {
-            let wx = select(1.0 - blend.x, blend.x, x == 1);
-            let ray = load_god_rays(base + vec2<i32>(x, y), size_u);
-            let depth_inv_scale = 1.0 / max(max(ray.a, target_depth), 1.0);
-            let depth_weight = exp2(-abs(ray.a - target_depth) * depth_inv_scale * GOD_RAYS_DEPTH_EXP2_SCALE);
-            let weight = wx * wy * depth_weight;
-            weighted_rays += ray.rgb * weight;
-            weight_sum += weight;
-            bilinear_rays += ray.rgb * (wx * wy);
-        }
+        let ray = rays[i];
+        let depth_inv_scale = 1.0 / max(max(ray.a, target_depth), 1.0);
+        let depth_weight = exp2(-abs(ray.a - target_depth) * depth_inv_scale * GOD_RAYS_DEPTH_EXP2_SCALE);
+        let weight = wx * wy * depth_weight;
+        weighted_rays += ray.rgb * weight;
+        weight_sum += weight;
+        bilinear_rays += ray.rgb * (wx * wy);
     }
 
     if weight_sum > 1e-4 {

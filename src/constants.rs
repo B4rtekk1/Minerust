@@ -12,6 +12,12 @@ pub const SIMULATION_DISTANCE: i32 = RENDER_DISTANCE / 2;
 pub const GENERATION_DISTANCE: i32 = RENDER_DISTANCE + 2;
 pub const SEA_LEVEL: i32 = 64;
 
+/// Horizontal distance (blocks) at which terrain seen from underwater is
+/// fully fogged. Terrain beyond it is not drawn at all (see `cull.wgsl`), so
+/// the terrain shader must reach the backdrop colour by exactly this range.
+/// Mirrors `UNDERWATER_RANGE` in terrain.wgsl and cull.wgsl.
+pub const UNDERWATER_RANGE: f32 = 48.0;
+
 // Generation lattices and subchunk storage require exact cell boundaries.
 const _: () = {
     assert!(CHUNK_SIZE > 0 && WORLD_HEIGHT > 0 && SUBCHUNK_HEIGHT > 0);

@@ -318,6 +318,9 @@ struct SubchunkMeta {
     terrain_far_groups_b: vec4<u32>,
     terrain_lod_groups_a: vec4<u32>,
     terrain_lod_groups_b: vec4<u32>,
+    // Per near-terrain draw group: [min corner | valid << 31, max corner]
+    // as packed 6-bit half-block coordinates (see CullBounds in indirect.rs).
+    group_bounds: array<vec4<u32>, 4>,
 }
 @group(1) @binding(0) var<storage, read> quads: array<PackedQuad>;
 @group(1) @binding(1) var<storage, read> subchunks: array<SubchunkMeta>;
@@ -609,8 +612,12 @@ fn pulled_vertex(vertex_id: u32, draw_instance_id: u32) -> VertexOutput {
     let lighting = vertex_lighting(normal, color, ambient_occlusion, sky_level);
     let warm_block_light = vec3<f32>(1.0, 0.72, 0.42)
         * pow(block_light_level, 1.35) * ambient_occlusion * 1.6;
-    out.light = lighting.ambient + warm_block_light + emissive_glow(t_idx);
-    out.sun = lighting.sun;
+    // Sunlight and sky light reaching terrain under the sea are absorbed with
+    // depth, red first. Block light and glow are not.
+    let water_depth = max(uniforms.water_level + 1.0 - world_position.y, 0.0);
+    let water_absorption = exp2(-water_depth * vec3<f32>(0.145, 0.065, 0.029));
+    out.light = lighting.ambient * water_absorption + warm_block_light + emissive_glow(t_idx);
+    out.sun = vec4<f32>(lighting.sun.rgb * water_absorption, lighting.sun.a);
     out.normal_index = n_idx % 6u;
     out.fog = aerial_fog(world_position);
     return out;
@@ -731,6 +738,27 @@ fn masked_visibility(in: VertexOutput, footprint: f32) -> f32 {
     return shadow_ray(in, in.world_pos);
 }
 
+/// Horizontal distance at which terrain seen from underwater is fully fogged;
+/// terrain beyond it is culled (UNDERWATER_RANGE in constants.rs, cull.wgsl).
+const UNDERWATER_RANGE: f32 = 48.0;
+
+/// What the sky pass draws behind everything while the camera is underwater
+/// (`underwater_color` in sky.wgsl). Fully fogged terrain must match it
+/// exactly, since terrain beyond the range is not drawn.
+fn underwater_backdrop(frag_xy: vec2<f32>, world_pos: vec3<f32>) -> vec3<f32> {
+    let ndc = vec2<f32>(frag_xy.x / uniforms.screen_size.x * 2.0 - 1.0,
+                        1.0 - frag_xy.y / uniforms.screen_size.y * 2.0);
+    let uv = ndc * 0.5 + 0.5;
+    let time = uniforms.time;
+    let ripples  = sin(uv.x * 12.0 + time * 1.8) * sin(uv.y * 8.5 - time * 1.2);
+    let caustics = ripples * 0.03 + sin((uv.x + uv.y) * 16.0 + time * 0.7) * 0.015;
+    let depth_fog = mix(vec3<f32>(0.012, 0.075, 0.22), vec3<f32>(0.05, 0.20, 0.36), uv.y);
+    let up = max(0.0, normalize(world_pos - uniforms.camera_pos).y);
+    let light_rays = up * up * (sin(uv.x * 18.0 + time * 2.0) * 0.5 + 0.5) * 0.10;
+    let tint = vec3<f32>(0.18, 0.42, 0.58) + vec3<f32>(0.08, 0.12, 0.14) * caustics;
+    return (depth_fog + tint + light_rays) * (1.0 + caustics);
+}
+
 /// Everything after the texture fetch and the shadow lookup: the tint, the
 /// lighting multiply and fog. `traced` is the sun visibility, used only
 /// where `sun_trace_wanted` holds.
@@ -761,12 +789,14 @@ fn shade(in: VertexOutput, texel: vec3<f32>, traced: f32) -> vec4<f32> {
     color = mix(color, in.fog.rgb, in.fog.a);
 
     if uniforms.is_underwater > 0.5 {
-        let dist = length(in.world_pos.xz - uniforms.camera_pos.xz);
+        let dist_xz = length(in.world_pos.xz - uniforms.camera_pos.xz);
         color *= vec3<f32>(0.4, 0.7, 1.0);
         let caustic = sin(in.world_pos.x * 0.5 + uniforms.time * 2.0)
                     * sin(in.world_pos.z * 0.5 + uniforms.time * 1.5) * 0.1 + 0.9;
         color *= caustic;
-        color = mix(color, vec3<f32>(0.05, 0.15, 0.3), clamp(dist / 24.0, 0.0, 1.0) * 0.5);
+        // Fades into the sky pass's backdrop, reaching it at the cull range.
+        color = mix(color, underwater_backdrop(in.clip_position.xy, in.world_pos),
+                    smoothstep(8.0, UNDERWATER_RANGE, dist_xz));
     }
     return vec4<f32>(color, 1.0);
 }
