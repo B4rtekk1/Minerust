@@ -1,0 +1,83 @@
+name: Bug report
+description: Something crashes, renders wrong or behaves unexpectedly.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please search [existing issues](https://github.com/B4rtekk1/Minerust/issues) first.
+        Security problems go through the [security policy](https://github.com/B4rtekk1/Minerust/security/policy), not here.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you see, and what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: World seed and coordinates help a lot (shown in the top-right corner in game).
+      placeholder: |
+        1. Start a new world with seed 12345
+        2. Walk to X 120, Z -40
+        3. Look at the lake
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Rendering / graphics
+        - World generation
+        - Gameplay / inventory
+        - Saving / loading
+        - Multiplayer
+        - Menus / UI
+        - Crash on startup
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Release tag, or commit hash if built from source.
+      placeholder: v0.1.0 or 1a2b3c4
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: Windows 11 / Ubuntu 24.04 (Wayland) / macOS 15
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU and driver
+      placeholder: RTX 3050 Laptop, NVIDIA 595
+    validations:
+      required: true
+  - type: dropdown
+    id: build
+    attributes:
+      label: Build type
+      options:
+        - Release download
+        - cargo run --release
+        - cargo run (debug)
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: The latest log file from the Minerust logs folder (`~/.local/share/minerust/logs` on Linux, `%APPDATA%\Minerust\Minerust\data\logs` on Windows), or the console output.
+      render: text
+  - type: textarea
+    id: media
+    attributes:
+      label: Screenshots or video
+      description: Especially useful for rendering issues. Drag files here.

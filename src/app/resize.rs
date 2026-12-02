@@ -212,7 +212,7 @@ impl State {
         self.msaa_texture_view = Self::create_msaa_texture(
             &self.device,
             &self.config,
-            self.surface_format,
+            wgpu::TextureFormat::Rgba16Float,
             self.msaa_samples,
         );
 
@@ -226,7 +226,7 @@ impl State {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: self.surface_format,
+            format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_DST,
@@ -237,7 +237,7 @@ impl State {
             .create_view(&wgpu::TextureViewDescriptor::default());
 
         let (color_texture, color_view) =
-            create_ssr_targets(&self.device, &self.config, self.surface_format);
+            create_ssr_targets(&self.device, &self.config, wgpu::TextureFormat::Rgba16Float);
         self.ssr_color_texture = color_texture;
         self.ssr_color_view = color_view;
     }

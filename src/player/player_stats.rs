@@ -71,7 +71,7 @@ impl PlayerInfo {
     ///
     /// Computed as:
     ///
-    /// ![XP formula](https://raw.githubusercontent.com/B4rtekk1/Minerust/main/assets_docs/exp_equation.png)
+    /// ![XP formula](https://raw.githubusercontent.com/B4rtekk1/Minerust/main/docs/images/exp_equation.png)
     ///
     /// ```text
     /// xp = (level + 1)² × 10

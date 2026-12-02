@@ -1,0 +1,27 @@
+# Categories for automatically generated release notes, based on the
+# labels set by the labeler workflow and the issue/PR templates.
+changelog:
+  exclude:
+    labels:
+      - skip-changelog
+  categories:
+    - title: New features
+      labels: [enhancement]
+    - title: Performance
+      labels: [performance]
+    - title: Bug fixes
+      labels: [bug]
+    - title: Rendering
+      labels: [rendering]
+    - title: World generation
+      labels: [world]
+    - title: Gameplay
+      labels: [gameplay, ui]
+    - title: Multiplayer
+      labels: [multiplayer]
+    - title: Documentation
+      labels: [documentation]
+    - title: Dependencies and CI
+      labels: [dependencies, ci]
+    - title: Other changes
+      labels: ["*"]

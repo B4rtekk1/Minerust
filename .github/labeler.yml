@@ -1,0 +1,58 @@
+rendering:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/render/**
+          - src/shaders/**
+          - src/app/render.rs
+          - src/app/init.rs
+          - src/app/resize.rs
+
+world:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/world/**
+          - src/core/biome.rs
+          - src/core/chunk.rs
+
+gameplay:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/player/**
+          - src/core/block.rs
+          - src/core/item.rs
+          - src/app/input.rs
+          - src/app/update.rs
+
+ui:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/ui/**
+
+multiplayer:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/multiplayer/**
+          - src/app/server.rs
+
+assets:
+  - changed-files:
+      - any-glob-to-any-file:
+          - assets/**
+          - tools/**
+
+documentation:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.md"
+          - docs/**
+
+ci:
+  - changed-files:
+      - any-glob-to-any-file:
+          - .github/**
+
+dependencies:
+  - changed-files:
+      - any-glob-to-any-file:
+          - Cargo.toml
+          - Cargo.lock

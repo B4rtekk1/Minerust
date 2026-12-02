@@ -10,8 +10,9 @@ This document provides a comprehensive guide to the folder structure and organiz
 
 ```
 minerust/
+├── .github/                      # CI/release workflows, issue/PR templates, community files
 ├── assets/                       # Texture atlas, menu image, fonts
-├── assets_docs/                  # Asset documentation resources
+├── docs/                         # Project documentation (this folder)
 ├── examples/                     # Runnable examples, including mesh_bench
 ├── src/                          # Rust sources and WGSL shaders
 ├── tests/                        # Integration tests
@@ -19,8 +20,7 @@ minerust/
 ├── target/                       # Cargo build artifacts (generated)
 ├── Cargo.toml / Cargo.lock       # Package manifest and lockfile
 ├── README.md                     # Project overview and current status
-├── DEVELOPMENT.md                # Build and developer reference
-└── world.minerust                # Local world save (if present)
+└── world.minerust                # Local world save (created at runtime, ignored by git)
 ```
 
 ---
@@ -343,8 +343,8 @@ QUIC dependency. Avoid copying version constraints into this structural guide.
 - **`Cargo.toml`** - Project manifest with dependencies and build profile
 - **`Cargo.lock`** - Dependency lock file (ensures reproducible builds)
 - **`README.md`** - Main project documentation
-- **`world.minerust`** - Saved world file (binary format)
-- **`FOLDER_STRUCTURE.md`** - This documentation file
+- **`world.minerust`** - Saved world file (binary format, created at runtime)
+- **`docs/folder-structure.md`** - This documentation file
 
 ---
 

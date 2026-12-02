@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/B4rtekk1/Minerust/security/policy
+    about: Please report security issues privately, not as a public issue.
+  - name: Documentation
+    url: https://github.com/B4rtekk1/Minerust/tree/main/docs
+    about: Architecture, profiling and development guides.

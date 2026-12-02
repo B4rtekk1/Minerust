@@ -235,7 +235,7 @@ impl State {
         self.camera.yaw = saved.player_yaw;
         self.camera.pitch = saved.player_pitch;
         self.inventory = saved.inventory.into_inventory(minerust::item_registry());
-        super::state::ensure_test_lamp(&mut self.inventory);
+        super::state::ensure_start_inventory(&mut self.inventory);
         self.inventory_ui = Default::default();
         self.hotbar_dirty = true;
 
@@ -361,7 +361,7 @@ impl State {
         self.placement = Default::default();
         self.inventory_open = false;
         self.inventory = Default::default();
-        super::state::ensure_test_lamp(&mut self.inventory);
+        super::state::ensure_start_inventory(&mut self.inventory);
         self.hotbar_dirty = true;
         self.inventory_ui = Default::default();
         self.item_entities.clear();

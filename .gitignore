@@ -1,5 +1,22 @@
+# Build output
 /target
-.idea
-assets/textures
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# Local runtime files
+/world.minerust
+*.minerust
+/imgui.ini
 settings.bin
 world.r3d
+
+# Generated textures
+assets/textures
+
+# Profiling output
+*.ngfx-gputrace
+/trace/
+perf.data*

@@ -96,6 +96,19 @@ pub const SDF_OFFSET: usize = SHADOW_SLOTS * WORDS_PER_SLOT;
 const SDF_HEADER_WORDS: usize = 4;
 const SDF_DISTANCE_OFFSET: usize = SDF_OFFSET + SDF_HEADER_WORDS;
 const SDF_TOTAL_WORDS: usize = SDF_HEADER_WORDS + SDF_CELL_COUNT;
+/// Bit planes of the stained-glass grid: a cell's glass palette index
+/// (`1..8`, see `GLASS_TINTS`) is spread over this many occupancy-shaped
+/// planes, plane `p` holding bit `p` of the index. Index 0 (no glass, or
+/// clear glass, which does not tint) leaves every plane clear.
+pub const GLASS_PLANES: usize = 3;
+/// Glass words per chunk slot ([`GLASS_PLANES`] planes laid out like the
+/// occupancy bits).
+pub const GLASS_WORDS_PER_SLOT: usize = GLASS_PLANES * BIT_WORDS;
+/// The glass planes of every slot follow the distance field in the bits
+/// buffer. `terrain.wgsl` walks them to colour direct sunlight that fell
+/// through stained glass.
+pub const GLASS_OFFSET: usize = SDF_OFFSET + SDF_TOTAL_WORDS;
+const GLASS_TOTAL_WORDS: usize = SHADOW_SLOTS * GLASS_WORDS_PER_SLOT;
 /// Terrain fragments within this many chunks of the camera that the shadow
 /// mask does not describe (silhouettes, player models) trace their own
 /// exact ray; further away they take the mask as is. The mask itself
@@ -225,6 +238,63 @@ impl ColumnBits {
         let word = self.words[column_index(lx, lz) * COLUMN_WORDS + (y / 32) as usize];
         word & (1 << (y % 32)) != 0
     }
+}
+
+/// Glass planes of a chunk column ([`GLASS_WORDS_PER_SLOT`] words) and one
+/// past the highest stained-glass block, or `None` if the column has none.
+pub fn glass_planes(chunk: &Chunk) -> Option<(Vec<u32>, u32)> {
+    let mut words: Option<Vec<u32>> = None;
+    let mut top = 0u32;
+    let mut put = |lx: i32, y: i32, lz: i32, code: u8| {
+        let words = words.get_or_insert_with(|| vec![0u32; GLASS_WORDS_PER_SLOT]);
+        let at = column_index(lx, lz) * COLUMN_WORDS + (y / 32) as usize;
+        for plane in 0..GLASS_PLANES {
+            if code >> plane & 1 != 0 {
+                words[plane * BIT_WORDS + at] |= 1 << (y % 32);
+            }
+        }
+        top = top.max(y as u32 + 1);
+    };
+    // Palette index per block id, 0 for everything that does not tint.
+    let mut codes = [0u8; 256];
+    for block in BlockType::ALL {
+        codes[block as usize] = block.glass_palette_index().unwrap_or(0);
+    }
+    for (sy, sub) in chunk.subchunks.iter().enumerate() {
+        if sub.is_empty {
+            continue;
+        }
+        let base_y = sy as i32 * SUBCHUNK_HEIGHT;
+        match sub.storage() {
+            SubChunkStorage::Uniform(block) => {
+                let code = codes[*block as usize];
+                if code != 0 {
+                    for lz in 0..CHUNK_SIZE {
+                        for lx in 0..CHUNK_SIZE {
+                            for ly in 0..SUBCHUNK_HEIGHT {
+                                put(lx, base_y + ly, lz, code);
+                            }
+                        }
+                    }
+                }
+            }
+            SubChunkStorage::Dense(blocks) => {
+                let mut index = 0;
+                for lx in 0..CHUNK_SIZE {
+                    for ly in 0..SUBCHUNK_HEIGHT {
+                        for lz in 0..CHUNK_SIZE {
+                            let code = codes[blocks[index] as usize];
+                            if code != 0 {
+                                put(lx, base_y + ly, lz, code);
+                            }
+                            index += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    words.map(|w| (w, top))
 }
 
 /// Builds the occupancy bits and height pyramid of a chunk column.
@@ -368,6 +438,7 @@ fn column_version(chunk: &Chunk) -> u64 {
 }
 
 /// GPU layout of the grid header and slot table (`ShadowGrid` in WGSL).
+/// A slot's last component is its stained-glass top (0 = no glass).
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct GridHeader {
@@ -376,6 +447,9 @@ struct GridHeader {
     params: [f32; 4],
     /// Per slot: chunk x, chunk z, max y (exclusive), unused.
     slots: [[i32; 4]; SHADOW_SLOTS],
+    /// x: one past the highest stained glass over all slots (0 = none);
+    /// the sun-tint march ends above it.
+    glass: [f32; 4],
 }
 
 #[repr(C)]
@@ -397,6 +471,8 @@ struct SdfHeader {
 struct Slot {
     tag: (i32, i32),
     version: u64,
+    /// The slot's glass planes in the GPU buffer are not all zero.
+    has_glass: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -543,7 +619,7 @@ impl ShadowGrid {
     pub fn new(device: &wgpu::Device) -> Self {
         let bits = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Shadow Grid Bits"),
-            size: ((SHADOW_SLOTS * WORDS_PER_SLOT + SDF_TOTAL_WORDS) * 4) as u64,
+            size: ((SHADOW_SLOTS * WORDS_PER_SLOT + SDF_TOTAL_WORDS + GLASS_TOTAL_WORDS) * 4) as u64,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
@@ -552,6 +628,7 @@ impl ShadowGrid {
         let mut header = Box::new(GridHeader {
             params: [0.0; 4],
             slots: [[EMPTY_TAG, EMPTY_TAG, 0, 0]; SHADOW_SLOTS],
+            glass: [0.0; 4],
         });
         header.params[1] = FAR_SHADOW_DISTANCE;
         let header_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -634,7 +711,7 @@ impl ShadowGrid {
             bits,
             header_buffer,
             header,
-            slots: vec![Slot { tag: (EMPTY_TAG, EMPTY_TAG), version: 0 }; SHADOW_SLOTS],
+            slots: vec![Slot { tag: (EMPTY_TAG, EMPTY_TAG), version: 0, has_glass: false }; SHADOW_SLOTS],
             header_dirty: true,
             world_id: 0,
             _sdf_scratch_a: sdf_scratch_a,
@@ -761,8 +838,30 @@ impl ShadowGrid {
                 } else {
                     self.mark_sdf_dirty_deferred();
                 }
-                self.slots[index] = Slot { tag: (cx, cz), version };
-                self.header.slots[index] = [cx, cz, column.max_y, 0];
+                // Stained glass: upload its planes, or wipe the planes of a
+                // slot that held glass (this column or the one it replaced).
+                let chunk = &world.chunks[&(cx, cz)];
+                let glass = glass_planes(chunk);
+                let had_glass = self.slots[index].has_glass;
+                let glass_offset = ((GLASS_OFFSET + index * GLASS_WORDS_PER_SLOT) * 4) as u64;
+                let glass_top = match &glass {
+                    Some((words, top)) => {
+                        queue.write_buffer(&self.bits, glass_offset, bytemuck::cast_slice(words));
+                        *top
+                    }
+                    None => {
+                        if had_glass {
+                            queue.write_buffer(
+                                &self.bits,
+                                glass_offset,
+                                bytemuck::cast_slice(&vec![0u32; GLASS_WORDS_PER_SLOT]),
+                            );
+                        }
+                        0
+                    }
+                };
+                self.slots[index] = Slot { tag: (cx, cz), version, has_glass: glass.is_some() };
+                self.header.slots[index] = [cx, cz, column.max_y, glass_top as i32];
                 self.header_dirty = true;
             }
         }
@@ -776,6 +875,14 @@ impl ShadowGrid {
                 .max()
                 .unwrap_or(0);
             self.header.params[2] = max_y as f32;
+            self.header.glass[0] = self
+                .header
+                .slots
+                .iter()
+                .filter(|s| s[0] != EMPTY_TAG)
+                .map(|s| s[3])
+                .max()
+                .unwrap_or(0) as f32;
             queue.write_buffer(&self.header_buffer, 0, bytemuck::bytes_of(&*self.header));
             self.header_dirty = false;
         }
@@ -932,6 +1039,9 @@ mod tests {
             assert!(shader.contains(&line), "terrain.wgsl is missing `{line}`");
         }
         assert!(shader.contains(&format!("slots: array<vec4<i32>, {}>", SHADOW_SLOTS)));
+        assert!(shader.contains(&format!("const GLASS_OFFSET: u32 = {GLASS_OFFSET}u;")));
+        assert!(shader.contains(&format!("const GLASS_SLOT_WORDS: u32 = {GLASS_WORDS_PER_SLOT}u;")));
+        assert!(shader.contains(&format!("const GLASS_PLANE_WORDS: u32 = {BIT_WORDS}u;")));
         for shader in [
             include_str!("../shaders/terrain.wgsl"),
             include_str!("../shaders/water.wgsl"),

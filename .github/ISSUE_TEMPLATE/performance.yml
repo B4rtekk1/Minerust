@@ -1,0 +1,49 @@
+name: Performance issue
+description: Low FPS, stutter, long loading or high memory use.
+labels: [performance]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Numbers make performance issues actionable. The built-in benchmark prints them for you:
+
+        ```bash
+        MINERUST_AUTOSTART=12345 MINERUST_BENCH=30 cargo run --release
+        ```
+
+        See [docs/profiling.md](https://github.com/B4rtekk1/Minerust/blob/main/docs/profiling.md) for more options.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What is slow?
+      description: When does it happen (always, while moving, in one place, after some time)?
+    validations:
+      required: true
+  - type: textarea
+    id: bench
+    attributes:
+      label: Benchmark output or overlay numbers
+      description: Paste the benchmark report, or the values from the performance overlay (press `C`).
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: CPU, GPU and driver
+      placeholder: Ryzen 5 5600H, RTX 3050 Laptop, NVIDIA 595
+    validations:
+      required: true
+  - type: input
+    id: resolution
+    attributes:
+      label: Resolution and graphics settings
+      placeholder: 1920×1080, MSAA 4×, shadows on, water realistic
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+    validations:
+      required: true

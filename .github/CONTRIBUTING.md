@@ -2,7 +2,7 @@
 
 Thank you for your interest in contributing! This document will help you get started.
 
-> For a broader overview of the codebase, see [DEVELOPMENT.md](DEVELOPMENT.md) and [FOLDER_STRUCTURE.md](FOLDER_STRUCTURE.md).
+> For a broader overview of the codebase, see [docs/development.md](../docs/development.md) and [docs/folder-structure.md](../docs/folder-structure.md).
 
 ---
 

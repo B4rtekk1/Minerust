@@ -65,39 +65,45 @@ pub fn generate_texture_atlas_with_mipmaps(
     atlas_height: u32,
 ) -> Vec<Vec<u8>> {
     let mip_level_count = (atlas_width.max(atlas_height) as f32).log2().floor() as u32 + 1;
+    let layers = atlas_data.len() / (atlas_width * atlas_height * 4) as usize;
     let mut mip_levels = Vec::with_capacity(mip_level_count as usize);
 
     // Level 0 is the unmodified source data.
     mip_levels.push(atlas_data.to_vec());
 
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
     for level in 1..mip_level_count {
         let src_level = level - 1;
         let src_width = (atlas_width >> src_level).max(1);
         let src_height = (atlas_height >> src_level).max(1);
         let dst_width = (atlas_width >> level).max(1);
         let dst_height = (atlas_height >> level).max(1);
+        let src_layer = (src_width * src_height * 4) as usize;
+        let dst_layer = (dst_width * dst_height * 4) as usize;
 
-        let mut level_data = Vec::with_capacity((dst_width * dst_height * 4 * TEXTURE_LAYERS) as usize);
-
-        // Downsample each array layer independently.
-        for layer in 0..TEXTURE_LAYERS as usize {
-            let layer_size = (src_width * src_height * 4) as usize;
-            let layer_offset = layer * layer_size;
-            let src_data = &mip_levels[src_level as usize];
-            let layer_pixels = &src_data[layer_offset..layer_offset + layer_size];
-
-            let img = image::RgbaImage::from_raw(src_width, src_height, layer_pixels.to_vec())
-                .expect("Failed to create image from mipmap level");
-
-            let resized = image::imageops::resize(
-                &img,
-                dst_width,
-                dst_height,
-                image::imageops::FilterType::Triangle,
-            );
-            level_data.extend_from_slice(&resized.into_raw());
-        }
-
+        let src_data = &mip_levels[src_level as usize];
+        let mut level_data = vec![0u8; dst_layer * layers];
+        // Downsample each array layer independently, layers in parallel.
+        let per_thread = layers.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (chunk_index, chunk) in level_data.chunks_mut(per_thread * dst_layer).enumerate() {
+                scope.spawn(move || {
+                    for (i, out) in chunk.chunks_mut(dst_layer).enumerate() {
+                        let layer = chunk_index * per_thread + i;
+                        let pixels = &src_data[layer * src_layer..(layer + 1) * src_layer];
+                        let img = image::RgbaImage::from_raw(src_width, src_height, pixels.to_vec())
+                            .expect("Failed to create image from mipmap level");
+                        let resized = image::imageops::resize(
+                            &img,
+                            dst_width,
+                            dst_height,
+                            image::imageops::FilterType::Triangle,
+                        );
+                        out.copy_from_slice(&resized.into_raw());
+                    }
+                });
+            }
+        });
         mip_levels.push(level_data);
     }
 
@@ -130,13 +136,18 @@ pub fn create_texture_atlas_optimized(
     atlas_height: u32,
 ) -> (wgpu::Texture, wgpu::TextureView) {
     let mip_level_count = (atlas_width.max(atlas_height) as f32).log2().floor() as u32 + 1;
+    // Albedo layers followed by their PBR material layers (normal,
+    // roughness, metallic) derived from them.
+    let with_pbr = minerust::texture::build_pbr_layers(atlas_data, atlas_width);
+    let atlas_data = with_pbr.as_slice();
+    let total_layers = TEXTURE_LAYERS * 2;
 
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Texture Atlas"),
         size: wgpu::Extent3d {
             width: atlas_width,
             height: atlas_height,
-            depth_or_array_layers: TEXTURE_LAYERS,
+            depth_or_array_layers: total_layers,
         },
         mip_level_count,
         sample_count: 1,
@@ -170,7 +181,7 @@ pub fn create_texture_atlas_optimized(
             wgpu::Extent3d {
                 width: mip_width,
                 height: mip_height,
-                depth_or_array_layers: TEXTURE_LAYERS,
+                depth_or_array_layers: total_layers,
             },
         );
     }

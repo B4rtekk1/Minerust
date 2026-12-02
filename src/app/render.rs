@@ -392,7 +392,14 @@ impl State {
         // never traverses every visible chunk/subchunk merely to discover that
         // nothing changed.  The queue is deduplicated at insertion time.
         let section_start = Instant::now();
-        for _ in 0..MAX_MESH_BUILDS_PER_FRAME {
+        // Keys skipped below (stale or still waiting for neighbours) are
+        // cheap, so they get their own, larger budget and do not use up the
+        // per-frame request budget.
+        let mut requested = 0;
+        for _ in 0..MAX_MESH_BUILDS_PER_FRAME * 16 {
+            if requested >= MAX_MESH_BUILDS_PER_FRAME {
+                break;
+            }
             let Some(key) = self.pop_dirty_mesh() else {
                 break;
             };
@@ -410,14 +417,19 @@ impl State {
                 continue;
             }
             // Meshing against a missing neighbour bakes in fake boundary
-            // faces. Skip it: inserting the neighbour dirties this subchunk
-            // again, so it is queued once its surroundings are complete.
+            // faces and wrong sky light (the light snapshot spans all eight
+            // neighbours, diagonals included). Skip it: inserting the
+            // neighbour dirties this subchunk again, so it is meshed once,
+            // when its surroundings are complete, instead of once per
+            // arriving neighbour.
             let neighbours_loaded = {
                 let world = self.world.read();
-                [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().all(|&(dx, dz)| {
-                    world
-                        .chunks
-                        .contains_key(&(key.chunk_x + dx, key.chunk_z + dz))
+                (-1..=1).all(|dx| {
+                    (-1..=1).all(|dz| {
+                        world
+                            .chunks
+                            .contains_key(&(key.chunk_x + dx, key.chunk_z + dz))
+                    })
                 })
             };
             if !neighbours_loaded {
@@ -432,6 +444,7 @@ impl State {
                 self.requeue_dirty_mesh_front(key);
                 break;
             }
+            requested += 1;
         }
         self.frame_profile.render_chunk_scan_ms = section_start.elapsed().as_secs_f32() * 1000.0;
         self.frame_profile.mesh_request_submit_ms = 0.0;
@@ -729,6 +742,39 @@ impl State {
             );
         }
 
+        // ── Block outline geometry ───────────────────────────────────────── //
+        // Rebuilt only when the targeted block or its exposed faces change;
+        // drawn at the end of the transparent pass so it shares that pass's
+        // MSAA resolve instead of paying for a second full-screen one.
+        let outline_index_count = if self.game_state == GameState::Playing
+            && let Some((bx, by, bz)) = self.highlighted_block
+        {
+            let faces = {
+                let world = self.world.read();
+                visible_outline_faces(&*world, bx, by, bz)
+            };
+            let key = (bx, by, bz, faces);
+            if self.outline_mesh.as_ref().is_none_or(|(cached, ..)| *cached != key) {
+                let (vertices, indices) = build_block_outline(bx, by, bz, faces);
+                self.outline_mesh = (!vertices.is_empty() && !indices.is_empty()).then(|| {
+                    let vb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Block Outline VB"),
+                        contents: bytemuck::cast_slice(&vertices),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    });
+                    let ib = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Block Outline IB"),
+                        contents: bytemuck::cast_slice(&indices),
+                        usage: wgpu::BufferUsages::INDEX,
+                    });
+                    (key, vb, ib, indices.len() as u32)
+                });
+            }
+            self.outline_mesh.as_ref().map_or(0, |(.., count)| *count)
+        } else {
+            0
+        };
+
         // ── Transparent (water) pass ──────────────────────────────────────── //
         // Loads (does not clear) the existing MSAA color and depth buffers so
         // water is composited on top of the opaque scene.  Resolves into
@@ -781,73 +827,22 @@ impl State {
                     self.water_indirect_manager.active_count(),
                 );
             }
-        }
 
-        self.copy_single_sample_color(&mut encoder, &self.scene_color_view);
-
-        // ── Block outline pass ───────────────────────────────────────────── //
-        // Draw the targeted block outline before the composite pass so the
-        // resolved scene color includes the visible edges. The pass uses the
-        // MSAA color target and the main depth buffer so hidden edges are
-        // rejected by depth testing instead of being painted over the scene.
-        if self.game_state == GameState::Playing {
-            let mut outline_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Block Outline Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.msaa_texture_view,
-                    resolve_target: (self.msaa_samples > 1).then_some(&self.scene_color_view),
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_texture,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-
-            if let Some((bx, by, bz)) = self.highlighted_block {
-                let visible_faces = {
-                    let world = self.world.read();
-                    visible_outline_faces(&*world, bx, by, bz)
-                };
-                let (outline_vertices, outline_indices) =
-                    build_block_outline(bx, by, bz, visible_faces);
-                if !outline_vertices.is_empty() && !outline_indices.is_empty() {
-                    let outline_vb =
-                        self.device
-                            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                                label: Some("Block Outline VB"),
-                                contents: bytemuck::cast_slice(&outline_vertices),
-                                usage: wgpu::BufferUsages::VERTEX,
-                            });
-                    let outline_ib =
-                        self.device
-                            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                                label: Some("Block Outline IB"),
-                                contents: bytemuck::cast_slice(&outline_indices),
-                                usage: wgpu::BufferUsages::INDEX,
-                            });
-                    outline_pass.set_pipeline(&self.outline_pipeline);
-                    outline_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-                    outline_pass.set_vertex_buffer(0, outline_vb.slice(..));
-                    outline_pass.set_index_buffer(outline_ib.slice(..), wgpu::IndexFormat::Uint32);
-                    outline_pass.draw_indexed(0..outline_indices.len() as u32, 0, 0..1);
-                }
+            // --- Targeted block outline ---
+            // Depth-tested against the scene (no depth write), so hidden
+            // edges are rejected.
+            if outline_index_count > 0
+                && let Some((_, vb, ib, _)) = &self.outline_mesh
+            {
+                transparent_pass.set_pipeline(&self.outline_pipeline);
+                transparent_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                transparent_pass.set_vertex_buffer(0, vb.slice(..));
+                transparent_pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                transparent_pass.draw_indexed(0..outline_index_count, 0, 0..1);
             }
         }
 
-        if self.game_state == GameState::Playing {
-            // The outline pass drew into the main target again.
-            self.copy_single_sample_color(&mut encoder, &self.scene_color_view);
-        }
+        self.copy_single_sample_color(&mut encoder, &self.scene_color_view);
 
         // ── Composite pass (post-processing blit) ─────────────────────────── //
         // Reads from `scene_color_view` (the fully composited opaque + water
@@ -1422,15 +1417,21 @@ impl State {
                         self.config.width,
                         self.config.height,
                     );
+                    self.inventory_count_texts.resize(self.inventory_count_buffers.len(), String::new());
                     for (index, (_, quantity)) in counts.iter().enumerate() {
+                        let text = quantity.to_string();
+                        if self.inventory_count_texts[index] == text {
+                            continue;
+                        }
                         let buffer = &mut self.inventory_count_buffers[index];
                         buffer.set_text(
-                            &quantity.to_string(),
+                            &text,
                             &self.ui_font.colored(Color::rgb(255, 255, 255)),
                             Shaping::Advanced,
                             None,
                         );
                         buffer.shape_until_scroll(&mut self.font_system, false);
+                        self.inventory_count_texts[index] = text;
                     }
                     for (index, (slot, _)) in counts.iter().enumerate() {
                         let buffer = &self.inventory_count_buffers[index];
@@ -1460,15 +1461,22 @@ impl State {
                     let gap = self.config.width as f32 * 0.002;
                     let total_width = slot_width * 9.0 + gap * 8.0;
                     let start_x = (self.config.width as f32 - total_width) * 0.5;
+                    // Fresh buffers start with an empty cache entry, which
+                    // matches their (empty) contents.
+                    self.hotbar_count_texts.resize(9, String::new());
                     for slot in 0..9 {
-                        let buffer = &mut self.hotbar_count_buffers[slot];
                         let count = self.inventory.get_flat(27 + slot).map(|stack| stack.count.to_string()).unwrap_or_default();
+                        if self.hotbar_count_texts[slot] == count {
+                            continue;
+                        }
+                        let buffer = &mut self.hotbar_count_buffers[slot];
                         let count_attrs = self
                             .ui_font
                             .colored(Color::rgb(255, 255, 255))
                             .weight(glyphon::Weight::BOLD);
                         buffer.set_text(&count, &count_attrs, Shaping::Advanced, None);
                         buffer.shape_until_scroll(&mut self.font_system, false);
+                        self.hotbar_count_texts[slot] = count;
                     }
                     for slot in 0..9 {
                         let buffer = &self.hotbar_count_buffers[slot];

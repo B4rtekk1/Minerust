@@ -17,6 +17,40 @@ macro_rules! any_water {
     };
 }
 
+/// Pattern matching every glass block (clear and stained).
+macro_rules! any_glass {
+    () => {
+        BlockType::Glass
+            | BlockType::RedGlass
+            | BlockType::YellowGlass
+            | BlockType::GreenGlass
+            | BlockType::CyanGlass
+            | BlockType::BlueGlass
+            | BlockType::PurpleGlass
+            | BlockType::PinkGlass
+    };
+}
+
+/// Colour that light picks up when it passes through each glass palette
+/// entry (index 0 is clear glass). Mirrors `GLASS_TINTS` in `terrain.wgsl`
+/// and `water.wgsl`; the palette index is what the GPU light-tint grid and
+/// the glass quad material store, see [`BlockType::glass_palette_index`].
+pub const GLASS_TINTS: [[f32; 3]; 8] = [
+    [1.00, 1.00, 1.00], // clear
+    [1.00, 0.18, 0.16], // red
+    [1.00, 0.90, 0.20], // yellow
+    [0.25, 0.95, 0.30], // green
+    [0.20, 0.90, 0.95], // cyan
+    [0.22, 0.38, 1.00], // blue
+    [0.62, 0.28, 0.95], // purple
+    [1.00, 0.45, 0.78], // pink
+];
+
+/// Quad material ids of glass start here (`GLASS_MATERIAL_BASE + palette
+/// index`); they lie above every texture-array layer, so the translucent
+/// shader can tell glass from water by the material alone.
+pub const GLASS_MATERIAL_BASE: u8 = 128;
+
 /// All block types that can exist in the world.
 ///
 /// [`BlockType::Air`] is the default and represents empty space. Every other
@@ -151,11 +185,29 @@ pub enum BlockType {
     WaterFlow7,
     /// Water falling straight down (a waterfall column).
     WaterFalling,
+    // ── Glass. Translucent, never casts a shadow; stained glass tints the
+    // sunlight that passes through it. ──
+    /// Clear glass.
+    Glass,
+    /// Red stained glass.
+    RedGlass,
+    /// Yellow stained glass.
+    YellowGlass,
+    /// Green stained glass.
+    GreenGlass,
+    /// Cyan stained glass.
+    CyanGlass,
+    /// Blue stained glass.
+    BlueGlass,
+    /// Purple stained glass.
+    PurpleGlass,
+    /// Pink stained glass.
+    PinkGlass,
 }
 
 impl BlockType {
     /// Every block type, in id order (`ALL[id as usize] as u8 == id`).
-    pub const ALL: [BlockType; 60] = [
+    pub const ALL: [BlockType; 68] = [
         BlockType::Air,
         BlockType::Grass,
         BlockType::Dirt,
@@ -216,6 +268,14 @@ impl BlockType {
         BlockType::WaterFlow6,
         BlockType::WaterFlow7,
         BlockType::WaterFalling,
+        BlockType::Glass,
+        BlockType::RedGlass,
+        BlockType::YellowGlass,
+        BlockType::GreenGlass,
+        BlockType::CyanGlass,
+        BlockType::BlueGlass,
+        BlockType::PurpleGlass,
+        BlockType::PinkGlass,
     ];
 
     /// Level reported by [`Self::water_level`] for falling water.
@@ -290,6 +350,45 @@ impl BlockType {
             .unwrap_or(BlockType::Air)
     }
 
+    /// `true` for clear and stained glass.
+    #[inline]
+    pub fn is_glass(&self) -> bool {
+        matches!(self, any_glass!())
+    }
+
+    /// `true` for blocks drawn in the translucent pass: water and glass.
+    #[inline]
+    pub fn is_translucent(&self) -> bool {
+        self.is_water() || self.is_glass()
+    }
+
+    /// Index into [`GLASS_TINTS`] (`0` = clear glass), `None` for non-glass.
+    pub fn glass_palette_index(&self) -> Option<u8> {
+        match self {
+            BlockType::Glass => Some(0),
+            BlockType::RedGlass => Some(1),
+            BlockType::YellowGlass => Some(2),
+            BlockType::GreenGlass => Some(3),
+            BlockType::CyanGlass => Some(4),
+            BlockType::BlueGlass => Some(5),
+            BlockType::PurpleGlass => Some(6),
+            BlockType::PinkGlass => Some(7),
+            _ => None,
+        }
+    }
+
+    /// Colour of the light that passes through this glass, `None` for
+    /// non-glass blocks.
+    pub fn glass_tint(&self) -> Option<[f32; 3]> {
+        self.glass_palette_index().map(|i| GLASS_TINTS[i as usize])
+    }
+
+    /// Quad material of this glass in the translucent mesh, `None` for
+    /// non-glass blocks.
+    pub fn glass_material(&self) -> Option<u8> {
+        self.glass_palette_index().map(|i| GLASS_MATERIAL_BASE + i)
+    }
+
     /// `true` for any kind of tree foliage.
     pub fn is_leaves(&self) -> bool {
         matches!(self, BlockType::Leaves | BlockType::CherryLeaves)
@@ -332,6 +431,10 @@ impl BlockType {
             BlockType::Stone => [0.55, 0.55, 0.55],
             BlockType::Sand => [0.89, 0.83, 0.61],
             any_water!() => [0.25, 0.46, 0.82],
+            any_glass!() => {
+                let tint = GLASS_TINTS[self.glass_palette_index().unwrap_or(0) as usize];
+                [0.6 + tint[0] * 0.35, 0.7 + tint[1] * 0.25, 0.75 + tint[2] * 0.2]
+            }
             BlockType::Wood | BlockType::WoodLogX | BlockType::WoodLogZ => [0.6, 0.4, 0.2],
             BlockType::Leaves => [0.3, 0.6, 0.2],
             BlockType::Bedrock => [0.2, 0.2, 0.2],
@@ -414,7 +517,7 @@ impl BlockType {
     /// Transparent blocks include: `Air`, `Water`, `Leaves`, `Ice`,
     /// `DeadBush`, and `WoodStairs`.
     pub fn is_transparent(&self) -> bool {
-        self.is_water()
+        self.is_translucent()
             || matches!(
             self,
             BlockType::Air
@@ -439,7 +542,9 @@ impl BlockType {
     ///
     /// # Rules (in priority order)
     /// 1. Always render against [`BlockType::Air`].
-    /// 2. [`BlockType::Water`] never renders faces against any non-air block.
+    /// 2. Glass renders against any transparent neighbor except more of the
+    ///    same glass. [`BlockType::Water`] never renders faces against any
+    ///    non-air block.
     /// 3. Any block renders against [`BlockType::Water`].
     /// 4. [`BlockType::Leaves`] renders against other leaves (avoids solid
     ///    interior artifacts).
@@ -448,6 +553,9 @@ impl BlockType {
     pub fn should_render_face_against(&self, neighbor: BlockType) -> bool {
         if neighbor == BlockType::Air {
             return true;
+        }
+        if self.is_glass() {
+            return neighbor != *self && neighbor.is_transparent();
         }
         if self.is_water() {
             return false;
@@ -514,6 +622,7 @@ impl BlockType {
             BlockType::Tuff => 1.5,
             BlockType::Basalt => 2.5,
             BlockType::Obsidian => 8.0,
+            any_glass!() => 0.3,
         }
     }
 
@@ -590,6 +699,9 @@ impl BlockType {
             BlockType::Tuff => TEX_TUFF,
             BlockType::Basalt => TEX_BASALT_TOP,
             BlockType::Obsidian => TEX_OBSIDIAN,
+            // Glass is drawn procedurally in the translucent shader; the
+            // ice layer only serves as an icon and a safe fallback.
+            any_glass!() => TEX_ICE,
         }
     }
 
@@ -702,6 +814,7 @@ impl BlockType {
             BlockType::Cobblestone | BlockType::Bricks | BlockType::Tuff | BlockType::Basalt => 0.75,
             BlockType::Planks => 0.7,
             BlockType::Obsidian => 0.2,
+            any_glass!() => 0.05,
         }
     }
 
@@ -781,6 +894,14 @@ impl BlockType {
             BlockType::Tuff => "Tuff",
             BlockType::Basalt => "Basalt",
             BlockType::Obsidian => "Obsidian",
+            BlockType::Glass => "Glass",
+            BlockType::RedGlass => "Red Stained Glass",
+            BlockType::YellowGlass => "Yellow Stained Glass",
+            BlockType::GreenGlass => "Green Stained Glass",
+            BlockType::CyanGlass => "Cyan Stained Glass",
+            BlockType::BlueGlass => "Blue Stained Glass",
+            BlockType::PurpleGlass => "Purple Stained Glass",
+            BlockType::PinkGlass => "Pink Stained Glass",
         }
     }
 }
@@ -812,6 +933,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn glass_is_translucent_and_does_not_hide_itself() {
+        for block in BlockType::ALL {
+            assert_eq!(block.is_glass(), block.glass_palette_index().is_some());
+            if !block.is_glass() {
+                continue;
+            }
+            assert!(block.is_transparent() && block.is_solid() && !block.is_solid_opaque());
+            assert!(block.glass_material().unwrap() >= GLASS_MATERIAL_BASE);
+            assert!(!block.should_render_face_against(block));
+            assert!(block.should_render_face_against(BlockType::Air));
+            assert!(!block.should_render_face_against(BlockType::Stone));
+            assert!(BlockType::Stone.should_render_face_against(block));
+        }
+        assert!(BlockType::RedGlass.should_render_face_against(BlockType::BlueGlass));
+        assert_eq!(BlockType::Glass.glass_tint(), Some([1.0; 3]));
     }
 
     #[test]

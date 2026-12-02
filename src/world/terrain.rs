@@ -1,6 +1,6 @@
 use crate::constants::*;
 use crate::core::biome::Biome;
-use crate::core::block::BlockType;
+use crate::core::block::{BlockType, GLASS_MATERIAL_BASE};
 use crate::core::chunk::Chunk;
 use crate::render::quad::{PackedQuad, emit_packed_quad};
 use crate::world::generator::{ChunkGenerator, GeneratorVersion};
@@ -400,7 +400,7 @@ impl World {
         }
 
         if block != BlockType::Air
-            && !block.is_water()
+            && !block.is_translucent()
             && y > 0
             && self.get_block(x, y - 1, z) == BlockType::Grass
         {
@@ -1541,19 +1541,25 @@ impl World {
                         let light = face_corner_light(&light_at, face_dir, world_x, y, world_z);
                         // Water side faces carry their top-corner lowering in
                         // the block-light slot (the water shader is unlit).
-                        let block_light = if block.is_water() {
+                        let block_light = if block.is_glass() {
+                            // Glass quads carry sky light only; the block
+                            // light slot is the water shader's corner drop.
+                            [0; 4]
+                        } else if block.is_water() {
                             water_side_drops(face_dir, world_x, y, world_z)
                         } else {
                             face_corner_light(&block_light_at, face_dir, world_x, y, world_z)
                         };
-                        let ao = if block.is_water() {
+                        let ao = if block.is_translucent() {
                             [3; 4]
                         } else {
                             face_corner_ao(face_dir, world_x, y, world_z)
                         };
 
                         // Select the atlas texture index by face direction.
-                        let tex_index = block.tex_for_face(face_dir);
+                        let tex_index = block
+                            .glass_material()
+                            .map_or_else(|| block.tex_for_face(face_dir), f32::from);
 
                         let idx = (d1 * dim2_size + d2) as usize;
                         let tint = if crate::core::biome::tint_applies(tex_index as u8) {
@@ -1631,7 +1637,7 @@ impl World {
                             }
                         }
 
-                        let target_quads = if face.block.is_water() {
+                        let target_quads = if face.block.is_translucent() {
                             &mut water_quads
                         } else {
                             &mut terrain_quads
@@ -1701,7 +1707,7 @@ impl World {
                     let mut d2 = 0;
                     while d2 < dim2_size {
                         let face = far_mask[(d1 * dim2_size + d2) as usize];
-                        if !face.is_active || face.block.is_water() {
+                        if !face.is_active || face.block.is_translucent() {
                             d2 += 1;
                             continue;
                         }
@@ -1848,7 +1854,12 @@ impl World {
 
         // The far sets replace the whole near sets, so they also carry the
         // shared stair quads and the (already merged) water side faces.
-        water_far_quads.extend(water_quads.iter().filter(|quad| quad.face() != 3).copied());
+        water_far_quads.extend(
+            water_quads
+                .iter()
+                .filter(|quad| quad.face() != 3 || quad.material() >= GLASS_MATERIAL_BASE)
+                .copied(),
+        );
         terrain_far_quads.extend_from_slice(&terrain_quads[..stair_quad_count]);
         // Not worth the memory when relaxed merging barely helps.
         if terrain_far_quads.len() * 10 > terrain_quads.len() * 9 {
@@ -1993,7 +2004,7 @@ fn build_lod_terrain_quads(
                 for dz in 0..SCALE {
                     let local = [x * SCALE + dx, y * SCALE + dy, z * SCALE + dz];
                     let block = block_at(local[0], local[1], local[2]);
-                    if block == BlockType::Air || block.is_water() {
+                    if block == BlockType::Air || block.is_translucent() {
                         continue;
                     }
                     let index = block as usize;

@@ -1,40 +1,30 @@
-## Description
+## What and why
 
-<!-- What does this PR do? Why is it needed? -->
+<!-- What does this change, and why is it needed? Link the issue it closes: "Closes #123". -->
 
 ## Type of change
 
 - [ ] Bug fix
 - [ ] New feature
-- [ ] Performance improvement
-- [ ] Refactor / code cleanup
-- [ ] Documentation update
-- [ ] Other (describe below)
+- [ ] Performance
+- [ ] Refactor / cleanup
+- [ ] Documentation
+- [ ] Build / CI
 
-## Related issue
+## How it was tested
 
-<!-- Closes #123 / Fixes #123 / Relates to #123 -->
+- [ ] `cargo test` passes
+- [ ] Ran the game in release mode (`cargo run --release`)
+- [ ] `cargo fmt` and `cargo clippy --all-targets` add no new warnings
+- Tested on: <!-- OS, GPU -->
 
-## Changes made
+## Performance impact
 
-<!-- List the key changes in this PR -->
+<!-- Rendering, meshing or streaming changes: paste before/after numbers from
+     `MINERUST_AUTOSTART=12345 MINERUST_BENCH=30 cargo run --release`
+     (add `MINERUST_BENCH_VIEW=horizon` for rendering-only cost), run twice each.
+     Write "none" if not applicable. -->
 
--
--
--
+## Screenshots
 
-## Testing
-
-- [ ] Tested in **debug** build (`cargo run`)
-- [ ] Tested in **release** build (`cargo run --release`)
-- [ ] Ran `cargo fmt`
-- [ ] Ran `cargo clippy --release` with no warnings
-- [ ] Tested on Windows / Linux / macOS (circle one or add notes)
-
-## Screenshots / video (if applicable)
-
-<!-- If your change affects rendering, shadows, world gen, UI or multiplayer — attach a screenshot or short clip -->
-
-## Additional notes
-
-<!-- Anything else reviewers should know? Breaking changes? Known issues? -->
+<!-- Before/after for anything visual. `MINERUST_CAPTURE=9` saves a frame 9 s after start. -->

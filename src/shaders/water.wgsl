@@ -331,7 +331,26 @@ struct VertexOutput {
     @location(2) water_depth: f32,
     /// 1 for the top surface, 0 for side faces.
     @location(3) @interpolate(flat) is_surface: u32,
+    /// Quad material: an atlas layer for water, `GLASS_MATERIAL_BASE` + the
+    /// palette index for glass (see `BlockType::glass_material`).
+    @location(4) @interpolate(flat) material: u32,
+    /// Position on the face in blocks (glass frame pattern).
+    @location(5) glass_uv: vec2<f32>,
 };
+
+const GLASS_MATERIAL_BASE: u32 = 128u;
+/// Colour of each glass palette entry (mirrors `GLASS_TINTS` in
+/// src/core/block.rs; entry 0 is clear glass).
+const GLASS_TINTS = array<vec3<f32>, 8>(
+    vec3<f32>(1.00, 1.00, 1.00),
+    vec3<f32>(1.00, 0.18, 0.16),
+    vec3<f32>(1.00, 0.90, 0.20),
+    vec3<f32>(0.25, 0.95, 0.30),
+    vec3<f32>(0.20, 0.90, 0.95),
+    vec3<f32>(0.22, 0.38, 1.00),
+    vec3<f32>(0.62, 0.28, 0.95),
+    vec3<f32>(1.00, 0.45, 0.78),
+);
 
 // ── Realistic water ───────────────────────────────────────────────────────── //
 // Wave shapes are baked once into tiling texture layers (see
@@ -506,15 +525,18 @@ fn vs_water(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) subc
 
     var normal = face_normal(normal_index);
 
+    // Water: depth below the surface; glass: sky light (same 4-bit slot).
     let depth = f32((quad.light >> (corner * 4u)) & 0xfu);
+    let material = (quad.size_material_ao >> 12u) & 0xffu;
+    let is_glass = material >= GLASS_MATERIAL_BASE;
     // Flowing water: how far this corner's surface sits below the block top,
     // in sixteenths (block-light slot; 0 = still water / not a top corner).
-    let drop = f32((quad.light >> (16u + corner * 4u)) & 0xfu) / 16.0;
+    let drop = select(f32((quad.light >> (16u + corner * 4u)) & 0xfu) / 16.0, 0.0, is_glass);
     if normal_index != 3u && drop > 0.0 {
         // Top edge of a side face follows the sloped surface.
         pos.y -= max(WATER_LEVEL_OFFSET, drop);
     }
-    if normal_index == 3u {
+    if normal_index == 3u && !is_glass {
         pos.y -= max(WATER_LEVEL_OFFSET, drop);
         normal = cheap_water_normal(pos.xz, uniforms.time);
         if uniforms.water_quality > 0.5 {
@@ -533,6 +555,8 @@ fn vs_water(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) subc
     out.wave_normal = normal;
     out.water_depth = depth;
     out.is_surface = select(0u, 1u, normal_index == 3u);
+    out.material = material;
+    out.glass_uv = corner_uv * vec2<f32>(width, height);
     return out;
 }
 
@@ -680,8 +704,40 @@ fn realistic_water(in: VertexOutput) -> vec4<f32> {
     return vec4<f32>(color, 1.0);
 }
 
+/// Translucent glass: a faint pane with a brighter frame on every block
+/// face. Stained glass is tinted and more opaque; the sunlight it lets
+/// through is coloured in terrain.wgsl (`sun_glass_tint`).
+fn glass_shade(in: VertexOutput) -> vec4<f32> {
+    let palette = min(in.material - GLASS_MATERIAL_BASE, 7u);
+    let stained = palette > 0u;
+    let tint = GLASS_TINTS[palette];
+    let sun_dir = normalize(uniforms.sun_position);
+    let day = smoothstep(-0.08, 0.24, sun_dir.y);
+    let sky = clamp(in.water_depth / 15.0, 0.0, 1.0);
+    let light = (mix(0.20, 1.0, day) + uniforms.moon_intensity * 0.10) * mix(0.45, 1.0, sky);
+
+    let f = fract(in.glass_uv);
+    let edge = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
+    let frame = 1.0 - smoothstep(0.045, 0.085, edge);
+    // A soft diagonal glint across each pane.
+    let glint = smoothstep(0.07, 0.0, abs(f.x + f.y - 0.62)) * (1.0 - frame);
+
+    let pane = select(vec3<f32>(0.82, 0.92, 1.0), tint, stained);
+    let frame_color = mix(pane, vec3<f32>(1.0), select(0.55, 0.30, stained));
+    var color = mix(pane, frame_color, frame) + vec3<f32>(glint * 0.35);
+    color *= light;
+    color = aerial_perspective(color, in.world_pos, sun_dir);
+
+    let pane_alpha = select(0.10, 0.46, stained);
+    let alpha = clamp(mix(pane_alpha, 0.85, frame) + glint * 0.25, 0.0, 0.9);
+    return vec4<f32>(color, alpha);
+}
+
 @fragment
 fn fs_water(in: VertexOutput) -> @location(0) vec4<f32> {
+    if in.material >= GLASS_MATERIAL_BASE {
+        return glass_shade(in);
+    }
     // The realistic path samples textures with implicit derivatives, so it
     // runs under a uniform condition only; side faces (rare) fall through.
     if uniforms.water_quality > 0.5 && uniforms.is_underwater < 0.5 {

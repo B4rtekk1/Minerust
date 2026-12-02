@@ -379,3 +379,187 @@ fn fallback_layer_color(layer: u32) -> [u8; 3] {
         _ => [128, 128, 128],
     }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PBR material layers
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The material layer of albedo layer `i` is `i + PBR_LAYER_OFFSET` in the
+/// block texture array (mirrors `PBR_LAYER_OFFSET` in `terrain.wgsl`).
+pub const PBR_LAYER_OFFSET: u32 = TEXTURE_LAYERS;
+
+/// Surface parameters of one albedo layer.
+#[derive(Clone, Copy, Debug)]
+struct LayerMaterial {
+    roughness: f32,
+    metallic: f32,
+    /// Strength of the normal map derived from the albedo's brightness.
+    bump: f32,
+    /// Texels of this layer that are saturated or bright are metal (ores).
+    metal_flecks: bool,
+}
+
+const DEFAULT_MATERIAL: LayerMaterial =
+    LayerMaterial { roughness: 0.8, metallic: 0.0, bump: 1.6, metal_flecks: false };
+
+/// Material of every albedo layer, gathered from the blocks that use it.
+fn layer_materials() -> Vec<LayerMaterial> {
+    use crate::core::block::BlockType;
+    let mut table: Vec<Option<LayerMaterial>> = vec![None; TEXTURE_LAYERS as usize];
+    for block in BlockType::ALL {
+        if block == BlockType::Air {
+            continue;
+        }
+        for face in 0..6 {
+            let layer = block.tex_for_face(face) as usize;
+            if layer >= table.len() || table[layer].is_some() {
+                continue;
+            }
+            let roughness = block.roughness();
+            let smooth = roughness < 0.3;
+            table[layer] = Some(LayerMaterial {
+                roughness,
+                metallic: block.metallic(),
+                bump: if smooth {
+                    0.25
+                } else if matches!(block, BlockType::Planks | BlockType::Bricks | BlockType::Cobblestone) {
+                    2.6
+                } else {
+                    1.6 + roughness
+                },
+                metal_flecks: matches!(
+                    block,
+                    BlockType::IronOre | BlockType::GoldOre | BlockType::DiamondOre
+                ),
+            });
+        }
+    }
+    table.into_iter().map(|m| m.unwrap_or(DEFAULT_MATERIAL)).collect()
+}
+
+fn srgb_encode(v: f32) -> u8 {
+    let v = v.clamp(0.0, 1.0);
+    let s = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+    (s * 255.0 + 0.5) as u8
+}
+
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Builds the material layers that follow the albedo layers in the texture
+/// array: for every `size`×`size` albedo tile an RGBA8 tile holding the
+/// tangent-space normal (xy, from the albedo's brightness), roughness and
+/// metallic. The array is sampled as sRGB, so rgb are stored sRGB-encoded
+/// (they decode to the intended linear values); metallic is in alpha, which
+/// is never encoded.
+///
+/// Returns `albedo` followed by [`TEXTURE_LAYERS`] material layers.
+pub fn build_pbr_layers(albedo: &[u8], size: u32) -> Vec<u8> {
+    let layer_bytes = (size * size * 4) as usize;
+    assert_eq!(albedo.len(), layer_bytes * TEXTURE_LAYERS as usize);
+    let materials = layer_materials();
+    let mut out = Vec::with_capacity(albedo.len() * 2);
+    out.extend_from_slice(albedo);
+    out.resize(albedo.len() * 2, 0);
+
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+    let per_thread = (TEXTURE_LAYERS as usize).div_ceil(threads);
+    let (_, pbr) = out.split_at_mut(albedo.len());
+    std::thread::scope(|scope| {
+        for (chunk_index, chunk) in pbr.chunks_mut(per_thread * layer_bytes).enumerate() {
+            let materials = &materials;
+            scope.spawn(move || {
+                for (i, tile) in chunk.chunks_mut(layer_bytes).enumerate() {
+                    let layer = chunk_index * per_thread + i;
+                    let src = &albedo[layer * layer_bytes..(layer + 1) * layer_bytes];
+                    material_tile(src, tile, size as usize, materials[layer]);
+                }
+            });
+        }
+    });
+    out
+}
+
+fn material_tile(src: &[u8], dst: &mut [u8], size: usize, material: LayerMaterial) {
+    // Brightness is the height field; one box blur takes the pixel noise
+    // out so the normals follow the texture's features, not its dithering.
+    let lum = |i: usize| {
+        (0.2126 * src[i * 4] as f32 + 0.7152 * src[i * 4 + 1] as f32 + 0.0722 * src[i * 4 + 2] as f32)
+            / 255.0
+    };
+    let mut height = vec![0.0f32; size * size];
+    for y in 0..size {
+        for x in 0..size {
+            let mut sum = 0.0;
+            for dy in 0..3 {
+                for dx in 0..3 {
+                    let sx = (x + size + dx - 1) % size;
+                    let sy = (y + size + dy - 1) % size;
+                    sum += lum(sy * size + sx);
+                }
+            }
+            height[y * size + x] = sum / 9.0;
+        }
+    }
+    let at = |x: usize, y: usize| height[(y % size) * size + (x % size)];
+    let step = (size / 64).max(1);
+    for y in 0..size {
+        for x in 0..size {
+            let dx = at(x + step, y) - at(x + size - step, y);
+            let dy = at(x, y + step) - at(x, y + size - step);
+            let k = material.bump * 5.0;
+            let (nx, ny, nz) = (-dx * k, -dy * k, 1.0f32);
+            let inv = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt();
+            let i = y * size + x;
+            let l = lum(i);
+            let (r, g, b) = (src[i * 4] as f32, src[i * 4 + 1] as f32, src[i * 4 + 2] as f32);
+            let chroma = (r.max(g).max(b) - r.min(g).min(b)) / 255.0;
+            let fleck = if material.metal_flecks {
+                smoothstep(0.12, 0.28, chroma).max(smoothstep(0.62, 0.8, l))
+            } else {
+                0.0
+            };
+            let metallic = material.metallic.max(fleck);
+            let mut roughness = if material.roughness < 0.3 {
+                material.roughness
+            } else {
+                (material.roughness + (0.5 - l) * 0.22).clamp(0.2, 1.0)
+            };
+            roughness = roughness * (1.0 - fleck) + 0.28 * fleck;
+            dst[i * 4] = srgb_encode(nx * inv * 0.5 + 0.5);
+            dst[i * 4 + 1] = srgb_encode(ny * inv * 0.5 + 0.5);
+            dst[i * 4 + 2] = srgb_encode(roughness);
+            dst[i * 4 + 3] = (metallic.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        }
+    }
+}
+
+#[cfg(test)]
+mod pbr_tests {
+    use super::*;
+
+    #[test]
+    fn material_layers_follow_the_albedo_and_stay_in_range() {
+        let size = 16u32;
+        let albedo: Vec<u8> = (0..size * size * 4 * TEXTURE_LAYERS)
+            .map(|i| ((i * 31) % 251) as u8)
+            .collect();
+        let out = build_pbr_layers(&albedo, size);
+        assert_eq!(out.len(), albedo.len() * 2);
+        assert_eq!(&out[..albedo.len()], &albedo[..]);
+        // Flat albedo gives a flat normal pointing straight out.
+        let flat = vec![128u8; albedo.len()];
+        let out = build_pbr_layers(&flat, size);
+        let first = &out[flat.len()..flat.len() + 4];
+        assert_eq!(first[0], srgb_encode(0.5));
+        assert_eq!(first[1], srgb_encode(0.5));
+    }
+
+    #[test]
+    fn terrain_shader_uses_the_same_layer_offset() {
+        let shader = include_str!("../shaders/terrain.wgsl");
+        assert!(shader.contains(&format!("const PBR_LAYER_OFFSET: u32 = {PBR_LAYER_OFFSET}u;")));
+    }
+}

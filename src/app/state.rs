@@ -16,19 +16,18 @@ use minerust::chunk_loader::ChunkLoader;
 use minerust::{Camera, DiggingState, IndirectManager, InputState, World};
 use rustc_hash::FxHashSet;
 
-pub(super) fn ensure_test_lamp(inventory: &mut minerust::Inventory) {
+/// Gives the player every stack of the `start_inventory` list in
+/// `assets/items.json` that they do not already carry.
+pub(super) fn ensure_start_inventory(inventory: &mut minerust::Inventory) {
     let registry = minerust::item_registry();
-    let lamp = registry
-        .item_for_block(minerust::BlockType::Lamp)
-        .expect("lamp block item must be registered");
-    if (0..minerust::player::inventory::INVENTORY_SLOT_COUNT)
-        .filter_map(|index| inventory.get_flat(index))
-        .any(|stack| stack.item == lamp)
-    {
-        return;
+    for &(item, count) in registry.start_inventory() {
+        let owned = (0..minerust::player::inventory::INVENTORY_SLOT_COUNT)
+            .filter_map(|index| inventory.get_flat(index))
+            .any(|stack| stack.item == item);
+        if !owned {
+            let _ = inventory.insert_hotbar_first(registry.new_stack(item, count), registry);
+        }
     }
-    let stack = registry.new_stack(lamp, 64);
-    let _ = inventory.insert_hotbar_first(stack, registry);
 }
 
 /// Depth-resolve shader source specialised for `samples` per pixel.
@@ -410,6 +409,10 @@ pub struct State {
     /// Reused dynamic cursor buffers; contents are updated, never recreated per frame.
     pub inventory_cursor_vertex_buffer: Option<wgpu::Buffer>,
     pub inventory_cursor_index_buffer: Option<wgpu::Buffer>,
+    /// Targeted-block outline geometry, rebuilt only when the block or its
+    /// visible faces change: (block, faces), vertex buffer, index buffer,
+    /// index count.
+    pub outline_mesh: Option<((i32, i32, i32, [bool; 6]), wgpu::Buffer, wgpu::Buffer, u32)>,
 
     // -------------------------------------------------------------------------
     // Uniforms and bind groups
@@ -713,6 +716,10 @@ pub struct State {
     pub inventory_count_buffers: Vec<glyphon::Buffer>,
     /// Fixed per-slot quantity labels for the HUD hotbar.
     pub hotbar_count_buffers: Vec<glyphon::Buffer>,
+    /// Text last shaped into each `inventory_count_buffers` / `hotbar_count_buffers`
+    /// entry; shaping is skipped while it is unchanged.
+    pub inventory_count_texts: Vec<String>,
+    pub hotbar_count_texts: Vec<String>,
     /// One name-tag buffer per currently visible remote player.
     pub player_label_buffers: Vec<glyphon::Buffer>,
 
@@ -824,6 +831,18 @@ mod depth_resolve_tests {
     #[test]
     fn water_shader_parses_and_validates() {
         let source = include_str!("../shaders/water.wgsl");
+        let module = wgpu::naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{e:?}"));
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    }
+
+    #[test]
+    fn terrain_shader_parses_and_validates() {
+        let source = include_str!("../shaders/terrain.wgsl");
         let module = wgpu::naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{e:?}"));
         wgpu::naga::valid::Validator::new(
             wgpu::naga::valid::ValidationFlags::all(),

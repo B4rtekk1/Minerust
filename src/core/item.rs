@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use once_cell::sync::Lazy;
+use serde::Deserialize;
 
 use crate::BlockType;
 
@@ -46,7 +47,7 @@ pub enum ItemKind {
     Generic,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum ToolType {
     Pickaxe,
     Axe,
@@ -112,14 +113,54 @@ pub struct ItemRegistry {
     by_key: HashMap<&'static str, ItemId>,
     by_block: HashMap<BlockType, ItemId>,
     loot_by_block: HashMap<BlockType, LootTable>,
+    start_inventory: Vec<(ItemId, u16)>,
+}
+
+#[derive(Deserialize)]
+struct ItemsFile {
+    items: Vec<ItemEntry>,
+    #[serde(default)]
+    start_inventory: Vec<StartEntry>,
+}
+
+#[derive(Deserialize)]
+struct ItemEntry {
+    key: String,
+    name: String,
+    max_stack: u16,
+    block: Option<BlockType>,
+    tool: Option<ToolEntry>,
+    food: Option<FoodEntry>,
+}
+
+#[derive(Deserialize)]
+struct ToolEntry {
+    #[serde(rename = "type")]
+    tool_type: ToolType,
+    mining_speed: f32,
+    harvest_level: u8,
+    attack_damage: f32,
+    max_durability: u16,
+}
+
+#[derive(Deserialize)]
+struct FoodEntry {
+    hunger: f32,
+    saturation: f32,
+}
+
+#[derive(Deserialize)]
+struct StartEntry {
+    item: String,
+    count: u16,
 }
 
 impl ItemRegistry {
-    fn new(entries: &[(&'static str, &'static str, u16, ItemKind)]) -> Self {
+    fn new(entries: Vec<(&'static str, &'static str, u16, ItemKind)>, start_inventory: Vec<(ItemId, u16)>) -> Self {
         let mut definitions = Vec::with_capacity(entries.len());
         let mut by_key = HashMap::with_capacity(entries.len());
         let mut by_block = HashMap::with_capacity(entries.len());
-        for &(key, display_name, max_stack, kind) in entries {
+        for (key, display_name, max_stack, kind) in entries {
             let id = ItemId(definitions.len() as u32);
             definitions.push(ItemDefinition {
                 id,
@@ -152,7 +193,58 @@ impl ItemRegistry {
             by_key,
             by_block,
             loot_by_block,
+            start_inventory,
         }
+    }
+
+    /// Parses `assets/items.json`: every item (blocks, tools, food) and the
+    /// stacks a fresh inventory starts with. Panics with a descriptive
+    /// message on malformed data, since the file is compiled in.
+    fn from_json(json: &str) -> Self {
+        let file: ItemsFile = serde_json::from_str(json).expect("assets/items.json is invalid");
+        let entries = file
+            .items
+            .into_iter()
+            .map(|item| {
+                let kind = match (item.block, item.tool, item.food) {
+                    (Some(block), None, None) => ItemKind::Block { block },
+                    (None, Some(tool), None) => ItemKind::Tool(ToolItem {
+                        tool_type: tool.tool_type,
+                        mining_speed: tool.mining_speed,
+                        harvest_level: tool.harvest_level,
+                        attack_damage: tool.attack_damage,
+                        max_durability: tool.max_durability,
+                    }),
+                    (None, None, Some(food)) => ItemKind::Food(FoodItem {
+                        hunger: food.hunger,
+                        saturation: food.saturation,
+                    }),
+                    (None, None, None) => ItemKind::Generic,
+                    _ => panic!("item `{}` has more than one of block/tool/food", item.key),
+                };
+                // Definitions live for the whole program.
+                let key: &'static str = Box::leak(item.key.into_boxed_str());
+                let name: &'static str = Box::leak(item.name.into_boxed_str());
+                (key, name, item.max_stack, kind)
+            })
+            .collect::<Vec<_>>();
+        let start = file
+            .start_inventory
+            .into_iter()
+            .map(|entry| {
+                let id = entries
+                    .iter()
+                    .position(|e| e.0 == entry.item)
+                    .unwrap_or_else(|| panic!("start inventory item `{}` is not defined", entry.item));
+                (ItemId(id as u32), entry.count)
+            })
+            .collect();
+        Self::new(entries, start)
+    }
+
+    /// Stacks a new player starts with (`start_inventory` in `items.json`).
+    pub fn start_inventory(&self) -> &[(ItemId, u16)] {
+        &self.start_inventory
     }
 
     pub fn get(&self, id: ItemId) -> &ItemDefinition {
@@ -194,407 +286,7 @@ impl ItemRegistry {
     }
 }
 
-const BLOCK_ITEMS: &[(&str, &str, u16, ItemKind)] = &[
-    (
-        "minerust:grass",
-        "Grass",
-        64,
-        ItemKind::Block {
-            block: BlockType::Grass,
-        },
-    ),
-    (
-        "minerust:dirt",
-        "Dirt",
-        64,
-        ItemKind::Block {
-            block: BlockType::Dirt,
-        },
-    ),
-    (
-        "minerust:stone",
-        "Stone",
-        64,
-        ItemKind::Block {
-            block: BlockType::Stone,
-        },
-    ),
-    (
-        "minerust:sand",
-        "Sand",
-        64,
-        ItemKind::Block {
-            block: BlockType::Sand,
-        },
-    ),
-    (
-        "minerust:water",
-        "Water",
-        1,
-        ItemKind::Block {
-            block: BlockType::Water,
-        },
-    ),
-    (
-        "minerust:wood",
-        "Wood",
-        64,
-        ItemKind::Block {
-            block: BlockType::Wood,
-        },
-    ),
-    (
-        "minerust:leaves",
-        "Leaves",
-        64,
-        ItemKind::Block {
-            block: BlockType::Leaves,
-        },
-    ),
-    (
-        "minerust:snow",
-        "Snow",
-        64,
-        ItemKind::Block {
-            block: BlockType::Snow,
-        },
-    ),
-    (
-        "minerust:gravel",
-        "Gravel",
-        64,
-        ItemKind::Block {
-            block: BlockType::Gravel,
-        },
-    ),
-    (
-        "minecraft:clay",
-        "Clay",
-        64,
-        ItemKind::Block {
-            block: BlockType::Clay,
-        },
-    ),
-    (
-        "minecraft:ice",
-        "Ice",
-        64,
-        ItemKind::Block {
-            block: BlockType::Ice,
-        },
-    ),
-    (
-        "minerust:cactus",
-        "Cactus",
-        64,
-        ItemKind::Block {
-            block: BlockType::Cactus,
-        },
-    ),
-    (
-        "minerust:wood_stairs",
-        "Wood Stairs",
-        64,
-        ItemKind::Block {
-            block: BlockType::WoodStairs,
-        },
-    ),
-    (
-        "minerust:coal_ore",
-        "Coal Ore",
-        64,
-        ItemKind::Block {
-            block: BlockType::CoalOre,
-        },
-    ),
-    (
-        "minerust:iron_ore",
-        "Iron Ore",
-        64,
-        ItemKind::Block {
-            block: BlockType::IronOre,
-        },
-    ),
-    (
-        "minerust:gold_ore",
-        "Gold Ore",
-        64,
-        ItemKind::Block {
-            block: BlockType::GoldOre,
-        },
-    ),
-    (
-        "minerust:diamond_ore",
-        "Diamond Ore",
-        64,
-        ItemKind::Block {
-            block: BlockType::DiamondOre,
-        },
-    ),
-    (
-        "minerust:deepslate",
-        "Deepslate",
-        64,
-        ItemKind::Block {
-            block: BlockType::Deepslate,
-        },
-    ),
-    (
-        "minerust:red_sand",
-        "Red Sand",
-        64,
-        ItemKind::Block {
-            block: BlockType::RedSand,
-        },
-    ),
-    (
-        "minerust:terracotta",
-        "Terracotta",
-        64,
-        ItemKind::Block {
-            block: BlockType::Terracotta,
-        },
-    ),
-    (
-        "minerust:red_terracotta",
-        "Red Terracotta",
-        64,
-        ItemKind::Block {
-            block: BlockType::RedTerracotta,
-        },
-    ),
-    (
-        "minerust:white_terracotta",
-        "White Terracotta",
-        64,
-        ItemKind::Block {
-            block: BlockType::WhiteTerracotta,
-        },
-    ),
-    (
-        "minerust:podzol",
-        "Podzol",
-        64,
-        ItemKind::Block {
-            block: BlockType::Podzol,
-        },
-    ),
-    (
-        "minerust:moss",
-        "Moss",
-        64,
-        ItemKind::Block {
-            block: BlockType::Moss,
-        },
-    ),
-    (
-        "minerust:mossy_stone",
-        "Mossy Stone",
-        64,
-        ItemKind::Block {
-            block: BlockType::MossyStone,
-        },
-    ),
-    (
-        "minerust:mycelium",
-        "Mycelium",
-        64,
-        ItemKind::Block {
-            block: BlockType::Mycelium,
-        },
-    ),
-    (
-        "minerust:mushroom_stem",
-        "Mushroom Stem",
-        64,
-        ItemKind::Block {
-            block: BlockType::MushroomStem,
-        },
-    ),
-    (
-        "minerust:red_mushroom_block",
-        "Red Mushroom Block",
-        64,
-        ItemKind::Block {
-            block: BlockType::RedMushroomBlock,
-        },
-    ),
-    (
-        "minerust:brown_mushroom_block",
-        "Brown Mushroom Block",
-        64,
-        ItemKind::Block {
-            block: BlockType::BrownMushroomBlock,
-        },
-    ),
-    (
-        "minerust:sandstone",
-        "Sandstone",
-        64,
-        ItemKind::Block {
-            block: BlockType::Sandstone,
-        },
-    ),
-    (
-        "minerust:birch_log",
-        "Birch Log",
-        64,
-        ItemKind::Block {
-            block: BlockType::BirchLog,
-        },
-    ),
-    (
-        "minerust:cherry_leaves",
-        "Cherry Leaves",
-        64,
-        ItemKind::Block {
-            block: BlockType::CherryLeaves,
-        },
-    ),
-    (
-        "minerust:magma",
-        "Magma",
-        64,
-        ItemKind::Block {
-            block: BlockType::Magma,
-        },
-    ),
-    (
-        "minerust:dripstone",
-        "Dripstone",
-        64,
-        ItemKind::Block {
-            block: BlockType::Dripstone,
-        },
-    ),
-    (
-        "minerust:amethyst",
-        "Amethyst",
-        64,
-        ItemKind::Block {
-            block: BlockType::Amethyst,
-        },
-    ),
-    (
-        "minerust:calcite",
-        "Calcite",
-        64,
-        ItemKind::Block {
-            block: BlockType::Calcite,
-        },
-    ),
-    (
-        "minerust:cherry_log",
-        "Cherry Log",
-        64,
-        ItemKind::Block {
-            block: BlockType::CherryLog,
-        },
-    ),
-    (
-        "minerust:lamp",
-        "Lamp",
-        64,
-        ItemKind::Block {
-            block: BlockType::Lamp,
-        },
-    ),
-    (
-        "minerust:glowstone",
-        "Glowstone",
-        64,
-        ItemKind::Block {
-            block: BlockType::Glowstone,
-        },
-    ),
-    (
-        "minerust:shroomlight",
-        "Shroomlight",
-        64,
-        ItemKind::Block {
-            block: BlockType::Shroomlight,
-        },
-    ),
-    (
-        "minerust:glow_crystal",
-        "Glow Crystal",
-        64,
-        ItemKind::Block {
-            block: BlockType::GlowCrystal,
-        },
-    ),
-    (
-        "minerust:cobblestone",
-        "Cobblestone",
-        64,
-        ItemKind::Block {
-            block: BlockType::Cobblestone,
-        },
-    ),
-    (
-        "minerust:planks",
-        "Planks",
-        64,
-        ItemKind::Block {
-            block: BlockType::Planks,
-        },
-    ),
-    (
-        "minerust:bricks",
-        "Bricks",
-        64,
-        ItemKind::Block {
-            block: BlockType::Bricks,
-        },
-    ),
-    (
-        "minerust:tuff",
-        "Tuff",
-        64,
-        ItemKind::Block {
-            block: BlockType::Tuff,
-        },
-    ),
-    (
-        "minerust:basalt",
-        "Basalt",
-        64,
-        ItemKind::Block {
-            block: BlockType::Basalt,
-        },
-    ),
-    (
-        "minerust:obsidian",
-        "Obsidian",
-        64,
-        ItemKind::Block {
-            block: BlockType::Obsidian,
-        },
-    ),
-    (
-        "minerust:iron_pickaxe",
-        "Iron Pickaxe",
-        1,
-        ItemKind::Tool(ToolItem {
-            tool_type: ToolType::Pickaxe,
-            mining_speed: 6.0,
-            harvest_level: 2,
-            attack_damage: 4.0,
-            max_durability: 250,
-        }),
-    ),
-    (
-        "minerust:apple",
-        "Apple",
-        16,
-        ItemKind::Food(FoodItem {
-            hunger: 4.0,
-            saturation: 2.4,
-        }),
-    ),
-];
-
-static REGISTRY: Lazy<ItemRegistry> = Lazy::new(|| ItemRegistry::new(BLOCK_ITEMS));
+static REGISTRY: Lazy<ItemRegistry> = Lazy::new(|| ItemRegistry::from_json(include_str!("../../assets/items.json")));
 
 pub fn item_registry() -> &'static ItemRegistry {
     &REGISTRY
@@ -611,6 +303,19 @@ mod tests {
         let stack = registry.new_stack(pickaxe, 99);
         assert_eq!(stack.count, 1);
         assert_eq!(stack.state.durability, Some(250));
+    }
+
+    #[test]
+    fn json_defines_every_glass_block_and_starting_stacks() {
+        let registry = item_registry();
+        for block in BlockType::ALL.into_iter().filter(|b| b.is_glass()) {
+            let id = registry.item_for_block(block).expect("glass item registered");
+            assert!(
+                registry.start_inventory().iter().any(|&(item, _)| item == id),
+                "{block:?} missing from the start inventory"
+            );
+        }
+        assert!(registry.resolve("minerust:lamp").is_some());
     }
 
     #[test]

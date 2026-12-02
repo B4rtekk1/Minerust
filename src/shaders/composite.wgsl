@@ -81,9 +81,23 @@ fn luminance(color: vec3<f32>) -> f32 {
     return dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
+// The scene arrives as linear HDR (values above 1 are real highlights: the
+// sun, emissive blocks, specular glints). Bloom takes what exceeds a soft
+// threshold; tonemapping then compresses the result to the display range.
 fn bright_pass(color: vec3<f32>) -> vec3<f32> {
-    let t = clamp((luminance(color) - 0.68) * 3.5714286, 0.0, 1.0);
-    return color * (t * t);
+    let l = luminance(color);
+    let t = clamp((l - 0.85) / 1.5, 0.0, 1.0);
+    return color * (t * t) * 1.6;
+}
+
+// Narkowicz's fit of the ACES filmic curve (input in linear scene units).
+fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn screen_hash(pixel: vec2<f32>) -> f32 {
@@ -186,7 +200,9 @@ fn color_grade(color_in: vec3<f32>, uv: vec2<f32>, blur: f32) -> vec3<f32> {
     var color = max(color_in, vec3<f32>(0.0));
     let sun_height = normalize(uniforms.sun_position).y;
     let daylight = smoothstep(-0.10, 0.28, sun_height);
-    let world_exposure = mix(1.48, 1.16, daylight);
+    // Exposure before the filmic curve: brighter at night so caves and
+    // moonlit terrain stay readable, lower in full daylight.
+    let world_exposure = mix(1.65, 1.12, daylight);
     color *= mix(world_exposure, 1.0, blur);
     let luma = luminance(color);
 
@@ -207,7 +223,7 @@ fn color_grade(color_in: vec3<f32>, uv: vec2<f32>, blur: f32) -> vec3<f32> {
     var centered = uv * 2.0 - 1.0;
     centered.x *= uniforms.screen_size.x / max(uniforms.screen_size.y, 1.0);
     let vignette = 1.0 - smoothstep(0.42, 1.82, dot(centered, centered)) * mix(0.045, 0.025, blur);
-    return clamp(color * vignette, vec3<f32>(0.0), vec3<f32>(1.0));
+    return clamp(aces_tonemap(color * vignette), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 struct VertexOutput {
@@ -244,15 +260,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         color = mix(color, color * vec3<f32>(0.83, 0.96, 1.08), 0.28);
     }
 
-    // Compact cross-shaped bloom. The source target is LDR, so a soft
-    // luminance threshold is used instead of relying on HDR values above 1.0.
+    // Compact cross-shaped bloom of the HDR highlights.
     let bloom_radius = texel * 3.25;
     var bloom = bright_pass(color) * 0.28;
     bloom += bright_pass(sample_scene(sample_uv + vec2<f32>( bloom_radius.x, 0.0))) * 0.18;
     bloom += bright_pass(sample_scene(sample_uv + vec2<f32>(-bloom_radius.x, 0.0))) * 0.18;
     bloom += bright_pass(sample_scene(sample_uv + vec2<f32>(0.0,  bloom_radius.y))) * 0.18;
     bloom += bright_pass(sample_scene(sample_uv + vec2<f32>(0.0, -bloom_radius.y))) * 0.18;
-    color += bloom * mix(0.105, 0.025, blur);
+    color += bloom * mix(0.20, 0.04, blur);
 
     if blur > 0.001 {
         var blurred = color * 0.08;

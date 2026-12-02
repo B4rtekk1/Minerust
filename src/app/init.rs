@@ -264,6 +264,10 @@ impl State {
             .find(|f| f.is_srgb())
             .unwrap_or(surface_caps.formats[0]);
 
+        // The scene is rendered in linear half-float HDR and tone-mapped to
+        // the surface by the composite pass.
+        let hdr_format = wgpu::TextureFormat::Rgba16Float;
+
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, // TEMP-CAPTURE
             format: surface_format,
@@ -309,7 +313,7 @@ impl State {
             || (device
                 .features()
                 .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
-                && samples_supported(surface_format)
+                && samples_supported(hdr_format)
                 && samples_supported(wgpu::TextureFormat::Depth32Float))
         {
             requested_samples
@@ -327,7 +331,7 @@ impl State {
         // depth at full precision.
         let depth_texture = Self::create_depth_texture(&device, &config, msaa_sample_count);
         let msaa_texture_view =
-            Self::create_msaa_texture(&device, &config, surface_format, msaa_sample_count);
+            Self::create_msaa_texture(&device, &config, hdr_format, msaa_sample_count);
 
         // ------------------------------------------------------------------ //
         // Shader compilation
@@ -509,7 +513,7 @@ impl State {
         // Resolve opaque color for water refraction/reflection and create the
         // full-resolution depth pyramid used by realistic screen-space reflections.
         let (ssr_color_texture, ssr_color_view) =
-            super::resize::create_ssr_targets(&device, &config, surface_format);
+            super::resize::create_ssr_targets(&device, &config, hdr_format);
         let (ssr_hiz_texture, ssr_hiz_view, ssr_hiz_mips, ssr_hiz_size) =
             super::resize::create_ssr_hiz_targets(&device, &config);
         // Deferred sun shadows, traced from the resolved depth above.
@@ -911,7 +915,7 @@ impl State {
                     entry_point: Some(fragment_entry),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: surface_format,
+                        format: hdr_format,
                         blend: Some(wgpu::BlendState::REPLACE),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -956,7 +960,7 @@ impl State {
                     entry_point: Some("fs_main"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: surface_format,
+                        format: hdr_format,
                         blend: Some(wgpu::BlendState::REPLACE),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -1001,7 +1005,7 @@ impl State {
                 entry_point: Some("fs_water"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
+                    format: hdr_format,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -1045,7 +1049,7 @@ impl State {
                 entry_point: Some("fs_outline"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
+                    format: hdr_format,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -1128,7 +1132,7 @@ impl State {
                 entry_point: Some("fs_sun"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
+                    format: hdr_format,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -1173,7 +1177,7 @@ impl State {
                 entry_point: Some("fs_sky"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
+                    format: hdr_format,
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -1525,7 +1529,7 @@ impl State {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: surface_format,
+            format: hdr_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_DST,
@@ -1908,6 +1912,7 @@ impl State {
             inventory_buffer_size: [0, 0],
             inventory_cursor_vertex_buffer: None,
             inventory_cursor_index_buffer: None,
+            outline_mesh: None,
             uniform_buffer,
             uniform_bind_group,
             terrain_quad_bind_group,
@@ -1927,7 +1932,7 @@ impl State {
             inventory_open: false,
             inventory: {
                 let mut inventory = minerust::Inventory::default();
-                super::state::ensure_test_lamp(&mut inventory);
+                super::state::ensure_start_inventory(&mut inventory);
                 inventory
             },
             item_entities: Vec::new(),
@@ -2018,6 +2023,8 @@ impl State {
             hotbar_label_width: 0.0,
             inventory_count_buffers: Vec::new(),
             hotbar_count_buffers: Vec::new(),
+            inventory_count_texts: Vec::new(),
+            hotbar_count_texts: Vec::new(),
             player_label_buffers: Vec::new(),
             composite_pipeline,
             composite_bind_group,
