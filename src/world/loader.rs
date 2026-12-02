@@ -1,4 +1,6 @@
-use crate::constants::{GENERATION_DISTANCE, MAX_PENDING_CHUNKS};
+use crate::constants::{MAX_PENDING_CHUNKS, generation_distance};
+#[cfg(test)]
+use crate::constants::GENERATION_DISTANCE;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
@@ -61,11 +63,10 @@ impl Ord for ChunkGenRequest {
 
 // Reuse one deterministic near-to-far order across frames and loader instances.
 static GENERATION_OFFSETS: LazyLock<Vec<(i32, i32, i32)>> = LazyLock::new(|| {
-    let mut offsets: Vec<_> = (-GENERATION_DISTANCE..=GENERATION_DISTANCE)
-        .flat_map(|dx| {
-            (-GENERATION_DISTANCE..=GENERATION_DISTANCE).map(move |dz| (dx, dz, dx * dx + dz * dz))
-        })
-        .filter(|&(_, _, d2)| d2 <= GENERATION_DISTANCE * GENERATION_DISTANCE)
+    let radius = generation_distance();
+    let mut offsets: Vec<_> = (-radius..=radius)
+        .flat_map(|dx| (-radius..=radius).map(move |dz| (dx, dz, dx * dx + dz * dz)))
+        .filter(|&(_, _, d2)| d2 <= radius * radius)
         .collect();
     offsets.sort_unstable_by_key(|&(dx, dz, priority)| (priority, dx, dz));
     offsets
@@ -302,8 +303,8 @@ impl ChunkLoader {
             .filter_map(|mut request| {
                 let dx = i64::from(request.cx) - i64::from(center.0);
                 let dz = i64::from(request.cz) - i64::from(center.1);
-                if dx.abs() > i64::from(GENERATION_DISTANCE)
-                    || dz.abs() > i64::from(GENERATION_DISTANCE)
+                if dx.abs() > i64::from(generation_distance())
+                    || dz.abs() > i64::from(generation_distance())
                 {
                     self.pending.remove(&(request.cx, request.cz));
                     None
@@ -460,7 +461,7 @@ mod tests {
         for x in 0..CHUNK_SIZE {
             for z in 0..CHUNK_SIZE {
                 for y in 0..WORLD_HEIGHT {
-                    hash = (hash ^ chunk.get_block(x, y, z) as u64)
+                    hash = (hash ^ u64::from(chunk.get_block(x, y, z).id()))
                         .wrapping_mul(0x100_0000_01b3);
                 }
                 hash = (hash ^ chunk.column_tint(x, z) as u64).wrapping_mul(0x100_0000_01b3);

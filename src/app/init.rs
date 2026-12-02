@@ -299,7 +299,13 @@ impl State {
         // memory/bandwidth cost.  All color render passes write to the MSAA
         // texture; it is resolved to the swap-chain image at the end of each
         // frame.
-        let graphics = super::graphics::GraphicsOptions::load();
+        // Player settings (`settings.toml`). The render distance must be set
+        // before the world and chunk loader are created below.
+        let settings = super::settings::Settings::load();
+        let graphics = settings.graphics;
+        let game_options = settings.game;
+        minerust::set_render_distance(game_options.render_distance);
+        let keybinds = super::keybinds::Keybinds::load();
         let requested_samples = graphics.anti_aliasing.sample_count();
         let samples_supported = |format: wgpu::TextureFormat| {
             adapter
@@ -410,7 +416,7 @@ impl State {
                 rain_factor: 0.0,
                 sky_visibility: 1.0,
                 menu_blur: 1.0,
-                fog_far: (minerust::RENDER_DISTANCE * minerust::CHUNK_SIZE) as f32,
+                fog_far: (minerust::render_distance() * minerust::CHUNK_SIZE) as f32,
             }]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -523,6 +529,18 @@ impl State {
             &uniform_buffer,
             &ssr_hiz_view,
             &shadow_grid,
+        );
+        // Deferred GI, traced from the same resolved depth.
+        let gi = super::gi::Gi::new(
+            &device,
+            &config,
+            &super::gi::GiInputs {
+                uniform_buffer: &uniform_buffer,
+                resolved_depth: &ssr_hiz_view,
+                shadow_grid: &shadow_grid,
+                texture_atlas: &texture_view,
+                texture_sampler: &texture_sampler,
+            },
         );
 
         // Keep the existing nearest-neighbor sampling of opaque scene color.
@@ -818,6 +836,7 @@ impl State {
                     Some(&uniform_bind_group_layout),
                     Some(&quad_bind_group_layout),
                     Some(shadow_mask.terrain_layout()),
+                    Some(gi.terrain_layout()),
                 ],
                 immediate_size: 0,
             });
@@ -1893,6 +1912,7 @@ impl State {
             terrain_depth_pipeline,
             terrain_depth_cutout_pipeline,
             shadow_mask,
+            gi,
             player_model_pipeline,
             water_pipeline,
             outline_pipeline,
@@ -1970,6 +1990,8 @@ impl State {
             has_entered_world: false,
             menu_state: MenuState::default(),
             graphics,
+            game_options,
+            keybinds,
             shadow_grid,
             bench: super::bench::Bench::from_env(),
             sun_angle: minerust::SUN_START_ANGLE,

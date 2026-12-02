@@ -74,7 +74,8 @@ All passes are recorded into one command encoder in `State::render`
 | 4 | Depth resolve | compute | MSAA depth → single-sample depth and the Hi-Z seed |
 | 5 | Hi-Z generation | compute | Depth pyramid used by next frame's culling |
 | 6 | Shadow mask | compute | Traces one sun ray per visible pixel through the voxel grid (trace, refine, rays) |
-| 7 | Opaque | render | Terrain shading (PBR, ray-marched reflections and one-bounce GI near the camera), dropped items and remote players, sky, sun/moon |
+| 6b | GI | compute | Half-resolution one-bounce GI: 1 ray per sample for half of the samples per frame (checkerboard), hits lit through a jittered sun probe, temporal accumulation (reprojected, up to 16 samples) and three edge-aware à-trous passes (`src/shaders/gi.wgsl`) |
+| 7 | Opaque | render | Terrain shading (PBR, ray-marched reflections, upsampled GI), dropped items and remote players, sky, sun/moon |
 | 8 | God rays + denoise | compute | Quarter-resolution ray-marched light shafts |
 | 9 | Transparent | render | Water (reflection, refraction, foam) and the targeted-block outline; resolves MSAA |
 | 10 | Composite | render | Tonemapping, underwater grading, god-ray upsampling, vignette, menu blur |

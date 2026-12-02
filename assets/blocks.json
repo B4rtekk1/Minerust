@@ -1,0 +1,670 @@
+{
+  "texture_layers": {
+    "grass_top": 0,
+    "grass_side": 1,
+    "dirt": 2,
+    "stone": 3,
+    "sand": 4,
+    "water": 5,
+    "wood_side": 6,
+    "wood_top": 7,
+    "leaves": 8,
+    "bedrock": 9,
+    "snow": 10,
+    "gravel": 11,
+    "clay": 12,
+    "ice": 13,
+    "cactus": 14,
+    "dead_bush": 15,
+    "coal_ore": 16,
+    "iron_ore": 17,
+    "gold_ore": 18,
+    "diamond_ore": 19,
+    "deepslate": 20,
+    "red_sand": 21,
+    "terracotta": 22,
+    "red_terracotta": 23,
+    "white_terracotta": 24,
+    "podzol_top": 25,
+    "podzol_side": 26,
+    "moss": 27,
+    "mossy_stone": 28,
+    "mycelium_top": 29,
+    "mycelium_side": 30,
+    "mushroom_stem": 31,
+    "red_mushroom": 32,
+    "brown_mushroom": 33,
+    "sandstone": 34,
+    "birch_log": 35,
+    "cherry_leaves": 36,
+    "magma": 37,
+    "dripstone": 38,
+    "amethyst": 39,
+    "calcite": 40,
+    "cherry_log": 41,
+    "lamp": 42,
+    "glowstone": 43,
+    "shroomlight": 44,
+    "glow_crystal": 45,
+    "cobblestone": 46,
+    "planks": 47,
+    "bricks": 48,
+    "tuff": 49,
+    "basalt_side": 50,
+    "basalt_top": 51,
+    "obsidian": 52
+  },
+  "blocks": [
+    {
+      "key": "minerust:air",
+      "name": "Air",
+      "solid": false,
+      "transparent": true,
+      "break_time": 0.0,
+      "textures": {"all": "grass_top"},
+      "color": [0.0, 0.0, 0.0],
+      "roughness": 1.0
+    },
+    {
+      "key": "minerust:grass",
+      "name": "Grass",
+      "break_time": 0.6,
+      "textures": {"bottom": "dirt", "side": "grass_side", "top": "grass_top"},
+      "color": [0.45, 0.32, 0.22],
+      "top_color": [0.36, 0.7, 0.28],
+      "bottom_color": [0.52, 0.37, 0.26],
+      "roughness": 1.0
+    },
+    {
+      "key": "minerust:dirt",
+      "name": "Dirt",
+      "break_time": 0.5,
+      "textures": {"all": "dirt"},
+      "color": [0.52, 0.37, 0.26],
+      "roughness": 1.0
+    },
+    {
+      "key": "minerust:stone",
+      "name": "Stone",
+      "break_time": 2.5,
+      "textures": {"all": "stone"},
+      "color": [0.55, 0.55, 0.55],
+      "roughness": 0.7,
+      "tags": ["stone_like"]
+    },
+    {
+      "key": "minerust:sand",
+      "name": "Sand",
+      "break_time": 0.5,
+      "textures": {"all": "sand"},
+      "color": [0.89, 0.83, 0.61],
+      "roughness": 0.8
+    },
+    {
+      "key": "minerust:water",
+      "name": "Water",
+      "solid": false,
+      "break_time": 0.0,
+      "textures": {"all": "water"},
+      "color": [0.25, 0.46, 0.82],
+      "roughness": 0.1,
+      "metallic": 0.05,
+      "water_level": 0
+    },
+    {
+      "key": "minerust:wood",
+      "name": "Wood",
+      "break_time": 2.0,
+      "textures": {"bottom": "wood_top", "side": "wood_side", "top": "wood_top"},
+      "color": [0.6, 0.4, 0.2],
+      "roughness": 0.6,
+      "tags": ["log"]
+    },
+    {
+      "key": "minerust:leaves",
+      "name": "Leaves",
+      "transparent": true,
+      "break_time": 0.2,
+      "textures": {"all": "leaves"},
+      "color": [0.3, 0.6, 0.2],
+      "roughness": 0.9,
+      "tags": ["leaves"]
+    },
+    {
+      "key": "minerust:bedrock",
+      "name": "Bedrock",
+      "unbreakable": true,
+      "textures": {"all": "bedrock"},
+      "color": [0.2, 0.2, 0.2],
+      "roughness": 0.7
+    },
+    {
+      "key": "minerust:snow",
+      "name": "Snow",
+      "break_time": 0.2,
+      "textures": {"all": "snow"},
+      "color": [0.95, 0.95, 0.98],
+      "roughness": 0.8
+    },
+    {
+      "key": "minerust:gravel",
+      "name": "Gravel",
+      "break_time": 0.6,
+      "textures": {"all": "gravel"},
+      "color": [0.5, 0.5, 0.52],
+      "roughness": 0.7
+    },
+    {
+      "key": "minerust:clay",
+      "name": "Clay",
+      "break_time": 0.6,
+      "textures": {"all": "clay"},
+      "color": [0.65, 0.65, 0.72],
+      "roughness": 0.7
+    },
+    {
+      "key": "minerust:ice",
+      "name": "Ice",
+      "transparent": true,
+      "break_time": 0.5,
+      "textures": {"all": "ice"},
+      "color": [0.7, 0.85, 0.95],
+      "roughness": 0.1,
+      "metallic": 0.05
+    },
+    {
+      "key": "minerust:cactus",
+      "name": "Cactus",
+      "break_time": 0.4,
+      "textures": {"all": "cactus"},
+      "color": [0.2, 0.55, 0.2],
+      "roughness": 0.6
+    },
+    {
+      "key": "minerust:dead_bush",
+      "name": "Dead Bush",
+      "solid": false,
+      "transparent": true,
+      "break_time": 0.0,
+      "textures": {"all": "dead_bush"},
+      "color": [0.55, 0.4, 0.25],
+      "roughness": 1.0
+    },
+    {
+      "key": "minerust:wood_stairs",
+      "name": "Wood Stairs",
+      "transparent": true,
+      "break_time": 2.0,
+      "textures": {"all": "wood_top"},
+      "color": [0.6, 0.4, 0.2],
+      "roughness": 0.6,
+      "tags": ["partial"]
+    },
+    {
+      "key": "minerust:wood_log_x",
+      "name": "Fallen Wood",
+      "break_time": 2.0,
+      "textures": {"end": "wood_top", "side": "wood_side"},
+      "axis": "x",
+      "color": [0.6, 0.4, 0.2],
+      "roughness": 0.6,
+      "tags": ["log"]
+    },
+    {
+      "key": "minerust:wood_log_z",
+      "name": "Fallen Wood",
+      "break_time": 2.0,
+      "textures": {"end": "wood_top", "side": "wood_side"},
+      "axis": "z",
+      "color": [0.6, 0.4, 0.2],
+      "roughness": 0.6,
+      "tags": ["log"]
+    },
+    {
+      "key": "minerust:coal_ore",
+      "name": "Coal Ore",
+      "break_time": 3.0,
+      "textures": {"all": "coal_ore"},
+      "color": [0.4, 0.4, 0.4],
+      "roughness": 0.75
+    },
+    {
+      "key": "minerust:iron_ore",
+      "name": "Iron Ore",
+      "break_time": 3.0,
+      "textures": {"all": "iron_ore"},
+      "color": [0.6, 0.53, 0.48],
+      "roughness": 0.75
+    },
+    {
+      "key": "minerust:gold_ore",
+      "name": "Gold Ore",
+      "break_time": 4.0,
+      "textures": {"all": "gold_ore"},
+      "color": [0.45, 0.4, 0.25],
+      "roughness": 0.35
+    },
+    {
+      "key": "minerust:diamond_ore",
+      "name": "Diamond Ore",
+      "break_time": 4.0,
+      "textures": {"all": "diamond_ore"},
+      "color": [0.3, 0.45, 0.47],
+      "roughness": 0.35
+    },
+    {
+      "key": "minerust:deepslate",
+      "name": "Deepslate",
+      "break_time": 3.5,
+      "textures": {"all": "deepslate"},
+      "color": [0.26, 0.26, 0.29],
+      "roughness": 0.75,
+      "tags": ["stone_like"]
+    },
+    {
+      "key": "minerust:red_sand",
+      "name": "Red Sand",
+      "break_time": 0.5,
+      "textures": {"all": "red_sand"},
+      "color": [0.74, 0.39, 0.16],
+      "roughness": 0.85
+    },
+    {
+      "key": "minerust:terracotta",
+      "name": "Terracotta",
+      "break_time": 1.25,
+      "textures": {"all": "terracotta"},
+      "color": [0.62, 0.37, 0.26],
+      "roughness": 0.85
+    },
+    {
+      "key": "minerust:red_terracotta",
+      "name": "Red Terracotta",
+      "break_time": 1.25,
+      "textures": {"all": "red_terracotta"},
+      "color": [0.57, 0.24, 0.18],
+      "roughness": 0.85
+    },
+    {
+      "key": "minerust:white_terracotta",
+      "name": "White Terracotta",
+      "break_time": 1.25,
+      "textures": {"all": "white_terracotta"},
+      "color": [0.83, 0.7, 0.64],
+      "roughness": 0.85
+    },
+    {
+      "key": "minerust:podzol",
+      "name": "Podzol",
+      "break_time": 0.6,
+      "textures": {"bottom": "dirt", "side": "podzol_side", "top": "podzol_top"},
+      "color": [0.37, 0.25, 0.11],
+      "roughness": 1.0
+    },
+    {
+      "key": "minerust:moss",
+      "name": "Moss",
+      "break_time": 0.3,
+      "textures": {"all": "moss"},
+      "color": [0.33, 0.42, 0.16],
+      "roughness": 1.0
+    },
+    {
+      "key": "minerust:mossy_stone",
+      "name": "Mossy Stone",
+      "break_time": 2.5,
+      "textures": {"all": "mossy_stone"},
+      "color": [0.42, 0.48, 0.36],
+      "roughness": 0.75
+    },
+    {
+      "key": "minerust:mycelium",
+      "name": "Mycelium",
+      "break_time": 0.6,
+      "textures": {"bottom": "dirt", "side": "mycelium_side", "top": "mycelium_top"},
+      "color": [0.44, 0.38, 0.43],
+      "roughness": 1.0
+    },
+    {
+      "key": "minerust:mushroom_stem",
+      "name": "Mushroom Stem",
+      "break_time": 0.3,
+      "textures": {"all": "mushroom_stem"},
+      "color": [0.8, 0.78, 0.74],
+      "roughness": 0.6,
+      "tags": ["log"]
+    },
+    {
+      "key": "minerust:red_mushroom_block",
+      "name": "Red Mushroom Block",
+      "break_time": 0.3,
+      "textures": {"all": "red_mushroom"},
+      "color": [0.77, 0.17, 0.16],
+      "roughness": 0.6
+    },
+    {
+      "key": "minerust:brown_mushroom_block",
+      "name": "Brown Mushroom Block",
+      "break_time": 0.3,
+      "textures": {"all": "brown_mushroom"},
+      "color": [0.57, 0.43, 0.31],
+      "roughness": 0.6
+    },
+    {
+      "key": "minerust:sandstone",
+      "name": "Sandstone",
+      "break_time": 1.0,
+      "textures": {"all": "sandstone"},
+      "color": [0.84, 0.77, 0.55],
+      "roughness": 0.75
+    },
+    {
+      "key": "minerust:birch_log",
+      "name": "Birch Log",
+      "break_time": 2.0,
+      "textures": {"bottom": "wood_top", "side": "birch_log", "top": "wood_top"},
+      "color": [0.88, 0.87, 0.84],
+      "roughness": 0.6,
+      "tags": ["log"]
+    },
+    {
+      "key": "minerust:cherry_leaves",
+      "name": "Cherry Leaves",
+      "transparent": true,
+      "break_time": 0.2,
+      "textures": {"all": "cherry_leaves"},
+      "color": [0.93, 0.66, 0.77],
+      "roughness": 0.9,
+      "tags": ["leaves"]
+    },
+    {
+      "key": "minerust:magma",
+      "name": "Magma",
+      "break_time": 0.8,
+      "light": 6,
+      "textures": {"all": "magma"},
+      "color": [0.78, 0.31, 0.08],
+      "roughness": 0.75
+    },
+    {
+      "key": "minerust:dripstone",
+      "name": "Dripstone",
+      "break_time": 1.5,
+      "textures": {"all": "dripstone"},
+      "color": [0.53, 0.42, 0.35],
+      "roughness": 0.75
+    },
+    {
+      "key": "minerust:amethyst",
+      "name": "Amethyst",
+      "break_time": 1.0,
+      "textures": {"all": "amethyst"},
+      "color": [0.51, 0.38, 0.75],
+      "roughness": 0.35
+    },
+    {
+      "key": "minerust:calcite",
+      "name": "Calcite",
+      "break_time": 1.0,
+      "textures": {"all": "calcite"},
+      "color": [0.84, 0.85, 0.83],
+      "roughness": 0.75
+    },
+    {
+      "key": "minerust:cherry_log",
+      "name": "Cherry Log",
+      "break_time": 2.0,
+      "textures": {"bottom": "wood_top", "side": "cherry_log", "top": "wood_top"},
+      "color": [0.24, 0.15, 0.19],
+      "roughness": 0.6,
+      "tags": ["log"]
+    },
+    {
+      "key": "minerust:lamp",
+      "name": "Lamp",
+      "break_time": 0.5,
+      "light": 15,
+      "textures": {"all": "lamp"},
+      "color": [1.0, 0.72, 0.42],
+      "roughness": 0.7
+    },
+    {
+      "key": "minerust:glowstone",
+      "name": "Glowstone",
+      "break_time": 0.6,
+      "light": 15,
+      "textures": {"all": "glowstone"},
+      "color": [1.0, 0.72, 0.28],
+      "roughness": 0.65
+    },
+    {
+      "key": "minerust:shroomlight",
+      "name": "Shroomlight",
+      "break_time": 0.4,
+      "light": 14,
+      "textures": {"all": "shroomlight"},
+      "color": [1.0, 0.55, 0.29],
+      "roughness": 0.65
+    },
+    {
+      "key": "minerust:glow_crystal",
+      "name": "Glow Crystal",
+      "break_time": 1.2,
+      "light": 11,
+      "textures": {"all": "glow_crystal"},
+      "color": [0.55, 0.38, 0.9],
+      "roughness": 0.3
+    },
+    {
+      "key": "minerust:cobblestone",
+      "name": "Cobblestone",
+      "break_time": 3.0,
+      "textures": {"all": "cobblestone"},
+      "color": [0.48, 0.48, 0.5],
+      "roughness": 0.75,
+      "tags": ["stone_like"]
+    },
+    {
+      "key": "minerust:planks",
+      "name": "Planks",
+      "break_time": 1.5,
+      "textures": {"all": "planks"},
+      "color": [0.62, 0.43, 0.25],
+      "roughness": 0.7
+    },
+    {
+      "key": "minerust:bricks",
+      "name": "Bricks",
+      "break_time": 2.0,
+      "textures": {"all": "bricks"},
+      "color": [0.62, 0.34, 0.29],
+      "roughness": 0.75
+    },
+    {
+      "key": "minerust:tuff",
+      "name": "Tuff",
+      "break_time": 1.5,
+      "textures": {"all": "tuff"},
+      "color": [0.4, 0.41, 0.39],
+      "roughness": 0.75,
+      "tags": ["stone_like"]
+    },
+    {
+      "key": "minerust:basalt",
+      "name": "Basalt",
+      "break_time": 2.5,
+      "textures": {"bottom": "basalt_top", "side": "basalt_side", "top": "basalt_top"},
+      "color": [0.24, 0.24, 0.27],
+      "roughness": 0.75,
+      "tags": ["stone_like"]
+    },
+    {
+      "key": "minerust:obsidian",
+      "name": "Obsidian",
+      "break_time": 8.0,
+      "textures": {"all": "obsidian"},
+      "color": [0.16, 0.12, 0.25],
+      "roughness": 0.2
+    },
+    {
+      "key": "minerust:water_flow1",
+      "name": "Flowing Water",
+      "solid": false,
+      "break_time": 0.0,
+      "textures": {"all": "water"},
+      "color": [0.25, 0.46, 0.82],
+      "roughness": 0.1,
+      "metallic": 0.05,
+      "water_level": 1
+    },
+    {
+      "key": "minerust:water_flow2",
+      "name": "Flowing Water",
+      "solid": false,
+      "break_time": 0.0,
+      "textures": {"all": "water"},
+      "color": [0.25, 0.46, 0.82],
+      "roughness": 0.1,
+      "metallic": 0.05,
+      "water_level": 2
+    },
+    {
+      "key": "minerust:water_flow3",
+      "name": "Flowing Water",
+      "solid": false,
+      "break_time": 0.0,
+      "textures": {"all": "water"},
+      "color": [0.25, 0.46, 0.82],
+      "roughness": 0.1,
+      "metallic": 0.05,
+      "water_level": 3
+    },
+    {
+      "key": "minerust:water_flow4",
+      "name": "Flowing Water",
+      "solid": false,
+      "break_time": 0.0,
+      "textures": {"all": "water"},
+      "color": [0.25, 0.46, 0.82],
+      "roughness": 0.1,
+      "metallic": 0.05,
+      "water_level": 4
+    },
+    {
+      "key": "minerust:water_flow5",
+      "name": "Flowing Water",
+      "solid": false,
+      "break_time": 0.0,
+      "textures": {"all": "water"},
+      "color": [0.25, 0.46, 0.82],
+      "roughness": 0.1,
+      "metallic": 0.05,
+      "water_level": 5
+    },
+    {
+      "key": "minerust:water_flow6",
+      "name": "Flowing Water",
+      "solid": false,
+      "break_time": 0.0,
+      "textures": {"all": "water"},
+      "color": [0.25, 0.46, 0.82],
+      "roughness": 0.1,
+      "metallic": 0.05,
+      "water_level": 6
+    },
+    {
+      "key": "minerust:water_flow7",
+      "name": "Flowing Water",
+      "solid": false,
+      "break_time": 0.0,
+      "textures": {"all": "water"},
+      "color": [0.25, 0.46, 0.82],
+      "roughness": 0.1,
+      "metallic": 0.05,
+      "water_level": 7
+    },
+    {
+      "key": "minerust:water_falling",
+      "name": "Falling Water",
+      "solid": false,
+      "break_time": 0.0,
+      "textures": {"all": "water"},
+      "color": [0.25, 0.46, 0.82],
+      "roughness": 0.1,
+      "metallic": 0.05,
+      "water_level": 8
+    },
+    {
+      "key": "minerust:glass",
+      "name": "Glass",
+      "break_time": 0.3,
+      "textures": {"all": "ice"},
+      "color": [0.95, 0.95, 0.95],
+      "roughness": 0.05,
+      "glass": 0
+    },
+    {
+      "key": "minerust:red_glass",
+      "name": "Red Stained Glass",
+      "break_time": 0.3,
+      "textures": {"all": "ice"},
+      "color": [0.95, 0.745, 0.782],
+      "roughness": 0.05,
+      "glass": 1
+    },
+    {
+      "key": "minerust:yellow_glass",
+      "name": "Yellow Stained Glass",
+      "break_time": 0.3,
+      "textures": {"all": "ice"},
+      "color": [0.95, 0.925, 0.79],
+      "roughness": 0.05,
+      "glass": 2
+    },
+    {
+      "key": "minerust:green_glass",
+      "name": "Green Stained Glass",
+      "break_time": 0.3,
+      "textures": {"all": "ice"},
+      "color": [0.6875, 0.9375, 0.81],
+      "roughness": 0.05,
+      "glass": 3
+    },
+    {
+      "key": "minerust:cyan_glass",
+      "name": "Cyan Stained Glass",
+      "break_time": 0.3,
+      "textures": {"all": "ice"},
+      "color": [0.67, 0.925, 0.94],
+      "roughness": 0.05,
+      "glass": 4
+    },
+    {
+      "key": "minerust:blue_glass",
+      "name": "Blue Stained Glass",
+      "break_time": 0.3,
+      "textures": {"all": "ice"},
+      "color": [0.677, 0.795, 0.95],
+      "roughness": 0.05,
+      "glass": 5
+    },
+    {
+      "key": "minerust:purple_glass",
+      "name": "Purple Stained Glass",
+      "break_time": 0.3,
+      "textures": {"all": "ice"},
+      "color": [0.817, 0.77, 0.94],
+      "roughness": 0.05,
+      "glass": 6
+    },
+    {
+      "key": "minerust:pink_glass",
+      "name": "Pink Stained Glass",
+      "break_time": 0.3,
+      "textures": {"all": "ice"},
+      "color": [0.95, 0.8125, 0.906],
+      "roughness": 0.05,
+      "glass": 7
+    }
+  ]
+}

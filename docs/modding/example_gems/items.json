@@ -1,0 +1,10 @@
+{
+  "items": [
+    { "key": "ruby_block", "name": "Ruby Block", "block": "ruby_block" },
+    { "key": "polished_calcite", "name": "Polished Calcite", "block": "polished_calcite" }
+  ],
+  "start_inventory": [
+    { "item": "ruby_block", "count": 64 },
+    { "item": "polished_calcite", "count": 64 }
+  ]
+}

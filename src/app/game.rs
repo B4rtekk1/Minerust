@@ -632,31 +632,36 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     } else if state.game_state == GameState::Playing {
-                        // ---- In-game key bindings ----------------------------
-                        match key {
+                        // ---- In-game key bindings (keybinds.toml) -----------
+                        use super::keybinds::Action;
+                        'keys: {
+                        let Some(action) = state.keybinds.action(key) else {
+                            break 'keys;
+                        };
+                        match action {
                             // Movement – held state polled each frame by `update`.
-                            KeyCode::KeyW => state.input.forward = pressed,
-                            KeyCode::KeyS => state.input.backward = pressed,
-                            KeyCode::KeyA => state.input.left = pressed,
-                            KeyCode::KeyD => state.input.right = pressed,
-                            KeyCode::Space => {
+                            Action::Forward => state.input.forward = pressed,
+                            Action::Backward => state.input.backward = pressed,
+                            Action::Left => state.input.left = pressed,
+                            Action::Right => state.input.right = pressed,
+                            Action::Jump => {
                                 state.input.jump_held = pressed;
                                 if pressed && !repeat {
                                     state.input.jump = true;
                                 }
                             }
-                            KeyCode::ShiftLeft => state.input.sprint = pressed,
-                            KeyCode::ControlLeft => state.input.sneak = pressed,
+                            Action::Sprint => state.input.sprint = pressed,
+                            Action::Sneak => state.input.sneak = pressed,
 
-                            KeyCode::KeyE if pressed && !repeat => {
+                            Action::Inventory if pressed && !repeat => {
                                 state.toggle_inventory();
                             }
 
-                            KeyCode::Escape if pressed && state.inventory_open => {
+                            Action::Pause if pressed && state.inventory_open => {
                                 state.toggle_inventory();
                             }
 
-                            KeyCode::Escape if pressed => {
+                            Action::Pause if pressed => {
                                 // Pause without disconnecting the active world.
                                 state.menu_state.open_screen(MenuScreen::Pause);
                                 state.game_state = GameState::Menu;
@@ -667,7 +672,7 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
                                 state.window.set_cursor_visible(true);
                             }
 
-                            KeyCode::F11 if pressed => {
+                            Action::Fullscreen if pressed => {
                                 if state.window.fullscreen().is_some() {
                                     state.window.set_fullscreen(None);
                                 } else {
@@ -677,7 +682,7 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
 
-                            KeyCode::F1 if pressed && !repeat => {
+                            Action::ToggleHud if pressed && !repeat => {
                                 state.show_crosshair = !state.show_crosshair;
                                 let state_name = if state.show_crosshair { "On" } else { "Off" };
                                 log(LogLevel::Info, &format!("HUD: {}", state_name));
@@ -685,9 +690,7 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
 
                             // The profiler is intentionally opt-in: it can
                             // perturb frame timings while its text is shaped.
-                            KeyCode::KeyC
-                                if pressed && !repeat && state.game_state == GameState::Playing =>
-                            {
+                            Action::DebugOverlay if pressed && !repeat => {
                                 state.show_debug_overlay = !state.show_debug_overlay;
                                 let state_name = if state.show_debug_overlay {
                                     "On"
@@ -698,14 +701,14 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
                             }
 
                             // ---- Sun shadows and time of day ----------------
-                            KeyCode::F7 if pressed && !repeat => {
+                            Action::ToggleShadows if pressed && !repeat => {
                                 state.graphics.shadows = !state.graphics.shadows;
                                 state.graphics.save();
                                 let state_name = if state.graphics.shadows { "On" } else { "Off" };
                                 log(LogLevel::Info, &format!("Sun shadows: {}", state_name));
                             }
-                            KeyCode::BracketLeft | KeyCode::BracketRight => {
-                                let direction = if key == KeyCode::BracketLeft {
+                            Action::SunBackward | Action::SunForward => {
+                                let direction = if action == Action::SunBackward {
                                     -1.0
                                 } else {
                                     1.0
@@ -717,9 +720,7 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
 
-                            KeyCode::F4
-                                if pressed && !repeat && state.game_state == GameState::Playing =>
-                            {
+                            Action::ToggleOcclusionCulling if pressed && !repeat => {
                                 state.occlusion_culling_enabled = !state.occlusion_culling_enabled;
                                 let state_name = if state.occlusion_culling_enabled {
                                     "On"
@@ -732,57 +733,25 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
                                 );
                             }
 
-                            // ---- F5: Save world to disk ---------------------
-                            KeyCode::F5 if pressed => {
+                            Action::SaveWorld if pressed => {
                                 state.save_world_to_disk();
                             }
 
-                            // ---- F9: Load world from disk -------------------
-                            KeyCode::F9 if pressed => {
+                            Action::LoadWorld if pressed => {
                                 state.load_world_from_disk();
                             }
 
-                            // ---- Hotbar slot selection (1–9) ----------------
+                            // ---- Hotbar slot selection ----------------------
                             // Setting `hotbar_dirty` triggers a mesh rebuild of
                             // the hotbar UI on the next frame.
-                            KeyCode::Digit1 if pressed => {
-                                state.inventory.select_hotbar(0);
-                                state.hotbar_dirty = true;
+                            _ if pressed && action.hotbar_slot().is_some() => {
+                                if let Some(slot) = action.hotbar_slot() {
+                                    state.inventory.select_hotbar(slot);
+                                    state.hotbar_dirty = true;
+                                }
                             }
-                            KeyCode::Digit2 if pressed => {
-                                state.inventory.select_hotbar(1);
-                                state.hotbar_dirty = true;
-                            }
-                            KeyCode::Digit3 if pressed => {
-                                state.inventory.select_hotbar(2);
-                                state.hotbar_dirty = true;
-                            }
-                            KeyCode::Digit4 if pressed => {
-                                state.inventory.select_hotbar(3);
-                                state.hotbar_dirty = true;
-                            }
-                            KeyCode::Digit5 if pressed => {
-                                state.inventory.select_hotbar(4);
-                                state.hotbar_dirty = true;
-                            }
-                            KeyCode::Digit6 if pressed => {
-                                state.inventory.select_hotbar(5);
-                                state.hotbar_dirty = true;
-                            }
-                            KeyCode::Digit7 if pressed => {
-                                state.inventory.select_hotbar(6);
-                                state.hotbar_dirty = true;
-                            }
-                            KeyCode::Digit8 if pressed => {
-                                state.inventory.select_hotbar(7);
-                                state.hotbar_dirty = true;
-                            }
-                            KeyCode::Digit9 if pressed => {
-                                state.inventory.select_hotbar(8);
-                                state.hotbar_dirty = true;
-                            }
-                            // Q drops one selected item; Ctrl+Q drops the whole stack.
-                            KeyCode::KeyQ if pressed && state.game_state != GameState::Menu => {
+                            // Drops one selected item; with Ctrl the whole stack.
+                            Action::DropItem if pressed => {
                                 let slot =
                                     minerust::PlayerSlot::Hotbar(state.inventory.selected_hotbar);
                                 let action = if state.modifiers.control_key() {
@@ -804,6 +773,7 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                             _ => {}
+                        }
                         }
                     }
                 }
@@ -914,7 +884,7 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
                 } => {
                     state.last_input_time = Instant::now();
                     if state.mouse_captured {
-                        let sensitivity = 0.002; // radians per pixel
+                        let sensitivity = state.game_options.look_radians_per_pixel();
                         state.camera.yaw += delta.0 as f32 * sensitivity;
                         // Subtract because a downward mouse movement (positive Y
                         // on most OS conventions) should pitch the camera down

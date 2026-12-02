@@ -51,6 +51,13 @@ pub mod chunk_loader {
 
 mod commands;
 pub mod constants;
+pub mod content;
+
+/// Directs the library's log messages (content and mod loading, world
+/// generation) to `path` as well as stdout.
+pub fn init_logger(path: &str) {
+    logger::init_logger(path);
+}
 mod logger;
 mod minerust_data;
 pub mod save;

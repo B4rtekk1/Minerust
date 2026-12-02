@@ -6,7 +6,7 @@ use glyphon::{Color, Metrics, Shaping, TextArea, TextBounds};
 use wgpu::util::DeviceExt;
 
 use minerust::{
-    BlockType, CHUNK_SIZE, DEFAULT_FOV, MAX_MESH_BUILDS_PER_FRAME, RENDER_DISTANCE, SEA_LEVEL,
+    BlockType, CHUNK_SIZE, MAX_MESH_BUILDS_PER_FRAME, SEA_LEVEL,
     SUN_PATH_TILT, Uniforms, Vertex, World, build_block_outline, build_item_model,
     build_player_model, extract_frustum_planes,
 };
@@ -70,9 +70,10 @@ fn write_empty_gpu_interval(
 // Sorting relative coordinates once preserves the previous distance/tie order
 // without sorting thousands of visible columns after each streamed insertion.
 static RENDER_OFFSETS: LazyLock<Vec<(i32, i32)>> = LazyLock::new(|| {
-    let mut offsets: Vec<_> = (-RENDER_DISTANCE..=RENDER_DISTANCE)
-        .flat_map(|dx| (-RENDER_DISTANCE..=RENDER_DISTANCE).map(move |dz| (dx, dz)))
-        .filter(|&(dx, dz)| dx * dx + dz * dz <= RENDER_DISTANCE * RENDER_DISTANCE)
+    let radius = minerust::render_distance();
+    let mut offsets: Vec<_> = (-radius..=radius)
+        .flat_map(|dx| (-radius..=radius).map(move |dz| (dx, dz)))
+        .filter(|&(dx, dz)| dx * dx + dz * dz <= radius * radius)
         .collect();
     offsets.sort_by_key(|&(dx, dz)| dx * dx + dz * dz);
     offsets
@@ -298,8 +299,8 @@ impl State {
         let aspect = self.config.width as f32 / self.config.height as f32;
         // Extend the far plane beyond RENDER_DISTANCE so chunks at the horizon
         // are not clipped by the projection; 400 blocks is a sensible floor.
-        let far_plane = (RENDER_DISTANCE as f32 * CHUNK_SIZE as f32 * 1.5).max(400.0);
-        let proj = Mat4::perspective_rh(DEFAULT_FOV, aspect, 0.1, far_plane);
+        let far_plane = (minerust::render_distance() as f32 * CHUNK_SIZE as f32 * 1.5).max(400.0);
+        let proj = Mat4::perspective_rh(self.game_options.fov_radians(), aspect, 0.1, far_plane);
         let view_mat = self.camera.view_matrix();
         // `glam`'s RH projection helpers already use WebGPU's [0, 1] depth range.
         let view_proj = proj * view_mat;
@@ -377,7 +378,7 @@ impl State {
                 rain_factor: 0.0,
                 sky_visibility: self.sky_visibility,
                 menu_blur: if menu_visible { 1.0 } else { 0.0 },
-                fog_far: (minerust::RENDER_DISTANCE * minerust::CHUNK_SIZE) as f32,
+                fog_far: (minerust::render_distance() * minerust::CHUNK_SIZE) as f32,
             }]),
         );
         self.frame_profile.uniform_upload_ms = section_start.elapsed().as_secs_f32() * 1000.0;
@@ -608,6 +609,7 @@ impl State {
             }
 
             self.shadow_mask.encode(&mut encoder);
+            self.gi.encode(&self.queue, &mut encoder, view_proj, eye_pos);
         } else {
             self.hiz_valid = false;
             write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 4, 5);
@@ -666,6 +668,7 @@ impl State {
             opaque_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
             opaque_pass.set_bind_group(1, &self.terrain_quad_bind_group, &[]);
             opaque_pass.set_bind_group(2, self.shadow_mask.terrain_bind_group(), &[]);
+            opaque_pass.set_bind_group(3, self.gi.terrain_bind_group(), &[]);
             // Indexed: 4 pulled vertices per quad via a shared index pattern.
             opaque_pass.set_index_buffer(
                 self.indirect_manager.quad_index_buffer().slice(..),
@@ -1789,6 +1792,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use minerust::RENDER_DISTANCE;
 
     #[test]
     fn cached_visibility_order_matches_full_sort_for_sparse_and_loaded_worlds() {

@@ -36,5 +36,8 @@ fn setup_logger() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("File path contains illegal chars")?;
 
     init_logger(log_path_str);
+    // The library has its own logger instance (content and mod loading log
+    // through it); point it at the same file.
+    minerust::init_logger(log_path_str);
     Ok(())
 }

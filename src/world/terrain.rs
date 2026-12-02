@@ -1,6 +1,6 @@
 use crate::constants::*;
 use crate::core::biome::Biome;
-use crate::core::block::{BlockType, GLASS_MATERIAL_BASE};
+use crate::core::block::{BlockType, GLASS_MATERIAL_BASE, MAX_BLOCK_TYPES};
 use crate::core::chunk::Chunk;
 use crate::render::quad::{PackedQuad, emit_packed_quad};
 use crate::world::generator::{ChunkGenerator, GeneratorVersion};
@@ -150,7 +150,7 @@ impl World {
 
     pub fn new_with_seed_and_version(seed: u32, generator_version: GeneratorVersion) -> Self {
         let mut world = Self::new_empty_with_seed_and_version(seed, generator_version);
-        world.generate_chunks_in_radius(0, 0, RENDER_DISTANCE);
+        world.generate_chunks_in_radius(0, 0, crate::constants::render_distance());
         world
     }
 
@@ -247,8 +247,8 @@ impl World {
 
         let mut removed = ChunkUnloadResult::default();
         self.chunks.retain(|&(cx, cz), chunk| {
-            if (cx - player_cx).abs() <= CHUNK_UNLOAD_DISTANCE
-                && (cz - player_cz).abs() <= CHUNK_UNLOAD_DISTANCE
+            if (cx - player_cx).abs() <= crate::constants::unload_distance()
+                && (cz - player_cz).abs() <= crate::constants::unload_distance()
             {
                 return true;
             }
@@ -1997,8 +1997,8 @@ fn build_lod_terrain_quads(
         ((x + 1) as usize * GRID_SIZE + (y + 1) as usize) * GRID_SIZE + (z + 1) as usize
     };
     let aggregate_cell = |x: i32, y: i32, z: i32| {
-        let mut counts = [0u8; BlockType::ALL.len()];
-        let mut sources = [[0i32; 3]; BlockType::ALL.len()];
+        let mut counts = [0u8; MAX_BLOCK_TYPES];
+        let mut sources = [[0i32; 3]; MAX_BLOCK_TYPES];
         for dx in 0..SCALE {
             for dy in 0..SCALE {
                 for dz in 0..SCALE {
@@ -2007,7 +2007,7 @@ fn build_lod_terrain_quads(
                     if block == BlockType::Air || block.is_translucent() {
                         continue;
                     }
-                    let index = block as usize;
+                    let index = block.index();
                     if counts[index] == 0 {
                         sources[index] = local;
                     }
@@ -2019,14 +2019,14 @@ fn build_lod_terrain_quads(
         let mut selected_count = 0;
         for (index, &count) in counts.iter().enumerate() {
             if count > selected_count {
-                selected = BlockType::ALL[index];
+                selected = BlockType::from_u8(index as u8);
                 selected_count = count;
             }
         }
         if selected_count < 2 && selected != BlockType::WoodStairs {
             return LodCell::default();
         }
-        let source = sources[selected as usize];
+        let source = sources[selected.index()];
         let tint_x = source[0].clamp(0, CHUNK_SIZE - 1) as usize;
         let tint_z = source[2].clamp(0, CHUNK_SIZE - 1) as usize;
         LodCell {

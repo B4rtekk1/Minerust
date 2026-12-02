@@ -304,6 +304,17 @@ impl State {
             &self.ssr_hiz_view,
             &self.shadow_grid,
         );
+        self.gi.resize(
+            &self.device,
+            &self.config,
+            &super::gi::GiInputs {
+                uniform_buffer: &self.uniform_buffer,
+                resolved_depth: &self.ssr_hiz_view,
+                shadow_grid: &self.shadow_grid,
+                texture_atlas: &self.texture_view,
+                texture_sampler: &self.texture_sampler,
+            },
+        );
 
         let (texture, view, size) = create_god_rays_target(&self.device, &self.config);
         let (raw_texture, raw_view, _) = create_god_rays_target(&self.device, &self.config);

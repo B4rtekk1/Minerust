@@ -1,35 +1,23 @@
-use serde::{Deserialize, Serialize};
+//! Block types and their properties.
+//!
+//! A block is a one-byte id, [`BlockType`]. What a block *is* — its name,
+//! collision, textures, light, material — comes from data: `blocks.json` in
+//! the base `assets/` pack and in every mod (see [`crate::content`] and
+//! `docs/modding.md`). The base game's blocks have fixed ids and named
+//! constants (`BlockType::Stone`) so engine code can refer to them; blocks
+//! added by mods get the next free ids at startup.
+//!
+//! Property lookups are a table read ([`BlockDef`] indexed by id), so they
+//! are cheap enough for the mesher's inner loops.
 
-use crate::constants::*;
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::OnceLock;
 
-/// Pattern matching every water block (source, flowing and falling).
-macro_rules! any_water {
-    () => {
-        BlockType::Water
-            | BlockType::WaterFlow1
-            | BlockType::WaterFlow2
-            | BlockType::WaterFlow3
-            | BlockType::WaterFlow4
-            | BlockType::WaterFlow5
-            | BlockType::WaterFlow6
-            | BlockType::WaterFlow7
-            | BlockType::WaterFalling
-    };
-}
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// Pattern matching every glass block (clear and stained).
-macro_rules! any_glass {
-    () => {
-        BlockType::Glass
-            | BlockType::RedGlass
-            | BlockType::YellowGlass
-            | BlockType::GreenGlass
-            | BlockType::CyanGlass
-            | BlockType::BlueGlass
-            | BlockType::PurpleGlass
-            | BlockType::PinkGlass
-    };
-}
+use crate::content::{self, ContentPack};
+use crate::logger::{LogLevel, log};
 
 /// Colour that light picks up when it passes through each glass palette
 /// entry (index 0 is clear glass). Mirrors `GLASS_TINTS` in `terrain.wgsl`
@@ -51,242 +39,553 @@ pub const GLASS_TINTS: [[f32; 3]; 8] = [
 /// shader can tell glass from water by the material alone.
 pub const GLASS_MATERIAL_BASE: u8 = 128;
 
-/// All block types that can exist in the world.
+/// Maximum number of block types (ids are one byte).
+pub const MAX_BLOCK_TYPES: usize = 256;
+
+/// The base game's data file, compiled in as a fallback for when
+/// `assets/blocks.json` is not next to the executable.
+const EMBEDDED_BLOCKS_JSON: &str = include_str!("../../assets/blocks.json");
+
+/// A block id. `BlockType::Air` (0) is empty space.
 ///
-/// [`BlockType::Air`] is the default and represents empty space. Every other
-/// variant is a placeable, solid, or fluid block. The enum is `Copy` and fits
-/// in a single byte, making it cheap to store in dense
-/// [`SubChunk`](crate::core::chunk::SubChunk) buffers.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
-#[repr(u8)]
-pub enum BlockType {
+/// Copy, one byte, cheap to store in dense
+/// [`SubChunk`](crate::core::chunk::SubChunk) buffers. Ids are stable for
+/// the base game's blocks (saves and the network protocol store them);
+/// ids of mod blocks depend on the set of installed mods.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, PartialOrd, Ord)]
+#[repr(transparent)]
+pub struct BlockType(u8);
+
+macro_rules! builtin_blocks {
+    ($( $(#[$doc:meta])* $name:ident = $id:literal, $key:literal; )*) => {
+        #[allow(non_upper_case_globals)]
+        impl BlockType {
+            $( $(#[$doc])* pub const $name: BlockType = BlockType($id); )*
+
+            /// The base game's blocks, in id order (`ALL[i].id() == i`).
+            /// Use [`BlockType::all`] to include blocks added by mods.
+            pub const ALL: [BlockType; [$($id),*].len()] = [$(BlockType::$name),*];
+        }
+
+        /// Content keys of the base game's blocks, indexed by id.
+        const BUILTIN_KEYS: [&str; [$($id),*].len()] = [$($key),*];
+        /// Rust constant names of the base game's blocks (for `Debug`).
+        const BUILTIN_NAMES: [&str; [$($id),*].len()] = [$(stringify!($name)),*];
+    };
+}
+
+builtin_blocks! {
     /// Empty space. The default block for uninitialised chunks.
-    #[default]
-    Air,
+    Air = 0, "minerust:air";
     /// Grass-covered dirt. Distinct top, side, and bottom textures.
-    Grass,
+    Grass = 1, "minerust:grass";
     /// Plain dirt. Used beneath grass and in terrain generation.
-    Dirt,
+    Dirt = 2, "minerust:dirt";
     /// Generic stone. Relatively slow to break.
-    Stone,
+    Stone = 3, "minerust:stone";
     /// Sand. Found in deserts and beaches.
-    Sand,
+    Sand = 4, "minerust:sand";
     /// Water. Transparent, non-solid fluid block rendered in a separate pass.
-    Water,
+    Water = 5, "minerust:water";
     /// Wood log. Has distinct top/side textures.
-    Wood,
+    Wood = 6, "minerust:wood";
     /// Tree leaves. Transparent and rendered with face-against-leaves culling.
-    Leaves,
+    Leaves = 7, "minerust:leaves";
     /// Indestructible bedrock at the bottom of the world.
-    Bedrock,
+    Bedrock = 8, "minerust:bedrock";
     /// Snow layer. Fast to break.
-    Snow,
+    Snow = 9, "minerust:snow";
     /// Gravel. High-roughness stone variant.
-    Gravel,
+    Gravel = 10, "minerust:gravel";
     /// Clay. Slightly reflective, found near water.
-    Clay,
+    Clay = 11, "minerust:clay";
     /// Ice. Low roughness and a small metallic value, giving it a glossy look.
-    Ice,
+    Ice = 12, "minerust:ice";
     /// Cactus. Solid, fast to break.
-    Cactus,
+    Cactus = 13, "minerust:cactus";
     /// Dead bush. Non-solid decoration; instantly breakable.
-    DeadBush,
+    DeadBush = 14, "minerust:dead_bush";
     /// Wooden stair block. Transparent for culling purposes.
-    WoodStairs,
+    WoodStairs = 15, "minerust:wood_stairs";
     /// Horizontal wood log aligned along the X axis.
-    WoodLogX,
+    WoodLogX = 16, "minerust:wood_log_x";
     /// Horizontal wood log aligned along the Z axis.
-    WoodLogZ,
-    // ── Added with the richer world generator. New variants must be
-    // appended so saved worlds and network ids keep their meaning. ──
+    WoodLogZ = 17, "minerust:wood_log_z";
     /// Stone with coal seams; common at every depth.
-    CoalOre,
+    CoalOre = 18, "minerust:coal_ore";
     /// Stone with iron deposits; mid depths.
-    IronOre,
+    IronOre = 19, "minerust:iron_ore";
     /// Deepslate with gold veins; deep underground and in badlands.
-    GoldOre,
+    GoldOre = 20, "minerust:gold_ore";
     /// Deepslate with diamonds; only near the bottom of the world.
-    DiamondOre,
+    DiamondOre = 21, "minerust:diamond_ore";
     /// Dark, dense stone of the deep underground.
-    Deepslate,
+    Deepslate = 22, "minerust:deepslate";
     /// Iron-rich sand of the badlands.
-    RedSand,
+    RedSand = 23, "minerust:red_sand";
     /// Orange fired clay, the main badlands layer.
-    Terracotta,
+    Terracotta = 24, "minerust:terracotta";
     /// Red terracotta band.
-    RedTerracotta,
+    RedTerracotta = 25, "minerust:red_terracotta";
     /// Pale terracotta band.
-    WhiteTerracotta,
+    WhiteTerracotta = 26, "minerust:white_terracotta";
     /// Needle-covered forest floor of old-growth taiga.
-    Podzol,
+    Podzol = 27, "minerust:podzol";
     /// Soft moss carpet block (lush caves, old forests).
-    Moss,
+    Moss = 28, "minerust:moss";
     /// Moss-overgrown stone.
-    MossyStone,
+    MossyStone = 29, "minerust:mossy_stone";
     /// Fungal soil of mushroom fields.
-    Mycelium,
+    Mycelium = 30, "minerust:mycelium";
     /// Stem of a huge mushroom.
-    MushroomStem,
+    MushroomStem = 31, "minerust:mushroom_stem";
     /// Cap of a huge red mushroom.
-    RedMushroomBlock,
+    RedMushroomBlock = 32, "minerust:red_mushroom_block";
     /// Cap of a huge brown mushroom.
-    BrownMushroomBlock,
+    BrownMushroomBlock = 33, "minerust:brown_mushroom_block";
     /// Compressed sand under deserts.
-    Sandstone,
+    Sandstone = 34, "minerust:sandstone";
     /// White birch trunk.
-    BirchLog,
+    BirchLog = 35, "minerust:birch_log";
     /// Pink cherry blossom foliage (alpha tested, like leaves).
-    CherryLeaves,
+    CherryLeaves = 36, "minerust:cherry_leaves";
     /// Glowing volcanic rock found in deep caves.
-    Magma,
+    Magma = 37, "minerust:magma";
     /// Stalactites and stalagmites of dripstone caves.
-    Dripstone,
+    Dripstone = 38, "minerust:dripstone";
     /// Purple crystal lining geodes.
-    Amethyst,
+    Amethyst = 39, "minerust:amethyst";
     /// White mineral shell around geodes.
-    Calcite,
+    Calcite = 40, "minerust:calcite";
     /// Dark cherry wood trunk.
-    CherryLog,
+    CherryLog = 41, "minerust:cherry_log";
     /// Simple test lamp that emits warm block light.
-    Lamp,
+    Lamp = 42, "minerust:lamp";
     /// Golden mineral that glows in deep caves.
-    Glowstone,
+    Glowstone = 43, "minerust:glowstone";
     /// Warm fungal growth found in lush caves.
-    Shroomlight,
+    Shroomlight = 44, "minerust:shroomlight";
     /// Luminous crystal found in geodes and dripstone caves.
-    GlowCrystal,
+    GlowCrystal = 45, "minerust:glow_crystal";
     /// Rough stone made from broken rock.
-    Cobblestone,
+    Cobblestone = 46, "minerust:cobblestone";
     /// Cut wooden boards.
-    Planks,
+    Planks = 47, "minerust:planks";
     /// Fired masonry blocks.
-    Bricks,
+    Bricks = 48, "minerust:bricks";
     /// Soft volcanic stone found underground.
-    Tuff,
+    Tuff = 49, "minerust:tuff";
     /// Dark volcanic rock with a distinct top face.
-    Basalt,
+    Basalt = 50, "minerust:basalt";
     /// Dense, glassy volcanic rock.
-    Obsidian,
-    // ── Dynamic water. A source block is [`BlockType::Water`]; these are
-    // the flowing states it spreads into (see `crate::world::fluid`). ──
+    Obsidian = 51, "minerust:obsidian";
     /// Flowing water, level 1 (strongest, next to a source).
-    WaterFlow1,
+    WaterFlow1 = 52, "minerust:water_flow1";
     /// Flowing water, level 2.
-    WaterFlow2,
+    WaterFlow2 = 53, "minerust:water_flow2";
     /// Flowing water, level 3.
-    WaterFlow3,
+    WaterFlow3 = 54, "minerust:water_flow3";
     /// Flowing water, level 4.
-    WaterFlow4,
+    WaterFlow4 = 55, "minerust:water_flow4";
     /// Flowing water, level 5.
-    WaterFlow5,
+    WaterFlow5 = 56, "minerust:water_flow5";
     /// Flowing water, level 6.
-    WaterFlow6,
+    WaterFlow6 = 57, "minerust:water_flow6";
     /// Flowing water, level 7 (weakest, the last cell of a stream).
-    WaterFlow7,
+    WaterFlow7 = 58, "minerust:water_flow7";
     /// Water falling straight down (a waterfall column).
-    WaterFalling,
-    // ── Glass. Translucent, never casts a shadow; stained glass tints the
-    // sunlight that passes through it. ──
+    WaterFalling = 59, "minerust:water_falling";
     /// Clear glass.
-    Glass,
+    Glass = 60, "minerust:glass";
     /// Red stained glass.
-    RedGlass,
+    RedGlass = 61, "minerust:red_glass";
     /// Yellow stained glass.
-    YellowGlass,
+    YellowGlass = 62, "minerust:yellow_glass";
     /// Green stained glass.
-    GreenGlass,
+    GreenGlass = 63, "minerust:green_glass";
     /// Cyan stained glass.
-    CyanGlass,
+    CyanGlass = 64, "minerust:cyan_glass";
     /// Blue stained glass.
-    BlueGlass,
+    BlueGlass = 65, "minerust:blue_glass";
     /// Purple stained glass.
-    PurpleGlass,
+    PurpleGlass = 66, "minerust:purple_glass";
     /// Pink stained glass.
-    PinkGlass,
+    PinkGlass = 67, "minerust:pink_glass";
+}
+
+impl fmt::Debug for BlockType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match BUILTIN_NAMES.get(self.0 as usize) {
+            Some(name) => f.write_str(name),
+            None => write!(f, "{}", self.key()),
+        }
+    }
+}
+
+// Serialized as the bare id byte. Postcard writes the old enum's variant
+// index as a one-byte varint for ids below 128, so existing saves read
+// back unchanged.
+impl Serialize for BlockType {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for BlockType {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        u8::deserialize(deserializer).map(BlockType::from_u8)
+    }
+}
+
+/// Everything the engine knows about one block type.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockDef {
+    /// Namespaced content key, e.g. `minerust:stone`.
+    pub key: String,
+    /// Name shown in the HUD and inventory.
+    pub name: String,
+    /// Obstructs movement.
+    pub solid: bool,
+    /// Lets light and sight through (includes every translucent block).
+    pub transparent: bool,
+    /// Drawn in the translucent pass (water and glass).
+    pub translucent: bool,
+    /// Seconds to break by hand; `f32::INFINITY` is unbreakable.
+    pub break_time: f32,
+    /// Block light emitted, `0..=15`.
+    pub light: u8,
+    pub color: [f32; 3],
+    pub top_color: [f32; 3],
+    pub bottom_color: [f32; 3],
+    pub tex_top: u8,
+    pub tex_side: u8,
+    pub tex_bottom: u8,
+    /// Texture layer per face direction (`0/1` = X, `2` = bottom, `3` = top,
+    /// `4/5` = Z).
+    pub face_textures: [u8; 6],
+    pub roughness: f32,
+    pub metallic: f32,
+    /// Free-form tags. The engine understands `leaves`, `log`, `stone_like`
+    /// and `partial` (a block that does not fill its cell, so faces next to
+    /// it are drawn).
+    pub tags: Vec<String>,
+    pub leaves: bool,
+    pub log: bool,
+    pub stone_like: bool,
+    pub partial: bool,
+    /// `Some(level)` for water (see [`BlockType::water_level`]).
+    pub water_level: Option<u8>,
+    /// `Some(index)` into [`GLASS_TINTS`] for glass.
+    pub glass: Option<u8>,
+}
+
+/// One entry of `blocks.json`. Every field is optional so a later pack can
+/// override only what it changes; see `docs/modding.md`.
+#[derive(Deserialize, Default, Clone)]
+#[serde(deny_unknown_fields)]
+struct BlockEntry {
+    key: String,
+    name: Option<String>,
+    solid: Option<bool>,
+    transparent: Option<bool>,
+    unbreakable: Option<bool>,
+    break_time: Option<f32>,
+    light: Option<u8>,
+    textures: Option<TextureSpec>,
+    axis: Option<Axis>,
+    color: Option<[f32; 3]>,
+    top_color: Option<[f32; 3]>,
+    bottom_color: Option<[f32; 3]>,
+    roughness: Option<f32>,
+    metallic: Option<f32>,
+    tags: Option<Vec<String>>,
+    water_level: Option<u8>,
+    glass: Option<u8>,
+}
+
+/// Texture names (or raw layer numbers) per face group.
+#[derive(Deserialize, Default, Clone)]
+#[serde(deny_unknown_fields)]
+struct TextureSpec {
+    all: Option<TextureRef>,
+    top: Option<TextureRef>,
+    side: Option<TextureRef>,
+    bottom: Option<TextureRef>,
+    /// The two faces on a horizontal block's `axis`.
+    end: Option<TextureRef>,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(untagged)]
+enum TextureRef {
+    Name(String),
+    Layer(u8),
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Axis {
+    X,
+    Y,
+    Z,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BlocksFile {
+    #[serde(default)]
+    texture_layers: HashMap<String, u8>,
+    #[serde(default)]
+    blocks: Vec<BlockEntry>,
+}
+
+/// All block types: the base game's, then those added by mods.
+pub struct BlockRegistry {
+    /// Indexed by id, padded to [`MAX_BLOCK_TYPES`] with copies of air so
+    /// every possible id byte has an entry.
+    defs: Vec<BlockDef>,
+    count: usize,
+    by_key: HashMap<String, BlockType>,
+}
+
+/// The block registry, loaded on first use from every content pack.
+pub fn block_registry() -> &'static BlockRegistry {
+    static REGISTRY: OnceLock<BlockRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        BlockRegistry::from_layers(&content::read_layers("blocks.json", EMBEDDED_BLOCKS_JSON))
+    })
+}
+
+impl BlockRegistry {
+    /// Builds the registry from `blocks.json` layers in load order. An
+    /// invalid base file is fatal; an invalid mod file is logged and skipped.
+    fn from_layers(layers: &[(&ContentPack, String)]) -> Self {
+        let mut entries: Vec<BlockEntry> = BUILTIN_KEYS
+            .iter()
+            .map(|key| BlockEntry { key: key.to_string(), ..Default::default() })
+            .collect();
+        let mut index: HashMap<String, usize> =
+            BUILTIN_KEYS.iter().enumerate().map(|(i, k)| (k.to_string(), i)).collect();
+        let mut defined = vec![false; BUILTIN_KEYS.len()];
+        let mut texture_layers: HashMap<String, u8> = HashMap::new();
+
+        for (pack, text) in layers {
+            let file: BlocksFile = match serde_json::from_str(text) {
+                Ok(file) => file,
+                Err(error) if pack.is_base() => panic!("base blocks.json is invalid: {error}"),
+                Err(error) => {
+                    log(
+                        LogLevel::Error,
+                        &format!("Mod `{}`: blocks.json ignored, it is invalid: {error}", pack.id),
+                    );
+                    continue;
+                }
+            };
+            for (name, layer) in file.texture_layers {
+                texture_layers.insert(name, layer);
+            }
+            for mut entry in file.blocks {
+                entry.key = pack.qualify(&entry.key);
+                match index.get(&entry.key) {
+                    Some(&i) => {
+                        if i < defined.len() {
+                            defined[i] = true;
+                        }
+                        merge_entry(&mut entries[i], entry);
+                    }
+                    None if entries.len() >= MAX_BLOCK_TYPES => log(
+                        LogLevel::Error,
+                        &format!(
+                            "Mod `{}`: block `{}` ignored, all {MAX_BLOCK_TYPES} block ids are in use",
+                            pack.id, entry.key
+                        ),
+                    ),
+                    None => {
+                        index.insert(entry.key.clone(), entries.len());
+                        entries.push(entry);
+                    }
+                }
+            }
+        }
+        if let Some(i) = defined.iter().position(|d| !d) {
+            panic!("base blocks.json does not define `{}`", BUILTIN_KEYS[i]);
+        }
+
+        let mut defs: Vec<BlockDef> = entries.iter().map(|e| resolve(e, &texture_layers)).collect();
+        let count = defs.len();
+        let by_key = defs
+            .iter()
+            .enumerate()
+            .map(|(i, def)| (def.key.clone(), BlockType(i as u8)))
+            .collect();
+        defs.resize(MAX_BLOCK_TYPES, defs[0].clone());
+        Self { defs, count, by_key }
+    }
+
+    /// Number of registered block types.
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// The block with this content key (`minerust:stone`).
+    pub fn resolve(&self, key: &str) -> Option<BlockType> {
+        self.by_key.get(key).copied()
+    }
+
+    pub fn get(&self, block: BlockType) -> &BlockDef {
+        &self.defs[block.0 as usize]
+    }
+}
+
+/// Applies the fields `over` sets on top of `base`.
+fn merge_entry(base: &mut BlockEntry, over: BlockEntry) {
+    macro_rules! take {
+        ($($field:ident),*) => { $( if over.$field.is_some() { base.$field = over.$field; } )* };
+    }
+    take!(
+        name, solid, transparent, unbreakable, break_time, light, textures, axis, color,
+        top_color, bottom_color, roughness, metallic, tags, water_level, glass
+    );
+}
+
+fn texture_layer(reference: &TextureRef, layers: &HashMap<String, u8>, key: &str) -> u8 {
+    match reference {
+        TextureRef::Layer(layer) => *layer,
+        TextureRef::Name(name) => layers.get(name).copied().unwrap_or_else(|| {
+            log(
+                LogLevel::Error,
+                &format!("Block `{key}`: unknown texture `{name}`, using layer 0"),
+            );
+            0
+        }),
+    }
+}
+
+/// Turns a merged entry into the final definition, filling defaults.
+fn resolve(entry: &BlockEntry, layers: &HashMap<String, u8>) -> BlockDef {
+    let key = entry.key.as_str();
+    let spec = entry.textures.clone().unwrap_or_default();
+    let get = |r: &Option<TextureRef>| r.as_ref().map(|r| texture_layer(r, layers, key));
+    let all = get(&spec.all);
+    let top = get(&spec.top).or(all);
+    let side = get(&spec.side).or(all).or(top);
+    let top = top.or(side).unwrap_or(0);
+    let side = side.unwrap_or(top);
+    let bottom = get(&spec.bottom).or(get(&spec.side)).or(all).unwrap_or(top);
+    let end = get(&spec.end).unwrap_or(top);
+    let axis = entry.axis.unwrap_or(Axis::Y);
+    let (tex_top, tex_side, tex_bottom, face_textures) = match axis {
+        Axis::Y => (top, side, bottom, [side, side, bottom, top, side, side]),
+        Axis::X => (side, side, side, [end, end, side, side, side, side]),
+        Axis::Z => (side, side, side, [side, side, side, side, end, end]),
+    };
+
+    let glass = entry.glass.filter(|&g| (g as usize) < GLASS_TINTS.len());
+    if entry.glass.is_some() && glass.is_none() {
+        log(LogLevel::Error, &format!("Block `{key}`: glass palette index must be 0..=7"));
+    }
+    let water_level = entry.water_level;
+    let translucent = water_level.is_some() || glass.is_some();
+    let tags = entry.tags.clone().unwrap_or_default();
+    let has = |tag: &str| tags.iter().any(|t| t == tag);
+    let color = entry.color.unwrap_or([0.5; 3]);
+    BlockDef {
+        key: entry.key.clone(),
+        name: entry.name.clone().unwrap_or_else(|| entry.key.clone()),
+        solid: entry.solid.unwrap_or(true),
+        transparent: translucent || entry.transparent.unwrap_or(false),
+        translucent,
+        break_time: if entry.unbreakable == Some(true) {
+            f32::INFINITY
+        } else {
+            entry.break_time.unwrap_or(1.0).max(0.0)
+        },
+        light: entry.light.unwrap_or(0).min(15),
+        color,
+        top_color: entry.top_color.unwrap_or(color),
+        bottom_color: entry.bottom_color.unwrap_or(color),
+        tex_top,
+        tex_side,
+        tex_bottom,
+        face_textures,
+        roughness: entry.roughness.unwrap_or(0.8).clamp(0.0, 1.0),
+        metallic: entry.metallic.unwrap_or(0.0).clamp(0.0, 1.0),
+        leaves: has("leaves"),
+        log: has("log"),
+        stone_like: has("stone_like"),
+        partial: has("partial"),
+        tags,
+        water_level,
+        glass,
+    }
 }
 
 impl BlockType {
-    /// Every block type, in id order (`ALL[id as usize] as u8 == id`).
-    pub const ALL: [BlockType; 68] = [
-        BlockType::Air,
-        BlockType::Grass,
-        BlockType::Dirt,
-        BlockType::Stone,
-        BlockType::Sand,
-        BlockType::Water,
-        BlockType::Wood,
-        BlockType::Leaves,
-        BlockType::Bedrock,
-        BlockType::Snow,
-        BlockType::Gravel,
-        BlockType::Clay,
-        BlockType::Ice,
-        BlockType::Cactus,
-        BlockType::DeadBush,
-        BlockType::WoodStairs,
-        BlockType::WoodLogX,
-        BlockType::WoodLogZ,
-        BlockType::CoalOre,
-        BlockType::IronOre,
-        BlockType::GoldOre,
-        BlockType::DiamondOre,
-        BlockType::Deepslate,
-        BlockType::RedSand,
-        BlockType::Terracotta,
-        BlockType::RedTerracotta,
-        BlockType::WhiteTerracotta,
-        BlockType::Podzol,
-        BlockType::Moss,
-        BlockType::MossyStone,
-        BlockType::Mycelium,
-        BlockType::MushroomStem,
-        BlockType::RedMushroomBlock,
-        BlockType::BrownMushroomBlock,
-        BlockType::Sandstone,
-        BlockType::BirchLog,
-        BlockType::CherryLeaves,
-        BlockType::Magma,
-        BlockType::Dripstone,
-        BlockType::Amethyst,
-        BlockType::Calcite,
-        BlockType::CherryLog,
-        BlockType::Lamp,
-        BlockType::Glowstone,
-        BlockType::Shroomlight,
-        BlockType::GlowCrystal,
-        BlockType::Cobblestone,
-        BlockType::Planks,
-        BlockType::Bricks,
-        BlockType::Tuff,
-        BlockType::Basalt,
-        BlockType::Obsidian,
-        BlockType::WaterFlow1,
-        BlockType::WaterFlow2,
-        BlockType::WaterFlow3,
-        BlockType::WaterFlow4,
-        BlockType::WaterFlow5,
-        BlockType::WaterFlow6,
-        BlockType::WaterFlow7,
-        BlockType::WaterFalling,
-        BlockType::Glass,
-        BlockType::RedGlass,
-        BlockType::YellowGlass,
-        BlockType::GreenGlass,
-        BlockType::CyanGlass,
-        BlockType::BlueGlass,
-        BlockType::PurpleGlass,
-        BlockType::PinkGlass,
-    ];
-
     /// Level reported by [`Self::water_level`] for falling water.
     pub const WATER_FALLING_LEVEL: u8 = 8;
     /// Weakest flowing level; water does not spread past it.
     pub const WATER_MAX_FLOW_LEVEL: u8 = 7;
 
+    #[inline]
+    fn def(self) -> &'static BlockDef {
+        block_registry().get(self)
+    }
+
+    /// Numeric id (as stored in saves and sent over the network).
+    #[inline]
+    pub const fn id(self) -> u8 {
+        self.0
+    }
+
+    /// The id as an index into per-block tables.
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+
+    /// Converts a numeric id back to a block. Unknown ids become
+    /// [`BlockType::Air`].
+    pub fn from_u8(id: u8) -> BlockType {
+        if (id as usize) < block_registry().len() {
+            BlockType(id)
+        } else {
+            BlockType::Air
+        }
+    }
+
+    /// The block with this content key (`minerust:stone`).
+    pub fn from_key(key: &str) -> Option<BlockType> {
+        block_registry().resolve(key)
+    }
+
+    /// Every registered block, the base game's first, in id order.
+    pub fn all() -> impl Iterator<Item = BlockType> {
+        (0..block_registry().len()).map(|i| BlockType(i as u8))
+    }
+
+    /// Namespaced content key, e.g. `minerust:stone`.
+    pub fn key(self) -> &'static str {
+        &self.def().key
+    }
+
+    /// The full definition of this block.
+    pub fn definition(self) -> &'static BlockDef {
+        self.def()
+    }
+
+    /// `true` when the block carries this tag in its definition.
+    pub fn has_tag(self, tag: &str) -> bool {
+        self.def().tags.iter().any(|t| t == tag)
+    }
+
     /// `true` for any water: a source, flowing or falling.
     #[inline]
     pub fn is_water(&self) -> bool {
-        matches!(self, any_water!())
+        self.def().water_level.is_some()
     }
 
     /// Water level: `0` for a source, `1..=7` for flowing water (larger is
@@ -294,18 +593,7 @@ impl BlockType {
     /// anything that is not water.
     #[inline]
     pub fn water_level(&self) -> Option<u8> {
-        match self {
-            BlockType::Water => Some(0),
-            BlockType::WaterFlow1 => Some(1),
-            BlockType::WaterFlow2 => Some(2),
-            BlockType::WaterFlow3 => Some(3),
-            BlockType::WaterFlow4 => Some(4),
-            BlockType::WaterFlow5 => Some(5),
-            BlockType::WaterFlow6 => Some(6),
-            BlockType::WaterFlow7 => Some(7),
-            BlockType::WaterFalling => Some(Self::WATER_FALLING_LEVEL),
-            _ => None,
-        }
+        self.def().water_level
     }
 
     /// Water block for `level` (see [`Self::water_level`]); levels past
@@ -328,7 +616,7 @@ impl BlockType {
     /// `true` for flowing or falling water (water that is not a source).
     #[inline]
     pub fn is_flowing_water(&self) -> bool {
-        self.is_water() && *self != BlockType::Water
+        self.water_level().is_some_and(|level| level != 0)
     }
 
     /// Surface height of a water cell as a fraction of the block, used for
@@ -341,40 +629,21 @@ impl BlockType {
         }
     }
 
-    /// Converts a numeric id (as sent over the network) back to a block.
-    /// Unknown ids become [`BlockType::Air`].
-    pub fn from_u8(id: u8) -> BlockType {
-        Self::ALL
-            .get(id as usize)
-            .copied()
-            .unwrap_or(BlockType::Air)
-    }
-
     /// `true` for clear and stained glass.
     #[inline]
     pub fn is_glass(&self) -> bool {
-        matches!(self, any_glass!())
+        self.def().glass.is_some()
     }
 
     /// `true` for blocks drawn in the translucent pass: water and glass.
     #[inline]
     pub fn is_translucent(&self) -> bool {
-        self.is_water() || self.is_glass()
+        self.def().translucent
     }
 
     /// Index into [`GLASS_TINTS`] (`0` = clear glass), `None` for non-glass.
     pub fn glass_palette_index(&self) -> Option<u8> {
-        match self {
-            BlockType::Glass => Some(0),
-            BlockType::RedGlass => Some(1),
-            BlockType::YellowGlass => Some(2),
-            BlockType::GreenGlass => Some(3),
-            BlockType::CyanGlass => Some(4),
-            BlockType::BlueGlass => Some(5),
-            BlockType::PurpleGlass => Some(6),
-            BlockType::PinkGlass => Some(7),
-            _ => None,
-        }
+        self.def().glass
     }
 
     /// Colour of the light that passes through this glass, `None` for
@@ -389,150 +658,56 @@ impl BlockType {
         self.glass_palette_index().map(|i| GLASS_MATERIAL_BASE + i)
     }
 
-    /// `true` for any kind of tree foliage.
+    /// `true` for any kind of tree foliage (tag `leaves`).
     pub fn is_leaves(&self) -> bool {
-        matches!(self, BlockType::Leaves | BlockType::CherryLeaves)
+        self.def().leaves
     }
 
-    /// `true` for any kind of vertical tree trunk.
+    /// `true` for any kind of tree trunk (tag `log`).
     pub fn is_log(&self) -> bool {
-        matches!(
-            self,
-            BlockType::Wood
-                | BlockType::WoodLogX
-                | BlockType::WoodLogZ
-                | BlockType::BirchLog
-                | BlockType::CherryLog
-                | BlockType::MushroomStem
-        )
+        self.def().log
     }
 
-    /// `true` for the stone family that ores and cave decoration replace.
+    /// `true` for the stone family that ores and cave decoration replace
+    /// (tag `stone_like`).
     pub fn is_stone_like(&self) -> bool {
-        matches!(
-            self,
-            BlockType::Stone
-                | BlockType::Deepslate
-                | BlockType::Tuff
-                | BlockType::Basalt
-                | BlockType::Cobblestone
-        )
+        self.def().stone_like
     }
 
-    /// Returns the base RGB color used for vertex coloring and the minimap.
-    ///
-    /// Components are in linear `[0.0, 1.0]` space. [`BlockType::Air`] returns
-    /// black (`[0, 0, 0]`) as a safe sentinel.
+    /// Base RGB colour used for vertex colouring and the minimap, in linear
+    /// `[0, 1]` space.
     pub fn color(&self) -> [f32; 3] {
-        match self {
-            BlockType::Air => [0.0, 0.0, 0.0],
-            BlockType::Grass => [0.45, 0.32, 0.22],
-            BlockType::Dirt => [0.52, 0.37, 0.26],
-            BlockType::Stone => [0.55, 0.55, 0.55],
-            BlockType::Sand => [0.89, 0.83, 0.61],
-            any_water!() => [0.25, 0.46, 0.82],
-            any_glass!() => {
-                let tint = GLASS_TINTS[self.glass_palette_index().unwrap_or(0) as usize];
-                [0.6 + tint[0] * 0.35, 0.7 + tint[1] * 0.25, 0.75 + tint[2] * 0.2]
-            }
-            BlockType::Wood | BlockType::WoodLogX | BlockType::WoodLogZ => [0.6, 0.4, 0.2],
-            BlockType::Leaves => [0.3, 0.6, 0.2],
-            BlockType::Bedrock => [0.2, 0.2, 0.2],
-            BlockType::Snow => [0.95, 0.95, 0.98],
-            BlockType::Gravel => [0.5, 0.5, 0.52],
-            BlockType::Clay => [0.65, 0.65, 0.72],
-            BlockType::Ice => [0.7, 0.85, 0.95],
-            BlockType::Cactus => [0.2, 0.55, 0.2],
-            BlockType::DeadBush => [0.55, 0.4, 0.25],
-            BlockType::WoodStairs => [0.6, 0.4, 0.2],
-            BlockType::CoalOre => [0.4, 0.4, 0.4],
-            BlockType::IronOre => [0.6, 0.53, 0.48],
-            BlockType::GoldOre => [0.45, 0.4, 0.25],
-            BlockType::DiamondOre => [0.3, 0.45, 0.47],
-            BlockType::Deepslate => [0.26, 0.26, 0.29],
-            BlockType::RedSand => [0.74, 0.39, 0.16],
-            BlockType::Terracotta => [0.62, 0.37, 0.26],
-            BlockType::RedTerracotta => [0.57, 0.24, 0.18],
-            BlockType::WhiteTerracotta => [0.83, 0.7, 0.64],
-            BlockType::Podzol => [0.37, 0.25, 0.11],
-            BlockType::Moss => [0.33, 0.42, 0.16],
-            BlockType::MossyStone => [0.42, 0.48, 0.36],
-            BlockType::Mycelium => [0.44, 0.38, 0.43],
-            BlockType::MushroomStem => [0.8, 0.78, 0.74],
-            BlockType::RedMushroomBlock => [0.77, 0.17, 0.16],
-            BlockType::BrownMushroomBlock => [0.57, 0.43, 0.31],
-            BlockType::Sandstone => [0.84, 0.77, 0.55],
-            BlockType::BirchLog => [0.88, 0.87, 0.84],
-            BlockType::CherryLeaves => [0.93, 0.66, 0.77],
-            BlockType::Magma => [0.78, 0.31, 0.08],
-            BlockType::Dripstone => [0.53, 0.42, 0.35],
-            BlockType::Amethyst => [0.51, 0.38, 0.75],
-            BlockType::Calcite => [0.84, 0.85, 0.83],
-            BlockType::CherryLog => [0.24, 0.15, 0.19],
-            BlockType::Lamp => [1.0, 0.72, 0.42],
-            BlockType::Glowstone => [1.0, 0.72, 0.28],
-            BlockType::Shroomlight => [1.0, 0.55, 0.29],
-            BlockType::GlowCrystal => [0.55, 0.38, 0.9],
-            BlockType::Cobblestone => [0.48, 0.48, 0.5],
-            BlockType::Planks => [0.62, 0.43, 0.25],
-            BlockType::Bricks => [0.62, 0.34, 0.29],
-            BlockType::Tuff => [0.4, 0.41, 0.39],
-            BlockType::Basalt => [0.24, 0.24, 0.27],
-            BlockType::Obsidian => [0.16, 0.12, 0.25],
-        }
+        self.def().color
     }
 
-    /// Returns the RGB color for the **top** face.
-    ///
-    /// Overridden for [`BlockType::Grass`], which uses a green tint on top.
-    /// All other variants fall back to [`Self::color`].
+    /// RGB colour of the top face (`top_color`, defaulting to `color`).
     pub fn top_color(&self) -> [f32; 3] {
-        match self {
-            BlockType::Grass => [0.36, 0.7, 0.28],
-            _ => self.color(),
-        }
+        self.def().top_color
     }
 
-    /// Returns the RGB color for the **bottom** face.
-    ///
-    /// Overridden for [`BlockType::Grass`], which shows a dirt color on the
-    /// bottom. All other variants fall back to [`Self::color`].
+    /// RGB colour of the bottom face (`bottom_color`, defaulting to `color`).
     pub fn bottom_color(&self) -> [f32; 3] {
-        match self {
-            BlockType::Grass => [0.52, 0.37, 0.26],
-            _ => self.color(),
-        }
+        self.def().bottom_color
     }
 
     /// Returns `true` if this block physically obstructs movement.
-    ///
-    /// [`BlockType::Air`], [`BlockType::Water`], and [`BlockType::DeadBush`]
-    /// are non-solid; everything else is solid.
+    #[inline]
     pub fn is_solid(&self) -> bool {
-        !(self.is_water() || matches!(self, BlockType::Air | BlockType::DeadBush))
+        self.def().solid
     }
 
-    /// Returns `true` if this block allows light (and visibility) to pass through.
-    ///
-    /// Transparent blocks include: `Air`, `Water`, `Leaves`, `Ice`,
-    /// `DeadBush`, and `WoodStairs`.
+    /// Returns `true` if this block allows light (and visibility) to pass
+    /// through.
+    #[inline]
     pub fn is_transparent(&self) -> bool {
-        self.is_translucent()
-            || matches!(
-            self,
-            BlockType::Air
-                | BlockType::Leaves
-                | BlockType::CherryLeaves
-                | BlockType::Ice
-                | BlockType::DeadBush
-                | BlockType::WoodStairs
-        )
+        self.def().transparent
     }
 
     /// Returns `true` if this block is both non-transparent and non-air.
     ///
     /// Used by [`SubChunk::check_fully_opaque`](crate::core::chunk::SubChunk::check_fully_opaque)
     /// to determine whether an entire sub-chunk can occlude its neighbors.
+    #[inline]
     pub fn is_solid_opaque(&self) -> bool {
         !self.is_transparent() && *self != BlockType::Air
     }
@@ -543,12 +718,11 @@ impl BlockType {
     /// # Rules (in priority order)
     /// 1. Always render against [`BlockType::Air`].
     /// 2. Glass renders against any transparent neighbor except more of the
-    ///    same glass. [`BlockType::Water`] never renders faces against any
-    ///    non-air block.
-    /// 3. Any block renders against [`BlockType::Water`].
-    /// 4. [`BlockType::Leaves`] renders against other leaves (avoids solid
-    ///    interior artifacts).
-    /// 5. Any block renders against [`BlockType::WoodStairs`] (partial geometry).
+    ///    same glass. Water never renders faces against any non-air block.
+    /// 3. Any block renders against water.
+    /// 4. Leaves render against other leaves (avoids solid interior
+    ///    artifacts).
+    /// 5. Any block renders against a `partial` block (e.g. stairs).
     /// 6. Any block renders against a transparent neighbor.
     pub fn should_render_face_against(&self, neighbor: BlockType) -> bool {
         if neighbor == BlockType::Air {
@@ -566,76 +740,21 @@ impl BlockType {
         if self.is_leaves() && neighbor.is_leaves() {
             return true;
         }
-        if neighbor == BlockType::WoodStairs {
+        if neighbor.def().partial {
             return true;
         }
         neighbor.is_transparent()
     }
 
-    /// Returns the time in seconds for a player to break this block by hand.
-    ///
-    /// [`BlockType::Air`], [`BlockType::Water`], and [`BlockType::DeadBush`]
-    /// return `0.0` (instant). [`BlockType::Bedrock`] returns
-    /// [`f32::INFINITY`] (unbreakable).
+    /// Seconds for a player to break this block by hand; `0.0` is instant
+    /// and [`f32::INFINITY`] unbreakable.
     pub fn break_time(&self) -> f32 {
-        match self {
-            BlockType::Air => 0.0,
-            BlockType::Grass => 0.6,
-            BlockType::Dirt => 0.5,
-            BlockType::Stone => 2.5,
-            BlockType::Sand => 0.5,
-            any_water!() => 0.0,
-            BlockType::Wood | BlockType::WoodLogX | BlockType::WoodLogZ => 2.0,
-            BlockType::Leaves => 0.2,
-            BlockType::Bedrock => f32::INFINITY,
-            BlockType::Snow => 0.2,
-            BlockType::Gravel => 0.6,
-            BlockType::Clay => 0.6,
-            BlockType::Ice => 0.5,
-            BlockType::Cactus => 0.4,
-            BlockType::DeadBush => 0.0,
-            BlockType::WoodStairs => 2.0,
-            BlockType::CoalOre | BlockType::IronOre => 3.0,
-            BlockType::GoldOre | BlockType::DiamondOre => 4.0,
-            BlockType::Deepslate => 3.5,
-            BlockType::RedSand => 0.5,
-            BlockType::Terracotta | BlockType::RedTerracotta | BlockType::WhiteTerracotta => 1.25,
-            BlockType::Podzol | BlockType::Mycelium => 0.6,
-            BlockType::Moss => 0.3,
-            BlockType::MossyStone => 2.5,
-            BlockType::MushroomStem
-            | BlockType::RedMushroomBlock
-            | BlockType::BrownMushroomBlock => 0.3,
-            BlockType::Sandstone => 1.0,
-            BlockType::BirchLog | BlockType::CherryLog => 2.0,
-            BlockType::CherryLeaves => 0.2,
-            BlockType::Magma => 0.8,
-            BlockType::Dripstone => 1.5,
-            BlockType::Amethyst | BlockType::Calcite => 1.0,
-            BlockType::Lamp => 0.5,
-            BlockType::Glowstone => 0.6,
-            BlockType::Shroomlight => 0.4,
-            BlockType::GlowCrystal => 1.2,
-            BlockType::Cobblestone => 3.0,
-            BlockType::Planks => 1.5,
-            BlockType::Bricks => 2.0,
-            BlockType::Tuff => 1.5,
-            BlockType::Basalt => 2.5,
-            BlockType::Obsidian => 8.0,
-            any_glass!() => 0.3,
-        }
+        self.def().break_time
     }
 
     /// Returns this block's light emission level (`0..=15`).
     pub fn light_emission(&self) -> u8 {
-        match self {
-            BlockType::Lamp => 15,
-            BlockType::Glowstone => 15,
-            BlockType::Shroomlight => 14,
-            BlockType::GlowCrystal => 11,
-            BlockType::Magma => 6,
-            _ => 0,
-        }
+        self.def().light
     }
 
     /// Returns `true` if this block emits block light.
@@ -643,301 +762,91 @@ impl BlockType {
         self.light_emission() > 0
     }
 
-    /// Returns the texture atlas index for the **top** face.
-    ///
-    /// Indices correspond to constants defined in `crate::constants`
-    /// (e.g. `TEX_GRASS_TOP`, `TEX_STONE`). [`BlockType::Air`] returns `0.0`.
+    /// Texture-array layer of the **top** face.
     pub fn tex_top(&self) -> f32 {
-        match self {
-            BlockType::Air => 0.0,
-            BlockType::Grass => TEX_GRASS_TOP,
-            BlockType::Dirt => TEX_DIRT,
-            BlockType::Stone => TEX_STONE,
-            BlockType::Sand => TEX_SAND,
-            any_water!() => TEX_WATER,
-            BlockType::Wood => TEX_WOOD_TOP,
-            BlockType::WoodLogX | BlockType::WoodLogZ => TEX_WOOD_SIDE,
-            BlockType::Leaves => TEX_LEAVES,
-            BlockType::Bedrock => TEX_BEDROCK,
-            BlockType::Snow => TEX_SNOW,
-            BlockType::Gravel => TEX_GRAVEL,
-            BlockType::Clay => TEX_CLAY,
-            BlockType::Ice => TEX_ICE,
-            BlockType::Cactus => TEX_CACTUS,
-            BlockType::DeadBush => TEX_DEAD_BUSH,
-            BlockType::WoodStairs => TEX_WOOD_TOP,
-            BlockType::CoalOre => TEX_COAL_ORE,
-            BlockType::IronOre => TEX_IRON_ORE,
-            BlockType::GoldOre => TEX_GOLD_ORE,
-            BlockType::DiamondOre => TEX_DIAMOND_ORE,
-            BlockType::Deepslate => TEX_DEEPSLATE,
-            BlockType::RedSand => TEX_RED_SAND,
-            BlockType::Terracotta => TEX_TERRACOTTA,
-            BlockType::RedTerracotta => TEX_RED_TERRACOTTA,
-            BlockType::WhiteTerracotta => TEX_WHITE_TERRACOTTA,
-            BlockType::Podzol => TEX_PODZOL_TOP,
-            BlockType::Moss => TEX_MOSS,
-            BlockType::MossyStone => TEX_MOSSY_STONE,
-            BlockType::Mycelium => TEX_MYCELIUM_TOP,
-            BlockType::MushroomStem => TEX_MUSHROOM_STEM,
-            BlockType::RedMushroomBlock => TEX_RED_MUSHROOM,
-            BlockType::BrownMushroomBlock => TEX_BROWN_MUSHROOM,
-            BlockType::Sandstone => TEX_SANDSTONE,
-            BlockType::BirchLog | BlockType::CherryLog => TEX_WOOD_TOP,
-            BlockType::CherryLeaves => TEX_CHERRY_LEAVES,
-            BlockType::Magma => TEX_MAGMA,
-            BlockType::Dripstone => TEX_DRIPSTONE,
-            BlockType::Amethyst => TEX_AMETHYST,
-            BlockType::Calcite => TEX_CALCITE,
-            BlockType::Lamp => TEX_LAMP,
-            BlockType::Glowstone => TEX_GLOWSTONE,
-            BlockType::Shroomlight => TEX_SHROOMLIGHT,
-            BlockType::GlowCrystal => TEX_GLOW_CRYSTAL,
-            BlockType::Cobblestone => TEX_COBBLESTONE,
-            BlockType::Planks => TEX_PLANKS,
-            BlockType::Bricks => TEX_BRICKS,
-            BlockType::Tuff => TEX_TUFF,
-            BlockType::Basalt => TEX_BASALT_TOP,
-            BlockType::Obsidian => TEX_OBSIDIAN,
-            // Glass is drawn procedurally in the translucent shader; the
-            // ice layer only serves as an icon and a safe fallback.
-            any_glass!() => TEX_ICE,
-        }
+        self.def().tex_top as f32
     }
 
-    /// Returns the texture atlas index for the **side** faces.
-    ///
-    /// Overridden for [`BlockType::Grass`] (grass-side texture) and
-    /// [`BlockType::Wood`] (bark texture). All other variants fall back to
-    /// [`Self::tex_top`].
+    /// Texture-array layer of the **side** faces.
     pub fn tex_side(&self) -> f32 {
-        match self {
-            BlockType::Grass => TEX_GRASS_SIDE,
-            BlockType::Wood | BlockType::WoodLogX | BlockType::WoodLogZ => TEX_WOOD_SIDE,
-            BlockType::Podzol => TEX_PODZOL_SIDE,
-            BlockType::Mycelium => TEX_MYCELIUM_SIDE,
-            BlockType::BirchLog => TEX_BIRCH_LOG,
-            BlockType::CherryLog => TEX_CHERRY_LOG,
-            BlockType::Lamp => TEX_LAMP,
-            BlockType::Basalt => TEX_BASALT_SIDE,
-            _ => self.tex_top(),
-        }
+        self.def().tex_side as f32
     }
 
-    /// Returns the texture atlas index for the **bottom** face.
-    ///
-    /// Overridden for [`BlockType::Grass`] (dirt), [`BlockType::Wood`], and
-    /// [`BlockType::WoodStairs`] (wood-top). All other variants fall back to
-    /// [`Self::tex_top`].
+    /// Texture-array layer of the **bottom** face.
     pub fn tex_bottom(&self) -> f32 {
-        match self {
-            BlockType::Grass | BlockType::Podzol | BlockType::Mycelium => TEX_DIRT,
-            BlockType::Wood => TEX_WOOD_TOP,
-            BlockType::WoodLogX | BlockType::WoodLogZ => TEX_WOOD_SIDE,
-            BlockType::WoodStairs => TEX_WOOD_TOP,
-            _ => self.tex_top(),
-        }
+        self.def().tex_bottom as f32
     }
 
-    /// Returns the texture atlas index for a world face direction.
+    /// Texture-array layer for a world face direction.
     ///
-    /// Face directions match the terrain mesher: `0/1 = X`, `2/3 = Y`,
-    /// `4/5 = Z`. Horizontal logs use the cut texture only on their end axis.
+    /// Face directions match the terrain mesher: `0/1 = X`, `2/3 = Y`
+    /// (bottom/top), `4/5 = Z`. Horizontal blocks (`axis` x or z) show their
+    /// `end` texture on the faces along that axis.
     pub fn tex_for_face(&self, face_dir: i32) -> f32 {
-        match self {
-            BlockType::WoodLogX => {
-                if matches!(face_dir, 0 | 1) {
-                    TEX_WOOD_TOP
-                } else {
-                    TEX_WOOD_SIDE
-                }
-            }
-            BlockType::WoodLogZ => {
-                if matches!(face_dir, 4 | 5) {
-                    TEX_WOOD_TOP
-                } else {
-                    TEX_WOOD_SIDE
-                }
-            }
-            _ => match face_dir {
-                2 => self.tex_bottom(),
-                3 => self.tex_top(),
-                _ => self.tex_side(),
-            },
-        }
+        self.def().face_textures.get(face_dir as usize).copied().unwrap_or(0) as f32
     }
 
-    /// Returns the PBR roughness value for this block (`0.0` = mirror, `1.0` = fully diffuse).
-    ///
-    /// Notable values:
-    /// - Ice / Water: `0.1` (glossy)
-    /// - Grass / Dirt: `1.0` (fully diffuse)
-    /// - Stone / Bedrock / Gravel / Clay: `0.7`
+    /// PBR roughness (`0.0` = mirror, `1.0` = fully diffuse).
     pub fn roughness(&self) -> f32 {
-        match self {
-            BlockType::Stone | BlockType::Bedrock | BlockType::Gravel | BlockType::Clay => 0.7,
-            BlockType::CoalOre
-            | BlockType::IronOre
-            | BlockType::Deepslate
-            | BlockType::MossyStone
-            | BlockType::Dripstone
-            | BlockType::Calcite
-            | BlockType::Sandstone
-            | BlockType::Magma => 0.75,
-            BlockType::GoldOre | BlockType::DiamondOre | BlockType::Amethyst => 0.35,
-            BlockType::RedSand
-            | BlockType::Terracotta
-            | BlockType::RedTerracotta
-            | BlockType::WhiteTerracotta => 0.85,
-            BlockType::Podzol | BlockType::Moss | BlockType::Mycelium => 1.0,
-            BlockType::CherryLeaves => 0.5,
-            BlockType::MushroomStem
-            | BlockType::RedMushroomBlock
-            | BlockType::BrownMushroomBlock
-            | BlockType::BirchLog
-            | BlockType::CherryLog => 0.6,
-            BlockType::Sand => 0.8,
-            BlockType::Grass | BlockType::Dirt | BlockType::DeadBush => 1.0,
-            BlockType::Leaves => 0.5,
-            BlockType::Snow => 0.8,
-            any_water!() => 0.1,
-            BlockType::Ice => 0.1,
-            BlockType::Wood
-            | BlockType::WoodLogX
-            | BlockType::WoodLogZ
-            | BlockType::Cactus
-            | BlockType::WoodStairs => 0.6,
-            BlockType::Air => 1.0,
-            BlockType::Lamp => 0.7,
-            BlockType::Glowstone | BlockType::Shroomlight => 0.65,
-            BlockType::GlowCrystal => 0.3,
-            BlockType::Cobblestone | BlockType::Bricks | BlockType::Tuff | BlockType::Basalt => 0.75,
-            BlockType::Planks => 0.7,
-            BlockType::Obsidian => 0.2,
-            any_glass!() => 0.05,
-        }
+        self.def().roughness
     }
 
-    /// Returns the PBR metallic value for this block (`0.0` = dielectric, `1.0` = metal).
-    ///
-    /// Only [`BlockType::Ice`] and [`BlockType::Water`] have a non-zero value
-    /// (`0.05`) to produce a subtle specular sheen. All other blocks return `0.0`.
+    /// PBR metallic value (`0.0` = dielectric, `1.0` = metal).
     pub fn metallic(&self) -> f32 {
-        match self {
-            BlockType::Ice => 0.05,
-            any_water!() => 0.05,
-            _ => 0.0,
-        }
+        self.def().metallic
     }
 
-    /// Returns the human-readable name shown in the HUD and inventory.
-    ///
-    /// Returns a `'static` string slice; no allocation is performed.
+    /// Human-readable name shown in the HUD and inventory.
     pub fn display_name(&self) -> &'static str {
-        match self {
-            BlockType::Air => "Air",
-            BlockType::Grass => "Grass",
-            BlockType::Dirt => "Dirt",
-            BlockType::Stone => "Stone",
-            BlockType::Sand => "Sand",
-            BlockType::Water => "Water",
-            BlockType::WaterFalling => "Falling Water",
-            BlockType::WaterFlow1
-            | BlockType::WaterFlow2
-            | BlockType::WaterFlow3
-            | BlockType::WaterFlow4
-            | BlockType::WaterFlow5
-            | BlockType::WaterFlow6
-            | BlockType::WaterFlow7 => "Flowing Water",
-            BlockType::Wood => "Wood",
-            BlockType::WoodLogX | BlockType::WoodLogZ => "Fallen Wood",
-            BlockType::Leaves => "Leaves",
-            BlockType::Bedrock => "Bedrock",
-            BlockType::Snow => "Snow",
-            BlockType::Gravel => "Gravel",
-            BlockType::Clay => "Clay",
-            BlockType::Ice => "Ice",
-            BlockType::Cactus => "Cactus",
-            BlockType::DeadBush => "Dead Bush",
-            BlockType::WoodStairs => "Wood Stairs",
-            BlockType::CoalOre => "Coal Ore",
-            BlockType::IronOre => "Iron Ore",
-            BlockType::GoldOre => "Gold Ore",
-            BlockType::DiamondOre => "Diamond Ore",
-            BlockType::Deepslate => "Deepslate",
-            BlockType::RedSand => "Red Sand",
-            BlockType::Terracotta => "Terracotta",
-            BlockType::RedTerracotta => "Red Terracotta",
-            BlockType::WhiteTerracotta => "White Terracotta",
-            BlockType::Podzol => "Podzol",
-            BlockType::Moss => "Moss",
-            BlockType::MossyStone => "Mossy Stone",
-            BlockType::Mycelium => "Mycelium",
-            BlockType::MushroomStem => "Mushroom Stem",
-            BlockType::RedMushroomBlock => "Red Mushroom Block",
-            BlockType::BrownMushroomBlock => "Brown Mushroom Block",
-            BlockType::Sandstone => "Sandstone",
-            BlockType::BirchLog => "Birch Log",
-            BlockType::CherryLeaves => "Cherry Leaves",
-            BlockType::Magma => "Magma",
-            BlockType::Dripstone => "Dripstone",
-            BlockType::Amethyst => "Amethyst",
-            BlockType::Calcite => "Calcite",
-            BlockType::CherryLog => "Cherry Log",
-            BlockType::Lamp => "Lamp",
-            BlockType::Glowstone => "Glowstone",
-            BlockType::Shroomlight => "Shroomlight",
-            BlockType::GlowCrystal => "Glow Crystal",
-            BlockType::Cobblestone => "Cobblestone",
-            BlockType::Planks => "Planks",
-            BlockType::Bricks => "Bricks",
-            BlockType::Tuff => "Tuff",
-            BlockType::Basalt => "Basalt",
-            BlockType::Obsidian => "Obsidian",
-            BlockType::Glass => "Glass",
-            BlockType::RedGlass => "Red Stained Glass",
-            BlockType::YellowGlass => "Yellow Stained Glass",
-            BlockType::GreenGlass => "Green Stained Glass",
-            BlockType::CyanGlass => "Cyan Stained Glass",
-            BlockType::BlueGlass => "Blue Stained Glass",
-            BlockType::PurpleGlass => "Purple Stained Glass",
-            BlockType::PinkGlass => "Pink Stained Glass",
-        }
+        &self.def().name
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::constants::TEXTURE_LAYERS;
 
     #[test]
     fn ids_round_trip_through_all() {
         for (id, block) in BlockType::ALL.iter().enumerate() {
-            assert_eq!(
-                *block as u8 as usize, id,
-                "{block:?} is out of order in ALL"
-            );
+            assert_eq!(block.index(), id, "{block:?} is out of order in ALL");
             assert_eq!(BlockType::from_u8(id as u8), *block);
+            assert_eq!(BlockType::from_key(block.key()), Some(*block));
         }
         assert_eq!(BlockType::from_u8(250), BlockType::Air);
+        assert_eq!(format!("{:?}", BlockType::WoodLogX), "WoodLogX");
+    }
+
+    #[test]
+    fn base_blocks_json_lists_builtin_blocks_in_id_order() {
+        let file: BlocksFile = serde_json::from_str(EMBEDDED_BLOCKS_JSON).unwrap();
+        let keys: Vec<_> = file.blocks.iter().map(|b| b.key.as_str()).collect();
+        assert_eq!(&keys[..BUILTIN_KEYS.len()], BUILTIN_KEYS);
+    }
+
+    #[test]
+    fn serialized_ids_match_the_old_enum_encoding() {
+        // The old enum encoded as a varint variant index: one byte below 128.
+        let bytes = postcard::to_allocvec(&vec![BlockType::Air, BlockType::Stone, BlockType::PinkGlass]).unwrap();
+        assert_eq!(bytes, [3, 0, 3, 67]);
+        let back: Vec<BlockType> = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(back, [BlockType::Air, BlockType::Stone, BlockType::PinkGlass]);
     }
 
     #[test]
     fn every_texture_index_fits_the_atlas() {
-        for block in BlockType::ALL {
+        for block in BlockType::all() {
             for face in 0..6 {
                 let tex = block.tex_for_face(face) as u32;
-                assert!(
-                    tex < TEXTURE_LAYERS,
-                    "{block:?} face {face} uses layer {tex}"
-                );
+                assert!(tex < TEXTURE_LAYERS, "{block:?} face {face} uses layer {tex}");
             }
         }
     }
 
     #[test]
     fn glass_is_translucent_and_does_not_hide_itself() {
-        for block in BlockType::ALL {
+        for block in BlockType::all() {
             assert_eq!(block.is_glass(), block.glass_palette_index().is_some());
             if !block.is_glass() {
                 continue;
@@ -965,18 +874,72 @@ mod tests {
             assert_eq!(block.light_emission(), level);
             assert!(block.is_emissive());
         }
-        for block in BlockType::ALL {
+        for block in BlockType::all() {
             assert_eq!(block.is_emissive(), block.light_emission() > 0);
-            if !matches!(
-                block,
-                BlockType::Lamp
-                    | BlockType::Glowstone
-                    | BlockType::Shroomlight
-                    | BlockType::GlowCrystal
-                    | BlockType::Magma
-            ) {
-                assert_eq!(block.light_emission(), 0, "{block:?} should not emit light");
-            }
         }
+    }
+
+    #[test]
+    fn water_levels_round_trip() {
+        for level in 0..=BlockType::WATER_MAX_FLOW_LEVEL {
+            assert_eq!(BlockType::water_with_level(level).water_level(), Some(level));
+        }
+        let falling = BlockType::water_with_level(BlockType::WATER_FALLING_LEVEL);
+        assert_eq!(falling, BlockType::WaterFalling);
+        assert!(falling.is_flowing_water() && !BlockType::Water.is_flowing_water());
+    }
+
+    fn pack(id: &str) -> ContentPack {
+        ContentPack {
+            id: id.into(),
+            name: id.into(),
+            version: "1".into(),
+            description: String::new(),
+            root: Default::default(),
+            priority: 0,
+        }
+    }
+
+    #[test]
+    fn mods_override_and_add_blocks() {
+        let base = pack(content::BASE_NAMESPACE);
+        let ruby = pack("ruby");
+        let broken = pack("broken");
+        let layers = [
+            (&base, EMBEDDED_BLOCKS_JSON.to_string()),
+            (
+                &ruby,
+                r#"{ "texture_layers": { "ruby_alias": 19 },
+                     "blocks": [
+                       { "key": "minerust:stone", "break_time": 9.0 },
+                       { "key": "ruby_ore", "name": "Ruby Ore", "light": 4,
+                         "textures": { "all": "ruby_alias" }, "tags": ["stone_like", "gem"] },
+                       { "key": "ruby_log", "axis": "z", "textures": { "end": "wood_top", "side": "birch_log" } }
+                     ] }"#
+                    .to_string(),
+            ),
+            (&broken, "{ not json".to_string()),
+        ];
+        let registry = BlockRegistry::from_layers(&layers);
+        assert_eq!(registry.len(), BUILTIN_KEYS.len() + 2);
+
+        let stone = registry.get(BlockType::Stone);
+        assert_eq!(stone.break_time, 9.0);
+        assert_eq!(stone.name, "Stone", "fields a mod does not set are kept");
+
+        let ore = registry.get(registry.resolve("ruby:ruby_ore").unwrap());
+        assert_eq!((ore.name.as_str(), ore.light), ("Ruby Ore", 4));
+        assert_eq!(ore.face_textures, [19; 6]);
+        assert!(ore.stone_like && ore.solid && !ore.transparent);
+        assert!(ore.tags.contains(&"gem".to_string()));
+
+        let log = registry.get(registry.resolve("ruby:ruby_log").unwrap());
+        let wood_top = registry.get(BlockType::Wood).tex_top;
+        let birch = registry.get(BlockType::BirchLog).tex_side;
+        assert_eq!(log.face_textures, [birch, birch, birch, birch, wood_top, wood_top]);
+        assert_eq!(log.name, "ruby:ruby_log");
+
+        // Unused ids read as air.
+        assert_eq!(registry.get(BlockType(250)).key, "minerust:air");
     }
 }

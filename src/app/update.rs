@@ -2,7 +2,7 @@ use glam::Vec3;
 use std::time::Instant;
 
 use minerust::{
-    BlockType, CHUNK_SIZE, GENERATION_DISTANCE, MAX_CHUNK_COMMITS_PER_FRAME, MAX_CHUNKS_PER_FRAME,
+    BlockType, CHUNK_SIZE, MAX_CHUNK_COMMITS_PER_FRAME, MAX_CHUNKS_PER_FRAME,
     MAX_MESH_COMMITS_PER_FRAME, NUM_SUBCHUNKS, SUBCHUNK_HEIGHT, SubchunkKey,
 };
 use rustc_hash::FxHashSet;
@@ -509,8 +509,8 @@ impl State {
                 // discard it here instead of inserting, dirtying, meshing, and
                 // immediately evicting a column outside the current radius.
                 .filter(|result| {
-                    (result.cx - player_cx).abs() <= GENERATION_DISTANCE
-                        && (result.cz - player_cz).abs() <= GENERATION_DISTANCE
+                    (result.cx - player_cx).abs() <= minerust::generation_distance()
+                        && (result.cz - player_cz).abs() <= minerust::generation_distance()
                 })
                 .map(|result| (result.cx, result.cz, result.chunk))
                 .collect(),
@@ -628,7 +628,7 @@ impl State {
                         x: bx,
                         y: by,
                         z: bz,
-                        block_type: BlockType::Air as u8,
+                        block_type: BlockType::Air.id(),
                     });
                 }
             }
@@ -649,7 +649,7 @@ impl State {
                         x: px,
                         y: py,
                         z: pz,
-                        block_type: block_to_place as u8,
+                        block_type: block_to_place.id(),
                     });
 
                     if covered_grass {
@@ -657,7 +657,7 @@ impl State {
                             x: px,
                             y: py - 1,
                             z: pz,
-                            block_type: BlockType::Dirt as u8,
+                            block_type: BlockType::Dirt.id(),
                         });
                     }
                 }

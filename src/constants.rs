@@ -7,10 +7,43 @@ pub const CHUNK_SIZE: i32 = 16;
 pub const CAVE_CELL_SIZE: i32 = 4;
 pub const SUBCHUNK_HEIGHT: i32 = 16;
 pub const NUM_SUBCHUNKS: i32 = WORLD_HEIGHT / SUBCHUNK_HEIGHT;
+/// Maximum and default render distance in chunks. GPU buffer budgets are
+/// sized for it; the distance actually used is [`render_distance`], set
+/// from the player's settings at startup.
 pub const RENDER_DISTANCE: i32 = 32;
+/// Smallest render distance the settings accept.
+pub const MIN_RENDER_DISTANCE: i32 = 4;
 pub const SIMULATION_DISTANCE: i32 = RENDER_DISTANCE / 2;
 pub const GENERATION_DISTANCE: i32 = RENDER_DISTANCE + 2;
 pub const SEA_LEVEL: i32 = 64;
+
+static RENDER_DISTANCE_SETTING: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(RENDER_DISTANCE);
+
+/// Sets the render distance (chunks), clamped to
+/// [`MIN_RENDER_DISTANCE`]`..=`[`RENDER_DISTANCE`], and returns the value
+/// used. Call it before the world and chunk loader are created: the
+/// streaming order is computed once.
+pub fn set_render_distance(chunks: i32) -> i32 {
+    let chunks = chunks.clamp(MIN_RENDER_DISTANCE, RENDER_DISTANCE);
+    RENDER_DISTANCE_SETTING.store(chunks, std::sync::atomic::Ordering::Relaxed);
+    chunks
+}
+
+/// Render radius in chunks in use (see [`set_render_distance`]).
+pub fn render_distance() -> i32 {
+    RENDER_DISTANCE_SETTING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Generation/prefetch radius for the current render distance.
+pub fn generation_distance() -> i32 {
+    render_distance() + (GENERATION_DISTANCE - RENDER_DISTANCE)
+}
+
+/// Columns further than this from the player are unloaded.
+pub fn unload_distance() -> i32 {
+    render_distance() + (CHUNK_UNLOAD_DISTANCE - RENDER_DISTANCE)
+}
 
 /// Horizontal distance (blocks) at which terrain seen from underwater is
 /// fully fogged. Terrain beyond it is not drawn at all (see `cull.wgsl`), so

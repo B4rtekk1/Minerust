@@ -1,0 +1,337 @@
+//! Deferred, denoised one-bounce GI (see `src/shaders/gi.wgsl`).
+//!
+//! After the depth resolve, at half resolution: `trace` (1 noisy ray per
+//! sample, half of the samples per frame in a checkerboard), `temporal` (reprojected history, up to 24 frames) and three
+//! edge-aware `atrous` passes. The terrain shading pass reads the result
+//! and the sample geometry through [`Gi::terrain_bind_group`] (group 3 of
+//! the terrain pipelines) and upsamples it per fragment.
+//!
+//! Memory at 1080p (960×540 samples): two geometry targets (`Rg32Float`)
+//! and five `Rgba16Float` targets, about 29 MB.
+
+use bytemuck::{Pod, Zeroable};
+use minerust::render::shadow_grid::{ShadowGrid, gi_source};
+
+const WORKGROUP: u32 = 8;
+/// Face plane per sample: normal index + 1, plane offset.
+const GEOMETRY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Float;
+const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// À-trous steps (half-resolution pixels), one pass each.
+const ATROUS_STEPS: [i32; 3] = [1, 2, 4];
+
+/// `GiParams` in gi.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GiParams {
+    prev_view_proj: [[f32; 4]; 4],
+    prev_camera_pos: [f32; 3],
+    frame: u32,
+    reset: u32,
+    step: i32,
+    _pad: [u32; 2],
+}
+
+/// Bind groups for one frame parity. Geometry and history are ping-pong
+/// pairs: parity `p` writes set `p` and reads last frame's set `1 - p`, so
+/// no texture is copied between frames.
+struct ParityGroups {
+    trace: wgpu::BindGroup,
+    temporal: wgpu::BindGroup,
+    atrous: Vec<wgpu::BindGroup>,
+    terrain: wgpu::BindGroup,
+}
+
+struct Targets {
+    /// Indexed by frame parity.
+    groups: [ParityGroups; 2],
+    size: [u32; 2],
+}
+
+pub struct Gi {
+    trace_pipeline: wgpu::ComputePipeline,
+    temporal_pipeline: wgpu::ComputePipeline,
+    atrous_pipeline: wgpu::ComputePipeline,
+    terrain_layout: wgpu::BindGroupLayout,
+    /// One parameter buffer per pass that needs its own `step`: index 0 for
+    /// trace/temporal, 1.. for the à-trous passes.
+    params: Vec<wgpu::Buffer>,
+    targets: Targets,
+    prev_view_proj: glam::Mat4,
+    prev_camera_pos: glam::Vec3,
+    frame: u32,
+    /// History is invalid (first frame, after a resize).
+    reset: bool,
+}
+
+fn half_size(config: &wgpu::SurfaceConfiguration) -> [u32; 2] {
+    [config.width.div_ceil(2).max(1), config.height.div_ceil(2).max(1)]
+}
+
+fn create_texture(device: &wgpu::Device, label: &str, size: [u32; 2], format: wgpu::TextureFormat) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+fn view(texture: &wgpu::Texture) -> wgpu::TextureView {
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn unfilterable_texture(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+/// Inputs every GI pass shares.
+pub struct GiInputs<'a> {
+    pub uniform_buffer: &'a wgpu::Buffer,
+    pub resolved_depth: &'a wgpu::TextureView,
+    pub shadow_grid: &'a ShadowGrid,
+    pub texture_atlas: &'a wgpu::TextureView,
+    pub texture_sampler: &'a wgpu::Sampler,
+}
+
+impl Gi {
+    pub fn new(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration, inputs: &GiInputs) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("GI Shader"),
+            source: wgpu::ShaderSource::Wgsl(gi_source().into()),
+        });
+        let pipeline = |label: &str, entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: None,
+                cache: None,
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+            })
+        };
+        let trace_pipeline = pipeline("GI Trace Pipeline", "trace");
+        let temporal_pipeline = pipeline("GI Temporal Pipeline", "temporal");
+        let atrous_pipeline = pipeline("GI A-Trous Pipeline", "atrous");
+        let terrain_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Terrain GI Layout"),
+            entries: &[unfilterable_texture(0), unfilterable_texture(1)],
+        });
+        let params = (0..=ATROUS_STEPS.len())
+            .map(|i| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&format!("GI Params {i}")),
+                    size: size_of::<GiParams>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            })
+            .collect::<Vec<_>>();
+        let targets = Self::create_targets(
+            device,
+            half_size(config),
+            inputs,
+            &params,
+            [&trace_pipeline, &temporal_pipeline, &atrous_pipeline],
+            &terrain_layout,
+        );
+        Self {
+            trace_pipeline,
+            temporal_pipeline,
+            atrous_pipeline,
+            terrain_layout,
+            params,
+            targets,
+            prev_view_proj: glam::Mat4::IDENTITY,
+            prev_camera_pos: glam::Vec3::ZERO,
+            frame: 0,
+            reset: true,
+        }
+    }
+
+    fn create_targets(
+        device: &wgpu::Device,
+        size: [u32; 2],
+        inputs: &GiInputs,
+        params: &[wgpu::Buffer],
+        [trace, temporal, atrous]: [&wgpu::ComputePipeline; 3],
+        terrain_layout: &wgpu::BindGroupLayout,
+    ) -> Targets {
+        let geometry = [0, 1].map(|i| view(&create_texture(device, &format!("GI Geometry {i}"), size, GEOMETRY_FORMAT)));
+        let history = [0, 1].map(|i| view(&create_texture(device, &format!("GI History {i}"), size, COLOR_FORMAT)));
+        let raw_v = view(&create_texture(device, "GI Raw", size, COLOR_FORMAT));
+        let filter_a_v = view(&create_texture(device, "GI Filter A", size, COLOR_FORMAT));
+        let filter_b_v = view(&create_texture(device, "GI Filter B", size, COLOR_FORMAT));
+
+        // Bindings every pass may use; each pipeline's auto layout keeps only
+        // the ones its entry point references.
+        fn shared<'a>(inputs: &GiInputs<'a>, params: &'a wgpu::Buffer) -> Vec<(u32, wgpu::BindingResource<'a>)> {
+            vec![
+                (0, inputs.uniform_buffer.as_entire_binding()),
+                (1, wgpu::BindingResource::TextureView(inputs.resolved_depth)),
+                (2, inputs.shadow_grid.bits_buffer().as_entire_binding()),
+                (3, inputs.shadow_grid.header_buffer().as_entire_binding()),
+                (4, wgpu::BindingResource::TextureView(inputs.texture_atlas)),
+                (5, wgpu::BindingResource::Sampler(inputs.texture_sampler)),
+                (6, params.as_entire_binding()),
+            ]
+        }
+        let bind = |label: &str,
+                    pipeline: &wgpu::ComputePipeline,
+                    used: &[u32],
+                    extra: Vec<(u32, wgpu::BindingResource)>,
+                    params: &wgpu::Buffer| {
+            let entries: Vec<_> = shared(inputs, params)
+                .into_iter()
+                .chain(extra)
+                .filter(|(binding, _)| used.contains(binding))
+                .map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource })
+                .collect();
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &entries,
+            })
+        };
+        let tv = wgpu::BindingResource::TextureView;
+        let groups = [0usize, 1].map(|p| {
+            let (geometry_v, geometry_prev_v) = (&geometry[p], &geometry[1 - p]);
+            let (history_v, history_prev_v) = (&history[p], &history[1 - p]);
+            let trace_group = bind(
+                "GI Trace Bind Group",
+                trace,
+                &[0, 1, 2, 3, 4, 5, 6, 7, 10],
+                vec![(7, tv(geometry_v)), (10, tv(&raw_v))],
+                &params[0],
+            );
+            let temporal_group = bind(
+                "GI Temporal Bind Group",
+                temporal,
+                &[0, 1, 6, 8, 9, 11, 12, 13],
+                vec![
+                    (8, tv(geometry_v)),
+                    (9, tv(geometry_prev_v)),
+                    (11, tv(&raw_v)),
+                    (12, tv(history_prev_v)),
+                    (13, tv(history_v)),
+                ],
+                &params[0],
+            );
+            // history → A → B → A.
+            let chain = [(history_v, &filter_a_v), (&filter_a_v, &filter_b_v), (&filter_b_v, &filter_a_v)];
+            let atrous_groups = chain
+                .iter()
+                .enumerate()
+                .map(|(i, (input, output))| {
+                    bind(
+                        "GI A-Trous Bind Group",
+                        atrous,
+                        &[0, 1, 6, 8, 14, 15],
+                        vec![(8, tv(geometry_v)), (14, tv(input)), (15, tv(output))],
+                        &params[i + 1],
+                    )
+                })
+                .collect();
+            let terrain = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Terrain GI Bind Group"),
+                layout: terrain_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: tv(&filter_a_v) },
+                    wgpu::BindGroupEntry { binding: 1, resource: tv(geometry_v) },
+                ],
+            });
+            ParityGroups { trace: trace_group, temporal: temporal_group, atrous: atrous_groups, terrain }
+        });
+        Targets { groups, size }
+    }
+
+    /// Rebuilds the size-dependent targets; `inputs.resolved_depth` must
+    /// already have the new surface size. History restarts.
+    pub fn resize(&mut self, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration, inputs: &GiInputs) {
+        self.targets = Self::create_targets(
+            device,
+            half_size(config),
+            inputs,
+            &self.params,
+            [&self.trace_pipeline, &self.temporal_pipeline, &self.atrous_pipeline],
+            &self.terrain_layout,
+        );
+        self.reset = true;
+    }
+
+    /// Layout of group 3 of the terrain shading pipelines.
+    pub fn terrain_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.terrain_layout
+    }
+
+    /// Group 3 of the terrain shading pipelines.
+    pub fn terrain_bind_group(&self) -> &wgpu::BindGroup {
+        &self.targets.groups[self.parity()].terrain
+    }
+
+    /// Ping-pong set written this frame (`frame` was advanced by `encode`).
+    fn parity(&self) -> usize {
+        (self.frame.wrapping_sub(1) & 1) as usize
+    }
+
+    /// Uploads this frame's parameters and records the GI passes. Must run
+    /// after the depth resolve and before the terrain shading pass.
+    pub fn encode(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        view_proj: glam::Mat4,
+        camera_pos: glam::Vec3,
+    ) {
+        let base = GiParams {
+            prev_view_proj: self.prev_view_proj.to_cols_array_2d(),
+            prev_camera_pos: self.prev_camera_pos.to_array(),
+            frame: self.frame,
+            reset: u32::from(self.reset),
+            step: 1,
+            _pad: [0; 2],
+        };
+        queue.write_buffer(&self.params[0], 0, bytemuck::bytes_of(&base));
+        for (i, step) in ATROUS_STEPS.iter().enumerate() {
+            queue.write_buffer(&self.params[i + 1], 0, bytemuck::bytes_of(&GiParams { step: *step, ..base }));
+        }
+        self.prev_view_proj = view_proj;
+        self.prev_camera_pos = camera_pos;
+        self.frame = self.frame.wrapping_add(1);
+        self.reset = false;
+
+        let groups = [self.targets.size[0].div_ceil(WORKGROUP), self.targets.size[1].div_ceil(WORKGROUP)];
+        let set = &self.targets.groups[self.parity()];
+        let run = |encoder: &mut wgpu::CommandEncoder, label: &str, pipeline: &wgpu::ComputePipeline, bind_group: &wgpu::BindGroup, groups: [u32; 2]| {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(label),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.dispatch_workgroups(groups[0], groups[1], 1);
+        };
+        // Checkerboard: one trace invocation per pair of samples.
+        let trace_groups = [self.targets.size[0].div_ceil(2).div_ceil(WORKGROUP), groups[1]];
+        run(encoder, "GI Trace", &self.trace_pipeline, &set.trace, trace_groups);
+        run(encoder, "GI Temporal", &self.temporal_pipeline, &set.temporal, groups);
+        for bind_group in &set.atrous {
+            run(encoder, "GI A-Trous", &self.atrous_pipeline, bind_group, groups);
+        }
+    }
+}

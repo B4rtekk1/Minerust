@@ -406,7 +406,7 @@ const DEFAULT_MATERIAL: LayerMaterial =
 fn layer_materials() -> Vec<LayerMaterial> {
     use crate::core::block::BlockType;
     let mut table: Vec<Option<LayerMaterial>> = vec![None; TEXTURE_LAYERS as usize];
-    for block in BlockType::ALL {
+    for block in BlockType::all() {
         if block == BlockType::Air {
             continue;
         }
@@ -489,27 +489,53 @@ fn material_tile(src: &[u8], dst: &mut [u8], size: usize, material: LayerMateria
         (0.2126 * src[i * 4] as f32 + 0.7152 * src[i * 4 + 1] as f32 + 0.0722 * src[i * 4 + 2] as f32)
             / 255.0
     };
-    let mut height = vec![0.0f32; size * size];
-    for y in 0..size {
-        for x in 0..size {
-            let mut sum = 0.0;
-            for dy in 0..3 {
-                for dx in 0..3 {
-                    let sx = (x + size + dx - 1) % size;
-                    let sy = (y + size + dy - 1) % size;
-                    sum += lum(sy * size + sx);
+    // The box blur spans ~1/32 of the tile so the bumps follow the
+    // texture's shapes (pebbles, bark grooves), not single-texel noise.
+    // Cut-out texels (leaves, dead bush) are left out of it, so the hole
+    // edges do not turn into steep fake ridges.
+    let opaque = |i: usize| src[i * 4 + 3] >= 128;
+    let radius = (size / 64).max(1);
+    let blur_axis = |num: &[f32], den: &[f32], horizontal: bool| {
+        let mut out_num = vec![0.0f32; size * size];
+        let mut out_den = vec![0.0f32; size * size];
+        for y in 0..size {
+            for x in 0..size {
+                let (mut n, mut d) = (0.0, 0.0);
+                for o in 0..=2 * radius {
+                    let (sx, sy) = if horizontal {
+                        ((x + size + o - radius) % size, y)
+                    } else {
+                        (x, (y + size + o - radius) % size)
+                    };
+                    n += num[sy * size + sx];
+                    d += den[sy * size + sx];
                 }
+                out_num[y * size + x] = n;
+                out_den[y * size + x] = d;
             }
-            height[y * size + x] = sum / 9.0;
         }
-    }
+        (out_num, out_den)
+    };
+    let weight: Vec<f32> = (0..size * size).map(|i| if opaque(i) { 1.0 } else { 0.0 }).collect();
+    let weighted: Vec<f32> = (0..size * size).map(|i| lum(i) * weight[i]).collect();
+    let (num, den) = blur_axis(&weighted, &weight, true);
+    let (num, den) = blur_axis(&num, &den, false);
+    let height: Vec<f32> =
+        num.iter().zip(&den).map(|(n, d)| if *d > 0.0 { n / d } else { 0.0 }).collect();
     let at = |x: usize, y: usize| height[(y % size) * size + (x % size)];
-    let step = (size / 64).max(1);
+    let solid = |x: usize, y: usize| opaque((y % size) * size + (x % size));
+    let step = radius;
     for y in 0..size {
         for x in 0..size {
-            let dx = at(x + step, y) - at(x + size - step, y);
-            let dy = at(x, y + step) - at(x, y + size - step);
-            let k = material.bump * 5.0;
+            let (xp, xm, yp, ym) = (x + step, x + size - step, y + step, y + size - step);
+            let flat = !(solid(xp, y) && solid(xm, y) && solid(x, yp) && solid(x, ym));
+            let (dx, dy) = if flat {
+                (0.0, 0.0)
+            } else {
+                (at(xp, y) - at(xm, y), at(x, yp) - at(x, ym))
+            };
+            // Gentle relief: around 10° average tilt on the stony layers.
+            let k = material.bump;
             let (nx, ny, nz) = (-dx * k, -dy * k, 1.0f32);
             let inv = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt();
             let i = y * size + x;

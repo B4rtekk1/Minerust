@@ -2230,7 +2230,7 @@ mod tests {
         for x in 0..CHUNK_SIZE {
             for z in 0..CHUNK_SIZE {
                 for y in 0..WORLD_HEIGHT {
-                    hash = (hash ^ chunk.get_block(x, y, z) as u64).wrapping_mul(0x100_0000_01b3);
+                    hash = (hash ^ u64::from(chunk.get_block(x, y, z).id())).wrapping_mul(0x100_0000_01b3);
                 }
                 hash = (hash ^ chunk.column_tint(x, z) as u64).wrapping_mul(0x100_0000_01b3);
             }

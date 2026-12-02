@@ -1,0 +1,7 @@
+{
+  "id": "example_gems",
+  "name": "Example: Gems",
+  "version": "1.0.0",
+  "description": "Adds a glowing ruby block and polished calcite, and makes obsidian quicker to mine.",
+  "priority": 0
+}

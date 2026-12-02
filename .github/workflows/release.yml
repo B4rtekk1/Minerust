@@ -59,6 +59,9 @@ jobs:
           cp "target/release/${{ matrix.exe }}" "$dir/"
           cp -R assets "$dir/"
           cp README.md LICENSE "$dir/"
+          mkdir -p "$dir/mods"
+          printf 'Put mods here, one folder per mod (mods/<id>/mod.json).\nGuide: https://github.com/%s/blob/main/docs/modding.md\n' \
+            "$GITHUB_REPOSITORY" > "$dir/mods/README.txt"
           if [ "$RUNNER_OS" = "Windows" ]; then
             7z a "$dir.zip" "$dir" > /dev/null
             echo "ASSET=$dir.zip" >> "$GITHUB_ENV"

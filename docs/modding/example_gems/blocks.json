@@ -1,0 +1,26 @@
+{
+  "blocks": [
+    {
+      "key": "ruby_block",
+      "name": "Ruby Block",
+      "break_time": 3.0,
+      "light": 7,
+      "textures": { "all": "amethyst" },
+      "color": [0.75, 0.12, 0.18],
+      "roughness": 0.3,
+      "tags": ["gem"]
+    },
+    {
+      "key": "polished_calcite",
+      "name": "Polished Calcite",
+      "break_time": 1.5,
+      "textures": { "top": "calcite", "side": "white_terracotta" },
+      "color": [0.86, 0.86, 0.84],
+      "roughness": 0.35
+    },
+    {
+      "key": "minerust:obsidian",
+      "break_time": 4.0
+    }
+  ]
+}

@@ -1,9 +1,16 @@
 use std::collections::HashMap;
 
-use once_cell::sync::Lazy;
+use std::sync::OnceLock;
+
 use serde::Deserialize;
 
 use crate::BlockType;
+use crate::content::{self, ContentPack};
+use crate::logger::{LogLevel, log};
+
+/// The base game's item file, compiled in as a fallback for when
+/// `assets/items.json` is not next to the executable.
+const EMBEDDED_ITEMS_JSON: &str = include_str!("../../assets/items.json");
 
 /// Compact runtime identifier. Saves and network protocols use [`ItemDefinition::key`],
 /// never this registration-order-dependent value.
@@ -117,6 +124,7 @@ pub struct ItemRegistry {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ItemsFile {
     items: Vec<ItemEntry>,
     #[serde(default)]
@@ -124,11 +132,15 @@ struct ItemsFile {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ItemEntry {
     key: String,
     name: String,
+    #[serde(default = "default_max_stack")]
     max_stack: u16,
-    block: Option<BlockType>,
+    /// Block placed by this item: a block key (`minerust:stone`) or, for
+    /// older files, a base-game block name (`Stone`).
+    block: Option<String>,
     tool: Option<ToolEntry>,
     food: Option<FoodEntry>,
 }
@@ -147,6 +159,16 @@ struct ToolEntry {
 struct FoodEntry {
     hunger: f32,
     saturation: f32,
+}
+
+fn default_max_stack() -> u16 {
+    64
+}
+
+/// Block named by an item entry: a content key, or a base-game block's
+/// Rust name as written by older `items.json` files.
+fn resolve_block(name: &str) -> Option<BlockType> {
+    BlockType::from_key(name).or_else(|| BlockType::all().find(|b| format!("{b:?}") == name))
 }
 
 #[derive(Deserialize)]
@@ -200,13 +222,59 @@ impl ItemRegistry {
     /// Parses `assets/items.json`: every item (blocks, tools, food) and the
     /// stacks a fresh inventory starts with. Panics with a descriptive
     /// message on malformed data, since the file is compiled in.
-    fn from_json(json: &str) -> Self {
-        let file: ItemsFile = serde_json::from_str(json).expect("assets/items.json is invalid");
-        let entries = file
-            .items
+    /// Builds the registry from `items.json` layers in load order. An entry
+    /// whose key an earlier pack defined replaces it; `start_inventory`
+    /// lists are concatenated. An invalid base file is fatal; an invalid mod
+    /// file is logged and skipped.
+    fn from_layers(layers: &[(&ContentPack, String)]) -> Self {
+        let mut items: Vec<ItemEntry> = Vec::new();
+        let mut start_entries: Vec<StartEntry> = Vec::new();
+        for (pack, text) in layers {
+            let file: ItemsFile = match serde_json::from_str(text) {
+                Ok(file) => file,
+                Err(error) if pack.is_base() => panic!("base items.json is invalid: {error}"),
+                Err(error) => {
+                    log(
+                        LogLevel::Error,
+                        &format!("Mod `{}`: items.json ignored, it is invalid: {error}", pack.id),
+                    );
+                    continue;
+                }
+            };
+            for mut item in file.items {
+                item.key = pack.qualify(&item.key);
+                item.block = item.block.map(|block| {
+                    if block.contains(':') || resolve_block(&block).is_some() {
+                        block
+                    } else {
+                        pack.qualify(&block)
+                    }
+                });
+                match items.iter_mut().find(|existing| existing.key == item.key) {
+                    Some(existing) => *existing = item,
+                    None => items.push(item),
+                }
+            }
+            for mut entry in file.start_inventory {
+                entry.item = pack.qualify(&entry.item);
+                start_entries.push(entry);
+            }
+        }
+
+        let entries = items
             .into_iter()
             .map(|item| {
-                let kind = match (item.block, item.tool, item.food) {
+                let block = item.block.as_deref().and_then(|name| {
+                    let block = resolve_block(name);
+                    if block.is_none() {
+                        log(
+                            LogLevel::Error,
+                            &format!("Item `{}`: unknown block `{name}`; it will not place anything", item.key),
+                        );
+                    }
+                    block
+                });
+                let kind = match (block, item.tool, item.food) {
                     (Some(block), None, None) => ItemKind::Block { block },
                     (None, Some(tool), None) => ItemKind::Tool(ToolItem {
                         tool_type: tool.tool_type,
@@ -220,29 +288,36 @@ impl ItemRegistry {
                         saturation: food.saturation,
                     }),
                     (None, None, None) => ItemKind::Generic,
-                    _ => panic!("item `{}` has more than one of block/tool/food", item.key),
+                    _ => {
+                        log(
+                            LogLevel::Error,
+                            &format!("Item `{}` sets more than one of block/tool/food; treated as a plain item", item.key),
+                        );
+                        ItemKind::Generic
+                    }
                 };
                 // Definitions live for the whole program.
                 let key: &'static str = Box::leak(item.key.into_boxed_str());
                 let name: &'static str = Box::leak(item.name.into_boxed_str());
-                (key, name, item.max_stack, kind)
+                (key, name, item.max_stack.max(1), kind)
             })
             .collect::<Vec<_>>();
-        let start = file
-            .start_inventory
+        let start = start_entries
             .into_iter()
-            .map(|entry| {
-                let id = entries
-                    .iter()
-                    .position(|e| e.0 == entry.item)
-                    .unwrap_or_else(|| panic!("start inventory item `{}` is not defined", entry.item));
-                (ItemId(id as u32), entry.count)
+            .filter_map(|entry| match entries.iter().position(|e| e.0 == entry.item) {
+                Some(id) => Some((ItemId(id as u32), entry.count)),
+                None => {
+                    log(
+                        LogLevel::Error,
+                        &format!("Start inventory item `{}` is not defined", entry.item),
+                    );
+                    None
+                }
             })
             .collect();
         Self::new(entries, start)
     }
 
-    /// Stacks a new player starts with (`start_inventory` in `items.json`).
     pub fn start_inventory(&self) -> &[(ItemId, u16)] {
         &self.start_inventory
     }
@@ -286,10 +361,10 @@ impl ItemRegistry {
     }
 }
 
-static REGISTRY: Lazy<ItemRegistry> = Lazy::new(|| ItemRegistry::from_json(include_str!("../../assets/items.json")));
-
+/// The item registry, loaded on first use from every content pack.
 pub fn item_registry() -> &'static ItemRegistry {
-    &REGISTRY
+    static REGISTRY: OnceLock<ItemRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| ItemRegistry::from_layers(&content::read_layers("items.json", EMBEDDED_ITEMS_JSON)))
 }
 
 #[cfg(test)]
@@ -308,7 +383,7 @@ mod tests {
     #[test]
     fn json_defines_every_glass_block_and_starting_stacks() {
         let registry = item_registry();
-        for block in BlockType::ALL.into_iter().filter(|b| b.is_glass()) {
+        for block in BlockType::all().filter(|b| b.is_glass()) {
             let id = registry.item_for_block(block).expect("glass item registered");
             assert!(
                 registry.start_inventory().iter().any(|&(item, _)| item == id),
@@ -316,6 +391,45 @@ mod tests {
             );
         }
         assert!(registry.resolve("minerust:lamp").is_some());
+    }
+
+    #[test]
+    fn mods_add_and_replace_items() {
+        let pack = |id: &str| ContentPack {
+            id: id.into(),
+            name: id.into(),
+            version: "1".into(),
+            description: String::new(),
+            root: Default::default(),
+            priority: 0,
+        };
+        let base = pack(content::BASE_NAMESPACE);
+        let ruby = pack("ruby");
+        let layers = [
+            (&base, EMBEDDED_ITEMS_JSON.to_string()),
+            (
+                &ruby,
+                r#"{ "items": [
+                       { "key": "minerust:apple", "name": "Golden Apple", "max_stack": 8,
+                         "food": { "hunger": 8.0, "saturation": 9.0 } },
+                       { "key": "ruby", "name": "Ruby" },
+                       { "key": "stone_brick", "name": "Stone Brick", "block": "minerust:stone" },
+                       { "key": "ghost", "name": "Ghost", "block": "does_not_exist" }
+                     ],
+                     "start_inventory": [ { "item": "ruby", "count": 3 } ] }"#
+                    .to_string(),
+            ),
+        ];
+        let registry = ItemRegistry::from_layers(&layers);
+        let apple = registry.get(registry.resolve("minerust:apple").unwrap());
+        assert_eq!((apple.display_name, apple.max_stack), ("Golden Apple", 8));
+        let ruby_id = registry.resolve("ruby:ruby").unwrap();
+        assert_eq!(registry.get(ruby_id).kind, ItemKind::Generic);
+        assert_eq!(registry.get(ruby_id).max_stack, 64);
+        let brick = registry.get(registry.resolve("ruby:stone_brick").unwrap());
+        assert_eq!(brick.placeable_block(), Some(BlockType::Stone));
+        assert_eq!(registry.get(registry.resolve("ruby:ghost").unwrap()).kind, ItemKind::Generic);
+        assert!(registry.start_inventory().contains(&(ruby_id, 3)));
     }
 
     #[test]

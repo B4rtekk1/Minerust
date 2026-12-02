@@ -366,6 +366,8 @@ pub struct State {
     pub terrain_depth_cutout_pipeline: wgpu::RenderPipeline,
     /// Deferred sun-shadow mask traced between the prepass and shading.
     pub shadow_mask: super::shadow_mask::ShadowMask,
+    /// Deferred, denoised one-bounce GI (group 3 of the terrain pipelines).
+    pub gi: super::gi::Gi,
     /// Legacy vertex-input pipeline used only by dynamic player models.
     pub player_model_pipeline: wgpu::RenderPipeline,
     /// Transparent water render pipeline (blended over opaque geometry).
@@ -634,6 +636,10 @@ pub struct State {
     // -------------------------------------------------------------------------
     /// Graphics options chosen in the main menu (persisted).
     pub graphics: super::graphics::GraphicsOptions,
+    /// Render distance, FOV and mouse sensitivity (`settings.toml`).
+    pub game_options: super::settings::GameOptions,
+    /// In-game key bindings (`keybinds.toml`).
+    pub keybinds: super::keybinds::Keybinds,
     /// Automated CPU benchmark (`MINERUST_BENCH`), if running.
     pub bench: Option<super::bench::Bench>,
     /// Voxel occupancy window used to ray-march sun shadows.

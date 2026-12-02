@@ -1,13 +1,10 @@
 //! Player-selectable graphics options, persisted between runs.
 
-use std::fs;
-use std::path::PathBuf;
-
-use crate::logger::{LogLevel, log};
-use crate::minerust_data::data::get_project_dirs;
+use serde::{Deserialize, Serialize};
 
 /// How water surfaces are rendered.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum WaterQuality {
     /// The original lightweight water: gentle ripples and a flat tint.
     #[default]
@@ -50,14 +47,17 @@ impl WaterQuality {
 
 /// Edge anti-aliasing. Changing it rebuilds every render pipeline, so the
 /// choice is saved and applied at the next start.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AntiAliasing {
     /// 4× MSAA: smoothest edges, highest raster and memory cost.
     #[default]
+    #[serde(rename = "4x")]
     Msaa4,
     /// 2× MSAA: roughly half the multisample cost.
+    #[serde(rename = "2x")]
     Msaa2,
     /// No anti-aliasing: cheapest, visibly jagged edges.
+    #[serde(rename = "off")]
     Off,
 }
 
@@ -95,8 +95,10 @@ impl AntiAliasing {
     }
 }
 
-/// Graphics options chosen in the main menu.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Graphics options chosen in the main menu; the `[graphics]` section of
+/// `settings.toml`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GraphicsOptions {
     pub water: WaterQuality,
     pub anti_aliasing: AntiAliasing,
@@ -115,21 +117,14 @@ impl Default for GraphicsOptions {
 }
 
 impl GraphicsOptions {
-    fn path() -> Option<PathBuf> {
-        get_project_dirs()
-            .ok()
-            .map(|dirs| dirs.config_dir().join("graphics.cfg"))
-    }
-
-    /// Loads the saved options; missing or unreadable files give defaults.
+    /// The saved options (the `[graphics]` section of `settings.toml`).
     pub fn load() -> Self {
-        let Some(text) = Self::path().and_then(|path| fs::read_to_string(path).ok()) else {
-            return Self::default();
-        };
-        Self::parse(&text)
+        super::settings::Settings::load().graphics
     }
 
-    fn parse(text: &str) -> Self {
+    /// Parses the legacy `graphics.cfg` format (`key=value` lines), used to
+    /// migrate it into `settings.toml`.
+    pub(super) fn parse(text: &str) -> Self {
         let mut options = Self::default();
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {
@@ -153,31 +148,11 @@ impl GraphicsOptions {
         options
     }
 
-    /// Writes the options; failures are logged and otherwise ignored.
+    /// Stores these options in `settings.toml`, keeping its other sections.
     pub fn save(&self) {
-        let Some(path) = Self::path() else {
-            return;
-        };
-        let result = path
-            .parent()
-            .map_or(Ok(()), fs::create_dir_all)
-            .and_then(|_| {
-                fs::write(
-                    &path,
-                    format!(
-                        "water={}\naa={}\nshadows={}\n",
-                        self.water.key(),
-                        self.anti_aliasing.key(),
-                        if self.shadows { "on" } else { "off" }
-                    ),
-                )
-            });
-        if let Err(error) = result {
-            log(
-                LogLevel::Warning,
-                &format!("Could not save graphics options to {}: {error}", path.display()),
-            );
-        }
+        let mut settings = super::settings::Settings::load();
+        settings.graphics = *self;
+        settings.save();
     }
 }
 

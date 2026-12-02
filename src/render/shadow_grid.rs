@@ -190,6 +190,29 @@ pub fn shadow_mask_source() -> String {
     format!("{}\n{}", include_str!("../shaders/shadow_mask.wgsl"), shadow_trace_block())
 }
 
+/// The GI tracing helpers of terrain.wgsl (`trace_voxel`, `hit_radiance`,
+/// …), between the `@gi-trace-begin` / `@gi-trace-end` markers.
+fn gi_trace_block() -> &'static str {
+    let terrain = include_str!("../shaders/terrain.wgsl");
+    let begin = terrain
+        .find("// @gi-trace-begin")
+        .expect("terrain.wgsl lacks the gi-trace-begin marker");
+    let end = terrain
+        .find("// @gi-trace-end")
+        .expect("terrain.wgsl lacks the gi-trace-end marker");
+    &terrain[begin..end]
+}
+
+/// WGSL of the deferred GI compute passes (`gi.wgsl`).
+pub fn gi_source() -> String {
+    format!(
+        "{}\n{}\n{}",
+        include_str!("../shaders/gi.wgsl"),
+        shadow_trace_block(),
+        gi_trace_block()
+    )
+}
+
 /// WGSL of the god-rays passes (`god_rays.wgsl`).
 pub fn god_rays_source() -> String {
     format!("{}\n{}", include_str!("../shaders/god_rays.wgsl"), shadow_trace_block())
@@ -206,8 +229,8 @@ fn shadow_table() -> &'static [bool; 256] {
     static TABLE: std::sync::OnceLock<[bool; 256]> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
         let mut table = [false; 256];
-        for block in BlockType::ALL {
-            table[block as usize] = casts_shadow(block);
+        for block in BlockType::all() {
+            table[block.index()] = casts_shadow(block);
         }
         table
     })
@@ -257,8 +280,8 @@ pub fn glass_planes(chunk: &Chunk) -> Option<(Vec<u32>, u32)> {
     };
     // Palette index per block id, 0 for everything that does not tint.
     let mut codes = [0u8; 256];
-    for block in BlockType::ALL {
-        codes[block as usize] = block.glass_palette_index().unwrap_or(0);
+    for block in BlockType::all() {
+        codes[block.index()] = block.glass_palette_index().unwrap_or(0);
     }
     for (sy, sub) in chunk.subchunks.iter().enumerate() {
         if sub.is_empty {
@@ -267,7 +290,7 @@ pub fn glass_planes(chunk: &Chunk) -> Option<(Vec<u32>, u32)> {
         let base_y = sy as i32 * SUBCHUNK_HEIGHT;
         match sub.storage() {
             SubChunkStorage::Uniform(block) => {
-                let code = codes[*block as usize];
+                let code = codes[block.index()];
                 if code != 0 {
                     for lz in 0..CHUNK_SIZE {
                         for lx in 0..CHUNK_SIZE {
@@ -283,7 +306,7 @@ pub fn glass_planes(chunk: &Chunk) -> Option<(Vec<u32>, u32)> {
                 for lx in 0..CHUNK_SIZE {
                     for ly in 0..SUBCHUNK_HEIGHT {
                         for lz in 0..CHUNK_SIZE {
-                            let code = codes[blocks[index] as usize];
+                            let code = codes[blocks[index].index()];
                             if code != 0 {
                                 put(lx, base_y + ly, lz, code);
                             }
@@ -332,7 +355,7 @@ pub fn column_bits(chunk: &Chunk) -> ColumnBits {
                     for ly in 0..SUBCHUNK_HEIGHT {
                         let bit = 1u32 << (shift + ly);
                         for lz in 0..CHUNK_SIZE {
-                            if table[blocks[index] as usize] {
+                            if table[blocks[index].index()] {
                                 words[column_index(lx, lz) * COLUMN_WORDS + word] |= bit;
                             }
                             index += 1;
@@ -405,7 +428,7 @@ pub fn far_column_heights(chunk: &Chunk) -> [u32; FAR_HEIGHTS_PER_SLOT] {
                     }
                     SubChunkStorage::Dense(blocks) => (0..SUBCHUNK_HEIGHT).rev().find(|&ly| {
                         let index = (lx * SUBCHUNK_HEIGHT as usize + ly as usize) * CHUNK_SIZE as usize + lz;
-                        table[blocks[index] as usize]
+                        table[blocks[index].index()]
                     }),
                 };
                 if let Some(ly) = top {
@@ -1018,6 +1041,31 @@ mod tests {
         let source = shadow_mask_source();
         assert!(source.contains("fn trace_sun("));
         let module = wgpu::naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{e:?}"));
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    }
+
+    #[test]
+    fn gi_shader_parses_and_validates() {
+        let source = gi_source();
+        assert!(source.contains("fn gi_hit_radiance("));
+        let module = wgpu::naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{e:?}"));
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    }
+
+    #[test]
+    fn terrain_shader_parses_and_validates() {
+        let source = include_str!("../shaders/terrain.wgsl");
+        let module = wgpu::naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{e:?}"));
         wgpu::naga::valid::Validator::new(
             wgpu::naga::valid::ValidationFlags::all(),
             wgpu::naga::valid::Capabilities::all(),
