@@ -416,7 +416,9 @@ impl State {
                 rain_factor: 0.0,
                 sky_visibility: 1.0,
                 menu_blur: 1.0,
-                fog_far: (minerust::render_distance() * minerust::CHUNK_SIZE) as f32,
+                fog_far: if game_options.fog { (minerust::render_distance() * minerust::CHUNK_SIZE) as f32 } else { 0.0 },
+                reflection_distance: (minerust::render_distance() * minerust::CHUNK_SIZE) as f32 * 0.5,
+                _reflection_padding: [0.0; 3],
             }]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -431,17 +433,18 @@ impl State {
         let (texture_atlas, texture_view, _atlas_width, _atlas_height) =
             texture_cache::load_or_generate_atlas(&device, &queue);
 
-        // Anisotropic filtering (16×) significantly reduces blurring on
-        // steeply-angled surfaces like cliff faces.
+        // Nearest mag keeps close-up voxels crisp. Linear min/mip stops the
+        // distant shimmer that pure nearest mipmaps cause when the camera
+        // moves. Anisotropy needs every filter to be Linear, so it stays at 1.
         let texture_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Texture Sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
+            mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            anisotropy_clamp: 16,
+            anisotropy_clamp: 1,
             ..Default::default()
         });
 
@@ -1005,50 +1008,64 @@ impl State {
                 multiview_mask: None,
             });
 
-        // --- Water (translucent, alpha-blended) ---
-        // No back-face culling so water surfaces are visible from below.
-        // Depth writes are disabled: water contributes to color but must not
-        // occlude geometry drawn in later transparent passes.
-        let water_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Water Pipeline"),
-            layout: Some(&water_pipeline_layout),
-            cache: None,
-            vertex: wgpu::VertexState {
-                module: &water_shader,
-                entry_point: Some("vs_water"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &water_shader,
-                entry_point: Some("fs_water"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: hdr_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None, // visible from both sides
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(false), // read-only depth test
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: msaa_sample_count,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            multiview_mask: None,
-        });
+        // --- Water then glass (translucent) ---
+        // Same geometry is drawn twice: water first (writes depth so later
+        // draws cannot punch through it), then glass (read-only depth, back
+        // faces culled). Mixing them in one unsorted pass caused far water to
+        // overwrite near glass and double-sided glass to flicker.
+        let make_translucent_pipeline =
+            |label: &str, entry: &str, cull: Option<wgpu::Face>, depth_write: bool| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&water_pipeline_layout),
+                    cache: None,
+                    vertex: wgpu::VertexState {
+                        module: &water_shader,
+                        entry_point: Some("vs_water"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &water_shader,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: hdr_format,
+                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode: cull,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_write_enabled: Some(depth_write),
+                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState {
+                        count: msaa_sample_count,
+                        mask: !0,
+                        alpha_to_coverage_enabled: false,
+                    },
+                    multiview_mask: None,
+                })
+            };
+        // No back-face culling: the underside of the water surface must stay
+        // visible when the camera is submerged.
+        let water_pipeline =
+            make_translucent_pipeline("Water Pipeline", "fs_water", None, true);
+        let glass_pipeline = make_translucent_pipeline(
+            "Glass Pipeline",
+            "fs_glass",
+            Some(wgpu::Face::Back),
+            false,
+        );
 
         // --- Block outline overlay ---
         // Alpha-blended line list drawn on top of the scene for the block
@@ -1084,7 +1101,13 @@ impl State {
                 depth_write_enabled: Some(false),
                 depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
+                // Pull the outline slightly toward the camera so coplanar
+                // block edges do not z-fight with glass/terrain faces.
+                bias: wgpu::DepthBiasState {
+                    constant: -1,
+                    slope_scale: -1.0,
+                    clamp: 0.0,
+                },
             }),
             multisample: wgpu::MultisampleState {
                 count: msaa_sample_count,
@@ -1273,14 +1296,19 @@ impl State {
             "World generation deferred until New World is clicked.",
         );
 
-        let (seed, generator_version) = {
+        let (seed, generator_version, generation) = {
             let world = world.read();
-            (world.seed, world.generator_version)
+            (world.seed, world.generator_version, world.generation)
         };
         // `ChunkLoader` generates chunk data (terrain noise, biomes, structures)
         // on background threads.  It is seeded from the world so that chunk
         // generation is deterministic and seamlessly continuous across sessions.
-        let chunk_loader = ChunkLoader::new_with_version(seed, generator_version);
+        let chunk_loader = ChunkLoader::with_worker_count_and_version_and_config(
+            minerust::get_chunk_worker_count(),
+            seed,
+            generator_version,
+            generation,
+        );
 
         // `MeshLoader` converts raw chunk block data into GPU vertex/index
         // buffers.  It runs on a pool of worker threads whose count is chosen
@@ -1615,12 +1643,14 @@ impl State {
                     },
                 ],
             });
+        // Nearest keeps the 1:1 scene blit sharp; bloom offsets still read
+        // adjacent texels explicitly in the shader.
         let composite_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Composite Sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         });
         let composite_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1915,6 +1945,7 @@ impl State {
             gi,
             player_model_pipeline,
             water_pipeline,
+            glass_pipeline,
             outline_pipeline,
             sun_pipeline,
             sky_pipeline,

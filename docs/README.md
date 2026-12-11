@@ -6,9 +6,8 @@ This project includes comprehensive documentation across multiple files. Here's 
 
 ## Current implementation snapshot
 
-- The renderer stores detailed near and merged far terrain geometry; GPU culling selects
-  far geometry from 160 blocks. The generated 2×2×2 terrain mesh is stored but not drawn
-  until subchunk LOD boundaries are stitched.
+- The renderer stores detailed near, merged far, and 2×2×2 LOD terrain geometry; GPU
+  culling selects far geometry from 160 blocks and the LOD mesh from 320 blocks.
 - Multiplayer currently supports TCP only. The dedicated server is an early relay/state
   foundation, not a fully authoritative world simulation.
 - `src/utils/` contains settings/GPU-memory prototypes, but its module root is empty, so

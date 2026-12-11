@@ -370,8 +370,10 @@ pub struct State {
     pub gi: super::gi::Gi,
     /// Legacy vertex-input pipeline used only by dynamic player models.
     pub player_model_pipeline: wgpu::RenderPipeline,
-    /// Transparent water render pipeline (blended over opaque geometry).
+    /// Water-only translucent pipeline (writes depth; glass is discarded).
     pub water_pipeline: wgpu::RenderPipeline,
+    /// Glass-only translucent pipeline (read-only depth, drawn after water).
+    pub glass_pipeline: wgpu::RenderPipeline,
     /// 3-D block outline overlay pipeline.
     pub outline_pipeline: wgpu::RenderPipeline,
     /// Sun disc render pipeline.

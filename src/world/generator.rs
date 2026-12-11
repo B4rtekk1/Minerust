@@ -7,21 +7,23 @@
 //! 1. **Shape**: domain-warped *continentalness* sets land vs. ocean and the
 //!    base elevation; *erosion* decides whether land is flat or rugged; a
 //!    ridged field raises mountain ranges where erosion is low. Detail noise
-//!    adds hills, and hot, dry uplands are gently terraced into plateaus.
+//!    adds hills; hot, dry uplands are terraced into mesas; canyons cut
+//!    through them, and dunes ripple across the surrounding desert.
 //! 2. **Water**: a warped river field carves valleys and channels down to the
 //!    sea, lowland lakes and swamp pools are pressed below sea level, and
-//!    small islands rise out of the open ocean.
+//!    small islands and archipelagos rise out of the open ocean.
 //! 3. **Climate**: temperature (cooled with altitude) and humidity pick the
 //!    biome and a smooth vegetation tint (see [`crate::core::biome`]).
-//! 4. **Blocks**: surface rules by biome, slope and depth (terracotta bands
-//!    in badlands, sandstone under deserts, deepslate deep down); caves from
+//! 4. **Blocks**: surface rules by biome, slope and depth (red or pale painted
+//!    terracotta bands in badlands, white layered blossom cliffs, sandstone
+//!    under deserts, deepslate deep down); caves from
 //!    winding "worm" tunnels that open onto hillsides, noodle tunnels,
 //!    ravines, deep pillared caverns and flooded underground lakes.
 //! 5. **Underground**: ore veins, amethyst geodes and cave biomes — lush
 //!    (moss, hanging foliage), dripstone (stalactites and stalagmites) and
 //!    volcanic (magma floors), with glowing cave blocks and tuff deposits.
-//! 6. **Features**: trees, huge mushrooms, cacti, boulders, logs and ice
-//!    spikes. Features are
+//! 6. **Features**: trees, huge mushrooms, cacti, boulders, logs, hoodoos and
+//!    ice spikes. Features are
 //!    anchored on a global jittered grid and evaluated for every anchor within
 //!    reach of the chunk, so trees that straddle a chunk border are generated
 //!    identically from both sides instead of being cut off.
@@ -32,6 +34,7 @@ use crate::constants::*;
 use crate::core::biome::{Biome, climate_tint};
 use crate::core::block::BlockType;
 use crate::core::chunk::Chunk;
+use crate::world::generation::{ColumnSample, GenerationConfig, TerrainPipeline, WorldPreset};
 
 /// Columns sampled around a chunk so slopes at its edge use real neighbours.
 const BORDER: i32 = 1;
@@ -62,6 +65,10 @@ const ORE_VEINS: [(BlockType, u32, i32, i32, u32, u32); 5] = [
 ];
 /// Horizontal lattice points of the cave field across one chunk.
 const CAVE_XZ: usize = (CHUNK_SIZE / CAVE_CELL_SIZE + 1) as usize;
+/// Side of the global grid that can hold one volcano per cell.
+const VOLCANO_CELL: i32 = 512;
+/// Largest volcano footprint, used to bound which cells a column checks.
+const VOLCANO_MAX_RADIUS: f32 = 104.0;
 
 /// Selects the deterministic terrain-shaping rules used for a world.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -70,8 +77,14 @@ pub enum GeneratorVersion {
     /// Original terrain shape, used by saves created before generator versioning.
     Legacy = 1,
     /// Rounded, multi-scale mountains with rivers faded at high elevation.
-    #[default]
     Current = 2,
+    /// Dramatic scenery: sharp snow-capped ranges, volcanoes with lava
+    /// craters, taller stratified mesas with hoodoo spires and lake islets.
+    #[default]
+    Vista = 3,
+    /// Configurable modular pipeline driven by a
+    /// [`GenerationConfig`](crate::world::generation::GenerationConfig).
+    Atlas = 4,
 }
 
 impl GeneratorVersion {
@@ -79,6 +92,8 @@ impl GeneratorVersion {
         match version {
             1 => Some(Self::Legacy),
             2 => Some(Self::Current),
+            3 => Some(Self::Vista),
+            4 => Some(Self::Atlas),
             _ => None,
         }
     }
@@ -124,36 +139,6 @@ const CONTINENT_CURVE: [(f32, f32); 11] = [
     (1.00, 100.0),
 ];
 
-/// Everything the generator knows about one block column before blocks are
-/// written.
-#[derive(Clone, Copy, Debug)]
-struct ColumnSample {
-    /// Terrain surface height (highest terrain block), unclamped.
-    height: f32,
-    continental: f32,
-    mountain: f32,
-    /// River channel strength (1 = river bed).
-    river: f32,
-    /// Lake strength (1 = lake bed).
-    lake: f32,
-    /// Island strength in open ocean.
-    island: f32,
-    swamp: f32,
-    /// Badlands strength (hot, dry mesa country).
-    badlands: f32,
-    /// Low-frequency field that picks biome variants (birch forest,
-    /// old-growth taiga, cherry groves...).
-    variant: f32,
-    temperature: f32,
-    humidity: f32,
-}
-
-impl ColumnSample {
-    fn surface(&self) -> i32 {
-        (self.height.round() as i32).clamp(4, WORLD_HEIGHT - 24)
-    }
-}
-
 /// A fully classified column: shape, slope and biome.
 #[derive(Clone, Copy, Debug)]
 struct Column {
@@ -191,6 +176,8 @@ enum Feature {
     Boulder,
     FallenLog,
     IceSpike,
+    /// Weathered terracotta pillar with a harder cap, typical of badlands.
+    Hoodoo,
     MossyBoulder,
     HugeRedMushroom,
     HugeBrownMushroom,
@@ -207,14 +194,34 @@ enum Place {
     Rock,
 }
 
+/// One volcano anchored on the global [`VOLCANO_CELL`] grid.
+#[derive(Clone, Copy, Debug)]
+struct Volcano {
+    x: f32,
+    z: f32,
+    /// Footprint radius; the cone reaches zero height at its rim.
+    radius: f32,
+    /// Cone height above the surrounding terrain.
+    height: f32,
+    /// Radius of the lava bowl.
+    crater_radius: f32,
+    /// How far the bowl sinks below the summit.
+    crater_depth: f32,
+    /// Raised rim around the crater.
+    rim: f32,
+}
+
 pub struct ChunkGenerator {
     warp_x: FastNoiseLite,
     warp_z: FastNoiseLite,
     continents: FastNoiseLite,
     erosion: FastNoiseLite,
     ridges: FastNoiseLite,
+    crags: FastNoiseLite,
     peaks: FastNoiseLite,
     hills: FastNoiseLite,
+    canyons: FastNoiseLite,
+    dunes: FastNoiseLite,
     river: FastNoiseLite,
     river_width: FastNoiseLite,
     lakes: FastNoiseLite,
@@ -237,29 +244,69 @@ pub struct ChunkGenerator {
     pillars: FastNoiseLite,
     pub seed: u32,
     pub version: GeneratorVersion,
+    /// Preset parameters used by the modular pipeline. Legacy/Current/Vista
+    /// ignore this, but it is still preserved so a save can round-trip.
+    pub generation: GenerationConfig,
+    /// Advanced pipeline, built only for [`GeneratorVersion::Atlas`].
+    atlas: Option<TerrainPipeline>,
 }
 
 impl Clone for ChunkGenerator {
     fn clone(&self) -> Self {
-        Self::new_with_version(self.seed, self.version)
+        Self::build(self.seed, self.version, self.generation)
     }
 }
 
 impl ChunkGenerator {
     pub fn new(seed: u32) -> Self {
-        Self::new_with_version(seed, GeneratorVersion::Current)
+        Self::new_with_version(seed, GeneratorVersion::default())
+    }
+
+    /// Builds a generator from an explicit preset configuration.
+    ///
+    /// The resulting world uses [`GeneratorVersion::Atlas`] so that saving and
+    /// loading restores the same pipeline.
+    pub fn with_config(seed: u32, config: GenerationConfig) -> Self {
+        Self::build(seed, GeneratorVersion::Atlas, config)
+    }
+
+    /// Builds a generator for a preset and quality level.
+    pub fn with_preset(
+        seed: u32,
+        preset: WorldPreset,
+        quality: crate::world::generation::QualityLevel,
+    ) -> Self {
+        Self::with_config(seed, GenerationConfig::for_preset(preset, quality))
     }
 
     pub fn new_with_version(seed: u32, version: GeneratorVersion) -> Self {
+        Self::build(seed, version, GenerationConfig::default())
+    }
+
+    /// Builds a generator with an explicit version and preset configuration.
+    pub fn with_version_and_config(
+        seed: u32,
+        version: GeneratorVersion,
+        generation: GenerationConfig,
+    ) -> Self {
+        Self::build(seed, version, generation)
+    }
+
+    fn build(seed: u32, version: GeneratorVersion, generation: GenerationConfig) -> Self {
         let s = |i: u32| seed.wrapping_mul(0x9e37_79b9).wrapping_add(i.wrapping_mul(0x85eb_ca6b));
+        let atlas = (version == GeneratorVersion::Atlas)
+            .then(|| TerrainPipeline::new(seed, generation));
         ChunkGenerator {
             warp_x: fbm(s(1), 0.0026, 3),
             warp_z: fbm(s(2), 0.0026, 3),
             continents: fbm(s(3), 0.00085, 5),
             erosion: fbm(s(4), 0.0019, 4),
             ridges: ridged(s(5), 0.0029, 4),
+            crags: ridged(s(31), 0.017, 3),
             peaks: fbm(s(6), 0.006, 3),
             hills: fbm(s(7), 0.011, 4),
+            canyons: fbm(s(32), 0.0038, 3),
+            dunes: ridged(s(33), 0.026, 2),
             river: fbm(s(8), 0.0016, 2),
             river_width: simplex(s(9), 0.004),
             lakes: fbm(s(10), 0.0042, 2),
@@ -282,12 +329,87 @@ impl ChunkGenerator {
             pillars: simplex(s(30), 0.085),
             seed,
             version,
+            generation,
+            atlas,
         }
     }
 
     // ── Column fields ──────────────────────────────────────────────────── //
 
+    /// Volcano anchored in cell `(cell_x, cell_z)`, if this cell has one.
+    /// Purely hash-driven: neighbouring chunks agree without sampling the
+    /// world, which keeps the column function a pure `(seed, x, z)` map.
+    fn volcano_params(&self, cell_x: i32, cell_z: i32) -> Option<Volcano> {
+        let mut rng = Rng(self.hash2(cell_x, cell_z, 0x701c) as u64 | 1);
+        // Roughly one volcano every four cells (cells are 512 blocks wide).
+        if rng.below(4) != 0 {
+            return None;
+        }
+        let cell = VOLCANO_CELL as f32;
+        Some(Volcano {
+            x: cell_x as f32 * cell + rng.unit() * cell,
+            z: cell_z as f32 * cell + rng.unit() * cell,
+            radius: 56.0 + rng.unit() * 44.0,
+            height: 38.0 + rng.unit() * 46.0,
+            crater_radius: 10.0 + rng.unit() * 10.0,
+            crater_depth: 10.0 + rng.unit() * 11.0,
+            rim: 2.5 + rng.unit() * 4.0,
+        })
+    }
+
+    /// `(height_added, volcanic_strength, crater_strength)` at world `(x, z)`.
+    fn volcano_at(&self, x: f32, z: f32) -> (f32, f32, f32) {
+        let (mut add, mut volcanic, mut crater) = (0.0f32, 0.0f32, 0.0f32);
+        let cell_x = (x.floor() as i32).div_euclid(VOLCANO_CELL);
+        let cell_z = (z.floor() as i32).div_euclid(VOLCANO_CELL);
+        for ox in -1..=1 {
+            for oz in -1..=1 {
+                let origin_x = (cell_x + ox) as f32 * VOLCANO_CELL as f32;
+                let origin_z = (cell_z + oz) as f32 * VOLCANO_CELL as f32;
+                // Bounding-box reject before building the per-cell RNG.
+                if x < origin_x - VOLCANO_MAX_RADIUS
+                    || x > origin_x + VOLCANO_CELL as f32 + VOLCANO_MAX_RADIUS
+                    || z < origin_z - VOLCANO_MAX_RADIUS
+                    || z > origin_z + VOLCANO_CELL as f32 + VOLCANO_MAX_RADIUS
+                {
+                    continue;
+                }
+                let Some(v) = self.volcano_params(cell_x + ox, cell_z + oz) else {
+                    continue;
+                };
+                let (dx, dz) = (x - v.x, z - v.z);
+                if dx.abs() > v.radius || dz.abs() > v.radius {
+                    continue;
+                }
+                let distance = (dx * dx + dz * dz).sqrt();
+                if distance >= v.radius {
+                    continue;
+                }
+                // Concave flanks plus a few radial gullies keep the cone from
+                // looking like a perfect mathematical cone.
+                let t = 1.0 - distance / v.radius;
+                let gullies = self.hills.get_noise_2d(x * 1.7, z * 1.7) * 5.0 * t;
+                let lip =
+                    smoothstep(v.crater_radius * 2.6, v.crater_radius * 1.05, distance) * v.rim;
+                let mut cone = v.height * t.powf(1.65) + gullies + lip;
+                let mut bowl = 0.0;
+                if distance < v.crater_radius {
+                    let q = 1.0 - (distance / v.crater_radius).powi(2);
+                    cone -= v.crater_depth * q;
+                    bowl = q;
+                }
+                add = add.max(cone);
+                volcanic = volcanic.max(smoothstep(v.radius, v.radius * 0.75, distance));
+                crater = crater.max(bowl);
+            }
+        }
+        (add, volcanic, crater)
+    }
+
     fn sample_column(&self, x: i32, z: i32) -> ColumnSample {
+        if let Some(atlas) = &self.atlas {
+            return atlas.sample(x, z);
+        }
         let (fx, fz) = (x as f32, z as f32);
         let sea = SEA_LEVEL as f32;
         // Domain warping gives coastlines and ranges organic, curling
@@ -319,6 +441,19 @@ impl ChunkGenerator {
                     * (ridge.powf(1.05) * 0.75 + broad_peaks * 0.17 + peak_jitter * 0.08)
                     * 104.0
             }
+            GeneratorVersion::Vista | GeneratorVersion::Atlas => {
+                // Sharper crests, a little more relief and high-frequency
+                // crags concentrated on the ridge lines: snowy alpine peaks
+                // above rocky, forested lower slopes.
+                let broad_peaks = self.peaks.get_noise_2d(fx * 0.46, fz * 0.46) * 0.5 + 0.5;
+                let crags = self.crags.get_noise_2d(fx, fz).clamp(-1.0, 1.0) * 0.5 + 0.5;
+                mountain
+                    * (ridge.powf(1.55) * 0.66
+                        + broad_peaks * 0.16
+                        + peak_jitter * 0.07
+                        + crags * 0.11 * smoothstep(0.18, 0.55, ridge))
+                    * 132.0
+            }
         };
 
         // Rolling hills on land, flatter where erosion is high.
@@ -336,13 +471,35 @@ impl ChunkGenerator {
         // Badlands: the hottest, driest land rises into flat-topped mesas
         // that are terraced below.
         let variant = self.variant.get_noise_2d(fx, fz);
-        let badlands = smoothstep(0.3, 0.5, temperature_raw)
-            * smoothstep(-0.12, -0.4, humidity)
-            * smoothstep(-0.05, 0.25, variant)
-            * smoothstep(0.0, 0.2, continental);
+        let badlands = if self.version == GeneratorVersion::Vista {
+            // Vista opens the dry-hot belt a little wider, so red mesa
+            // country shows up as a signature landscape rather than a rare
+            // curiosity.
+            smoothstep(0.24, 0.46, temperature_raw)
+                * smoothstep(-0.08, -0.36, humidity)
+                * smoothstep(-0.18, 0.2, variant)
+        } else {
+            smoothstep(0.3, 0.5, temperature_raw)
+                * smoothstep(-0.12, -0.4, humidity)
+                * smoothstep(-0.05, 0.25, variant)
+        } * smoothstep(0.0, 0.2, continental);
         if badlands > 0.0 {
-            let mesa = smoothstep(-0.15, 0.35, self.plateaus.get_noise_2d(fx * 1.9 + 300.0, fz * 1.9));
-            height += badlands * mesa * 26.0;
+            let mesa = smoothstep(
+                -0.15,
+                0.35,
+                self.plateaus.get_noise_2d(fx * 1.9 + 300.0, fz * 1.9),
+            );
+            let butte = smoothstep(
+                0.52,
+                0.8,
+                self.plateaus.get_noise_2d(fx * 4.3 + 1300.0, fz * 4.3 - 700.0),
+            );
+            height += match self.version {
+                GeneratorVersion::Vista | GeneratorVersion::Atlas => {
+                    badlands * (mesa * 44.0 + butte * 22.0)
+                }
+                _ => badlands * mesa * 26.0,
+            };
         }
 
         // Terraced plateaus in hot, dry uplands.
@@ -352,18 +509,57 @@ impl ChunkGenerator {
         .max(badlands)
             * smoothstep(sea + 6.0, sea + 16.0, height);
         if terrace > 0.0 {
-            let step = 7.0;
+            let (step, edge) = match self.version {
+                GeneratorVersion::Vista | GeneratorVersion::Atlas => (6.0, (0.58, 0.9)),
+                _ => (7.0, (0.55, 0.85)),
+            };
             let level = (height / step).floor();
             let frac = height / step - level;
-            let stepped = (level + smoothstep(0.55, 0.85, frac)) * step;
+            let stepped = (level + smoothstep(edge.0, edge.1, frac)) * step;
             height = lerp(height, stepped, terrace);
+        }
+
+        if self.version == GeneratorVersion::Vista {
+            // Canyons: narrow zero-crossings of a low-frequency field cut
+            // deep, winding gorges through the mesa country. The floor is
+            // clamped above the sea so the canyons stay dry.
+            if badlands > 0.45 {
+                let channel = self.canyons.get_noise_2d(fx, fz).abs();
+                let canyon = 1.0 - smoothstep(0.012, 0.05, channel);
+                if canyon > 0.0 {
+                    let floor = (height - 28.0).max(sea + 2.0);
+                    height = lerp(height, floor, badlands * canyon);
+                }
+            }
+
+            // Wind-blown dunes: broad, smooth sand ridges in the hottest,
+            // driest lowlands (outside the striated mesa country).
+            let desert = smoothstep(0.38, 0.6, temperature_raw)
+                * smoothstep(-0.18, -0.48, humidity)
+                * smoothstep(0.02, 0.18, continental)
+                * (1.0 - badlands);
+            if desert > 0.0 {
+                let dune = self.dunes.get_noise_2d(fx, fz) * 0.5 + 0.5;
+                height += desert * dune.powf(1.6) * 7.0;
+            }
         }
 
         // Islands in the open ocean.
         // Islands cluster into archipelagos instead of dotting every ocean.
-        let archipelago = smoothstep(0.05, 0.35, self.plateaus.get_noise_2d(fx * 0.18 + 900.0, fz * 0.18));
-        let island = smoothstep(0.45, 0.78, self.islands.get_noise_2d(fx, fz))
-            * smoothstep(-0.16, -0.36, continental)
+        let (arch_lo, arch_hi, isle_lo, isle_hi, coast_lo, coast_hi) =
+            if self.version == GeneratorVersion::Vista {
+                // Vista scatters more small islands and archipelagos.
+                (-0.02, 0.32, 0.40, 0.72, -0.12, -0.34)
+            } else {
+                (0.05, 0.35, 0.45, 0.78, -0.16, -0.36)
+            };
+        let archipelago = smoothstep(
+            arch_lo,
+            arch_hi,
+            self.plateaus.get_noise_2d(fx * 0.18 + 900.0, fz * 0.18),
+        );
+        let island = smoothstep(isle_lo, isle_hi, self.islands.get_noise_2d(fx, fz))
+            * smoothstep(coast_lo, coast_hi, continental)
             * archipelago;
         if island > 0.0 {
             let target = sea + 3.0 + island * 7.0 + hills.abs() * 0.4;
@@ -381,7 +577,7 @@ impl ChunkGenerator {
         let on_land = smoothstep(-0.05, 0.08, continental);
         let river_elevation_fade = match self.version {
             GeneratorVersion::Legacy => 1.0,
-            GeneratorVersion::Current => {
+            GeneratorVersion::Current | GeneratorVersion::Vista | GeneratorVersion::Atlas => {
                 let high_elevation = smoothstep(sea + 26.0, sea + 72.0, height);
                 let mountain_factor = smoothstep(0.12, 0.45, mountain);
                 1.0 - high_elevation * mountain_factor
@@ -407,6 +603,18 @@ impl ChunkGenerator {
             * (1.0 - mountain);
         if lake > 0.0 {
             height = lerp(height, sea - 2.0 - 4.0 * lake, lake);
+            if self.version == GeneratorVersion::Vista {
+                // Small wooded islets break up the largest lakes.
+                let islet = smoothstep(
+                    0.47,
+                    0.68,
+                    self.islands.get_noise_2d(fx * 1.45 + 800.0, fz * 1.45 - 600.0),
+                );
+                if islet > 0.0 {
+                    let target = sea + 1.2 + islet * 4.5;
+                    height = lerp(height, target, islet * lake * 0.9);
+                }
+            }
         }
 
         // Swamps: warm, wet lowlands flattened to around sea level so
@@ -421,6 +629,22 @@ impl ChunkGenerator {
             height = lerp(height, target, swamp * 0.85);
         }
 
+        // Volcanoes rise after water shaping, so their cones override rivers
+        // and lakes instead of being carved by them.
+        let (mut volcanic, mut crater) = (0.0f32, 0.0f32);
+        if self.version == GeneratorVersion::Vista {
+            let (add, strength, bowl) = self.volcano_at(fx, fz);
+            if strength > 0.0 {
+                height += add;
+                volcanic = strength;
+                crater = bowl;
+                // Keep the lava bowl above sea level, so it never floods.
+                if bowl > 0.0 {
+                    height = height.max(sea + 2.0 + bowl * 2.0);
+                }
+            }
+        }
+
         // Air cools with altitude: high ground turns alpine and snowy.
         let temperature = (temperature_raw - (height - 82.0).max(0.0) / 95.0).clamp(-1.0, 1.0);
 
@@ -433,6 +657,8 @@ impl ChunkGenerator {
             island,
             swamp,
             badlands,
+            volcanic,
+            crater,
             variant,
             temperature,
             humidity,
@@ -440,7 +666,21 @@ impl ChunkGenerator {
     }
 
     fn snow_line(&self, temperature: f32, x: i32, z: i32) -> f32 {
-        152.0 + temperature * 30.0 + self.peaks.get_noise_2d(x as f32 * 2.0, z as f32 * 2.0) * 7.0
+        if self.version == GeneratorVersion::Atlas {
+            let base = self.generation.snow_line;
+            return base
+                + temperature * 26.0
+                + self.peaks.get_noise_2d(x as f32 * 2.0, z as f32 * 2.0) * 15.0;
+        }
+        // Vista keeps more bare, rocky slopes below the summits: snow starts
+        // higher and the cap edge wanders with the peak noise.
+        let (base, swing, roughness) = if self.version == GeneratorVersion::Vista {
+            (180.0, 24.0, 18.0)
+        } else {
+            (152.0, 30.0, 7.0)
+        };
+        base + temperature * swing
+            + self.peaks.get_noise_2d(x as f32 * 2.0, z as f32 * 2.0) * roughness
     }
 
     fn classify(&self, x: i32, z: i32, s: &ColumnSample, surface: i32, slope: i32) -> Biome {
@@ -462,10 +702,13 @@ impl ChunkGenerator {
         }
         if s.island > 0.3 && surface <= sea + 12 {
             // Some archipelagos are fungal: mushroom fields.
-            let fungal = self.variant.get_noise_2d(x as f32 * 0.5 + 7000.0, z as f32 * 0.5) > 0.22;
+            let island_variant = self.variant.get_noise_2d(x as f32 * 0.5 + 7000.0, z as f32 * 0.5);
             return if surface <= sea + 1 {
                 Biome::Beach
-            } else if fungal {
+            } else if island_variant > 0.34 {
+                // Some islets erupt in pink blossom.
+                Biome::CherryGrove
+            } else if island_variant > 0.22 {
                 Biome::MushroomFields
             } else {
                 Biome::Island
@@ -473,6 +716,13 @@ impl ChunkGenerator {
         }
         if surface <= sea + 2 && s.continental < 0.14 && s.river < 0.3 && s.lake < 0.2 {
             return if slope >= 3 { Biome::StonyShore } else { Biome::Beach };
+        }
+        // Sandy shores around inland lakes (and their small islets).
+        if surface <= sea + 2 && s.lake > 0.08 {
+            return Biome::Beach;
+        }
+        if s.volcanic > 0.18 {
+            return Biome::Volcanic;
         }
         if surface as f32 > self.snow_line(s.temperature, x, z) {
             return Biome::SnowyPeaks;
@@ -483,7 +733,14 @@ impl ChunkGenerator {
         let (t, h, v) = (s.temperature, s.humidity, s.variant);
         if s.swamp > 0.45 {
             Biome::Swamp
-        } else if s.badlands > 0.35 && t > 0.3 {
+        } else if s.badlands > 0.35
+            && (t > 0.3
+                || (matches!(self.version, GeneratorVersion::Vista | GeneratorVersion::Atlas)
+                    && s.badlands > 0.55))
+        {
+            // Vista keeps the raised mesa tops bare terracotta even though
+            // altitude has cooled them; only the lower desert around them
+            // turns to grass.
             Biome::Badlands
         } else if t < -0.55 {
             Biome::Tundra
@@ -507,7 +764,7 @@ impl ChunkGenerator {
             } else {
                 Biome::Forest
             }
-        } else if surface > 78 && v < -0.28 && t > -0.1 && t < 0.35 {
+        } else if surface > 68 && v < -0.16 && t > -0.18 && t < 0.42 && h > -0.22 {
             Biome::CherryGrove
         } else if surface > 84 && h > -0.25 {
             Biome::Meadow
@@ -569,7 +826,7 @@ impl ChunkGenerator {
                         | Biome::Taiga
                 )
             } else {
-                !col.biome.is_water()
+                !col.biome.is_water() && col.biome != Biome::Volcanic
             };
             col.surface > SEA_LEVEL + 1
                 && col.slope <= 1
@@ -641,13 +898,37 @@ impl ChunkGenerator {
         let base_z = cz * CHUNK_SIZE;
 
         // Pass 1: column samples for the chunk and a one-column border.
-        let samples: Vec<ColumnSample> = (0..GRID * GRID)
+        let raw_samples: Vec<ColumnSample> = (0..GRID * GRID)
             .map(|i| {
                 let gx = (i / GRID) as i32 - BORDER;
                 let gz = (i % GRID) as i32 - BORDER;
-                self.sample_column(base_x + gx, base_z + gz)
+                if let Some(atlas) = &self.atlas {
+                    atlas.sample_raw(base_x + gx, base_z + gz)
+                } else {
+                    self.sample_column(base_x + gx, base_z + gz)
+                }
             })
             .collect();
+        let raw_at = |lx: i32, lz: i32| &raw_samples[((lx + BORDER) as usize) * GRID + (lz + BORDER) as usize];
+        let samples: Vec<ColumnSample> = if let Some(atlas) = &self.atlas {
+            raw_samples.iter().enumerate().map(|(i, &raw)| {
+                let gx = (i / GRID) as i32 - BORDER;
+                let gz = (i % GRID) as i32 - BORDER;
+                let neighbours = crate::world::generation::erosion::NEIGHBOURS.map(|(dx, dz, _)| {
+                    let (nx, nz) = (gx + dx, gz + dz);
+                    if (-BORDER..CHUNK_SIZE + BORDER).contains(&nx)
+                        && (-BORDER..CHUNK_SIZE + BORDER).contains(&nz)
+                    {
+                        raw_at(nx, nz).height
+                    } else {
+                        atlas.sample_raw(base_x + nx, base_z + nz).height
+                    }
+                });
+                atlas.sample_with_raw_neighbours(raw, base_x + gx, base_z + gz, neighbours)
+            }).collect()
+        } else {
+            raw_samples
+        };
         let sample_at =
             |lx: i32, lz: i32| &samples[((lx + BORDER) as usize) * GRID + (lz + BORDER) as usize];
         let columns: Vec<Column> = (0..(CHUNK_SIZE * CHUNK_SIZE))
@@ -823,10 +1104,54 @@ impl ChunkGenerator {
             Biome::Badlands => {
                 if depth > 30 + (patch * 6.0) as i32 {
                     BlockType::Stone
-                } else if underwater || (depth <= 1 && col.slope < 3) {
+                } else if underwater {
                     BlockType::RedSand
+                } else if depth <= 1 && col.slope < 3 {
+                    // Flat tops are sandy; painted-desert mesas are paler
+                    // and carry scattered grass on their broad summits.
+                    if col.sample.variant > 0.08 {
+                        if depth == 0 && patch > 0.34 {
+                            BlockType::Grass
+                        } else {
+                            BlockType::Sand
+                        }
+                    } else {
+                        BlockType::RedSand
+                    }
+                } else if col.sample.variant > 0.08 {
+                    // Pale, painted-desert layers: white and sand bands
+                    // alternate with terracotta for pink-looking cliffs.
+                    painted_band(y, patch)
                 } else {
                     badlands_band(y, patch)
+                }
+            }
+            Biome::CherryGrove => {
+                // Blossom plateaus are often ringed by pale, layered cliffs,
+                // echoing the white canyon walls they sit on.
+                if steep && depth <= 16 {
+                    blossom_band(y, patch)
+                } else if depth > filler_depth {
+                    BlockType::Stone
+                } else if depth > 0 {
+                    BlockType::Dirt
+                } else {
+                    BlockType::Grass
+                }
+            }
+            Biome::Volcanic => {
+                // The crater floor is a lava lake a few blocks deep; below it
+                // dark basalt, tuff and obsidian form the cone's strata.
+                if col.sample.crater > 0.15 && depth <= 1 + (col.sample.crater * 3.0) as i32 {
+                    BlockType::Magma
+                } else if depth > 26 {
+                    BlockType::Stone
+                } else {
+                    match (y + (patch * 2.0) as i32).rem_euclid(11) {
+                        0 | 5 => BlockType::Obsidian,
+                        2 | 7 | 9 => BlockType::Basalt,
+                        _ => BlockType::Tuff,
+                    }
                 }
             }
             Biome::StonyShore => {
@@ -1453,8 +1778,9 @@ impl ChunkGenerator {
             }
             Biome::Tundra if roll < 0.012 => Some(Feature::IceSpike),
             Biome::Tundra if roll > 0.99 => Some(Feature::Boulder),
-            Biome::Badlands if roll < 0.05 => Some(Feature::DeadBush),
-            Biome::Badlands if roll < 0.08 => Some(Feature::Cactus),
+            Biome::Badlands if roll < 0.02 => Some(Feature::Hoodoo),
+            Biome::Badlands if roll < 0.06 => Some(Feature::DeadBush),
+            Biome::Badlands if roll < 0.09 => Some(Feature::Cactus),
             Biome::OldGrowthTaiga if roll < 0.035 => Some(Feature::FallenLog),
             Biome::OldGrowthTaiga if roll > 0.955 => Some(Feature::MossyBoulder),
             Biome::BirchForest if roll < 0.02 => Some(Feature::FallenLog),
@@ -1599,6 +1925,35 @@ impl ChunkGenerator {
                         }
                     }
                 }
+            }
+            Feature::Hoodoo => {
+                // A slender, banded pillar: broad foot, narrow shaft and a
+                // slightly wider, harder cap that resists erosion.
+                let height = 6 + (h % 11) as i32;
+                let base_radius = ((h >> 4) % 2) as i32;
+                for dy in 0..height {
+                    let radius = if dy < 2 || dy + 2 >= height {
+                        base_radius
+                    } else {
+                        0
+                    };
+                    let band = badlands_band(y + dy, 0.0);
+                    for dx in -radius..=radius {
+                        for dz in -radius..=radius {
+                            if dx != 0 && dz != 0 {
+                                continue;
+                            }
+                            w.put(x + dx, y + dy, z + dz, band, Place::Rock);
+                        }
+                    }
+                }
+                w.put(
+                    x,
+                    y + height,
+                    z,
+                    BlockType::WhiteTerracotta,
+                    Place::Rock,
+                );
             }
         }
     }
@@ -1927,6 +2282,29 @@ fn badlands_band(y: i32, patch: f32) -> BlockType {
         5 | 14 => BlockType::WhiteTerracotta,
         11 => BlockType::Sandstone,
         _ => BlockType::Terracotta,
+    }
+}
+
+/// Near-white layered rock beneath blossom plateaus, with a few warm seams.
+fn blossom_band(y: i32, patch: f32) -> BlockType {
+    match (y + (patch * 3.0) as i32).rem_euclid(16) {
+        0 | 1 | 2 | 3 => BlockType::WhiteTerracotta,
+        5 | 13 => BlockType::Sandstone,
+        8 => BlockType::Calcite,
+        11 => BlockType::Stone,
+        _ => BlockType::WhiteTerracotta,
+    }
+}
+
+/// Pale, pink-and-cream series of the painted desert: mostly white and
+/// sandstone with occasional red or calcite seams.
+fn painted_band(y: i32, patch: f32) -> BlockType {
+    match (y + (patch * 4.0) as i32).rem_euclid(22) {
+        0 | 1 | 2 | 3 => BlockType::Terracotta,
+        5 | 13 | 21 => BlockType::Sandstone,
+        8 | 9 | 17 | 18 => BlockType::RedTerracotta,
+        11 | 19 => BlockType::Calcite,
+        _ => BlockType::WhiteTerracotta,
     }
 }
 
@@ -2298,6 +2676,126 @@ mod tests {
             }
         }
         assert!(found, "expected an emissive block in the generated caves");
+    }
+
+    #[test]
+    fn vista_mountains_are_taller_than_current_ones() {
+        let mut taller = 0u32;
+        let mut current_high = 0u32;
+        let mut vista_high = 0u32;
+        for seed in [42, 2026, 12345] {
+            let current = ChunkGenerator::new_with_version(seed, GeneratorVersion::Current);
+            let vista = ChunkGenerator::new_with_version(seed, GeneratorVersion::Vista);
+            for index in 0..8192i32 {
+                let x = (current.hash2(index, index * 13, 0x31) % 8192) as i32 - 4096;
+                let z = (current.hash2(index * 7, index, 0x73) % 8192) as i32 - 4096;
+                let old = current.get_terrain_height_pub(x, z);
+                let new = vista.get_terrain_height_pub(x, z);
+                taller += u32::from(new > old);
+                current_high += u32::from(old > SEA_LEVEL + 60);
+                vista_high += u32::from(new > SEA_LEVEL + 60);
+            }
+        }
+        assert!(taller > 4000, "vista did not raise enough mountain columns: {taller}");
+        assert!(
+            vista_high > current_high,
+            "vista has no more high ground ({vista_high} vs {current_high})"
+        );
+    }
+
+    #[test]
+    fn vista_volcanoes_have_lava_craters() {
+        let generator = ChunkGenerator::new(2026);
+        let volcano = (-8..8)
+            .flat_map(|cx| (-8..8).map(move |cz| (cx, cz)))
+            .find_map(|(cx, cz)| generator.volcano_params(cx, cz))
+            .expect("seed 2026 has no volcano near the origin");
+        let (x, z) = (volcano.x as i32, volcano.z as i32);
+        assert_eq!(generator.get_biome(x, z), Biome::Volcanic);
+        assert!(generator.get_terrain_height_pub(x, z) > SEA_LEVEL + 2);
+
+        let chunk = generator.generate_chunk(x.div_euclid(CHUNK_SIZE), z.div_euclid(CHUNK_SIZE));
+        let (mut magma, mut volcanic_rock) = (0u32, 0u32);
+        for dx in -8i32..=8 {
+            for dz in -8i32..=8 {
+                let (wx, wz) = (x + dx, z + dz);
+                let (lx, lz) = (wx.rem_euclid(CHUNK_SIZE), wz.rem_euclid(CHUNK_SIZE));
+                let surface = generator.get_terrain_height_pub(wx, wz);
+                for y in (surface - 4).max(1)..=surface {
+                    match chunk.get_block(lx, y, lz) {
+                        BlockType::Magma => magma += 1,
+                        BlockType::Basalt | BlockType::Tuff | BlockType::Obsidian => {
+                            volcanic_rock += 1
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(magma > 0, "volcano crater at ({x}, {z}) has no magma");
+        assert!(volcanic_rock > 0, "volcano flanks are not volcanic rock");
+    }
+
+    #[test]
+    fn painted_band_alternates_pale_and_red_layers() {
+        let mut pale = 0;
+        let mut red = 0;
+        for y in 0..64 {
+            match painted_band(y, 0.0) {
+                BlockType::WhiteTerracotta | BlockType::Calcite => pale += 1,
+                BlockType::RedTerracotta | BlockType::Terracotta => red += 1,
+                _ => {}
+            }
+        }
+        assert!(pale > 0 && red > 0, "painted bands need both pale and red layers");
+    }
+
+    #[test]
+    fn hoodoo_feature_builds_a_banded_spire() {
+        let generator = ChunkGenerator::new(1);
+        let column = generator.column(0, 0);
+        let mut chunk = Chunk::new(0, 0);
+        let mut writer = FeatureWriter {
+            chunk: &mut chunk,
+            base_x: 0,
+            base_z: 0,
+            log: BlockType::Wood,
+            leaves: BlockType::Leaves,
+        };
+        generator.place_feature(&mut writer, Feature::Hoodoo, 8, 100, 8, &column);
+
+        let mut height = 0;
+        let mut layered = 0;
+        for y in 100..130 {
+            match chunk.get_block(8, y, 8) {
+                BlockType::Terracotta
+                | BlockType::RedTerracotta
+                | BlockType::WhiteTerracotta => {
+                    height += 1;
+                    layered += 1;
+                }
+                BlockType::Sandstone | BlockType::Calcite => height += 1,
+                _ if height > 0 => break,
+                _ => {}
+            }
+        }
+        assert!(height >= 6, "hoodoo is too short: {height}");
+        assert!(layered >= 3, "hoodoo has no banding: {layered}");
+    }
+
+    #[test]
+    fn vista_lakes_contain_islets() {
+        let generator = ChunkGenerator::new(12345);
+        let mut islets = 0;
+        for x in (-2000..2000).step_by(11) {
+            for z in (-2000..2000).step_by(13) {
+                let sample = generator.sample_column(x, z);
+                if sample.lake > 0.3 && sample.surface() > SEA_LEVEL {
+                    islets += 1;
+                }
+            }
+        }
+        assert!(islets > 0, "no lake islets found");
     }
 
     #[test]

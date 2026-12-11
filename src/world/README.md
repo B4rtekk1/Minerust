@@ -81,8 +81,8 @@ Result: Smooth, natural-looking terrain
 ```
 
 #### 2. **Biome Noise**
-Determines which of 11 biomes occupies each block:
-- Plains, Forest, Desert, Mountain, Swamp, Ocean, etc.
+Determines which of 23 biomes occupies each block:
+- Plains, Forest, Desert, Mountains, Snowy Peaks, Volcanic, Ocean, etc.
 
 #### 3. **Cave Noise** (Multiple types)
 - **Cheese Caves**: Large organic caverns
@@ -368,21 +368,33 @@ pub fn generate_structure(chunk: &mut Chunk, structure_type: StructureType) {
 
 ## World Generation Biomes
 
-The engine supports 11 distinct biomes:
+The engine supports 23 distinct biomes:
 
 | Biome | Climate | Height | Vegetation | Features |
 |-------|---------|--------|-----------|----------|
-| Plains | Temperate | Low | Grass, flowers | Flat terrain |
-| Forest | Temperate | Low-Med | Trees, grass | Dense trees |
-| Desert | Hot/Dry | Med | Sand, cactus | Sparse vegetation |
-| Mountain | Cold | High | Sparse veg | Tall peaks, cliffs |
-| Swamp | Wet | Low | Trees, water | Lots of water |
-| Ocean | Aquatic | Underwater | Kelp, corals | Deep water |
-| Jungle | Tropical | Med-High | Dense trees | Tall trees |
+| Plains | Temperate | Low | Grass, flowers | Flat terrain, scattered trees |
+| Meadow | Temperate | High | Grass, flowers | Flat highland, very few trees |
+| Forest | Temperate | Low-Med | Oak/birch | Dense trees |
+| Birch Forest | Temperate | Low-Med | Tall birches | Bright woodland |
+| Cherry Grove | Temperate | High | Cherry trees | Pink blossoms |
+| Old-Growth Taiga | Cold | Low-Med | Giant spruces, podzol | Mossy ancient forest |
 | Taiga | Cold | Low-Med | Spruce, snow | Boreal forest |
-| Tundra | Frigid | Low | Snow, ice | Sparse veg |
-| Badlands | Hot/Dry | High | Terracotta | Colorful cliffs |
-| The Nether | Hellish | N/A | Lava, fungal | Flotsam |
+| Jungle | Hot/Wet | Med-High | Giant jungle trees | Dense canopy |
+| Savanna | Hot/Dry | Med | Flat-topped acacia | Dry grassland |
+| Desert | Hot/Dry | Med | Sand, cactus | Dunes, dead bushes |
+| Badlands | Hot/Dry | High | None | Banded terracotta or pale painted mesas, canyons, hoodoo spires |
+| Volcanic | Hot/Dry | High | None | Basalt cone, glowing lava crater |
+| Mountains | Cold | High | Sparse | Steep rocky highlands |
+| Snowy Peaks | Frigid | Very high | Snow, ice | Alpine caps |
+| Tundra | Frigid | Low | Snow, ice | Sparse vegetation |
+| Swamp | Wet | Low | Trees, water | Shallow pools |
+| Ocean | Aquatic | Underwater | Kelp | Deep open water |
+| Beach | Warm | Sea level | None | Sandy shore, lake islets |
+| Stony Shore | Cold | Sea level | None | Gravel/stone below cliffs |
+| River | Aquatic | Low | None | Flowing channel |
+| Lake | Aquatic | Low | None | Inland water, wooded islets |
+| Island | Warm | Low | Palm-ish shrubs | Land in open ocean |
+| Mushroom Fields | Strange | Low-Med | Huge mushrooms | Mycelium ground |
 
 **Biome Selection:**
 ```

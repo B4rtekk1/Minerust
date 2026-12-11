@@ -48,6 +48,8 @@ pub enum Biome {
     Island,
     /// Hot, bone-dry mesas striped with terracotta bands.
     Badlands,
+    /// Active volcano: dark basalt flanks and a glowing lava crater.
+    Volcanic,
     /// Rare fungal islands covered in mycelium and huge mushrooms.
     MushroomFields,
     /// Gentle highland slopes with pink cherry trees.
@@ -76,16 +78,16 @@ impl Biome {
             Biome::Plains => 0.006,
             Biome::Meadow => 0.0015,
             Biome::Forest => 0.060,
-            Biome::Taiga => 0.050,
+            Biome::Taiga => 0.062,
             Biome::Savanna => 0.006,
             Biome::Jungle => 0.090,
             Biome::Swamp => 0.020,
-            Biome::Mountains => 0.006,
+            Biome::Mountains => 0.014,
             Biome::Island => 0.025,
             Biome::Tundra => 0.002,
-            Biome::CherryGrove => 0.030,
+            Biome::CherryGrove => 0.055,
             Biome::BirchForest => 0.055,
-            Biome::OldGrowthTaiga => 0.060,
+            Biome::OldGrowthTaiga => 0.070,
             _ => 0.0,
         }
     }
@@ -120,6 +122,7 @@ impl Biome {
             Biome::Desert => (0.9, -0.9),
             Biome::Jungle => (0.8, 0.85),
             Biome::Badlands => (0.95, -0.95),
+            Biome::Volcanic => (0.9, -0.8),
             Biome::MushroomFields => (0.3, 0.6),
             Biome::CherryGrove => (0.15, 0.25),
             Biome::BirchForest => (0.15, 0.35),

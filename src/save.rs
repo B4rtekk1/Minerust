@@ -6,6 +6,7 @@ use std::path::Path;
 
 use crate::block::BlockType;
 use crate::constants::*;
+use crate::world::generation::{GenerationConfig, QualityLevel, WorldPreset};
 use crate::world::GeneratorVersion;
 use crate::{Inventory, ItemRegistry, ItemStack, ItemState, PlayerSlot};
 
@@ -63,6 +64,9 @@ pub struct SavedWorld {
     pub seed: u32,
     #[serde(skip)]
     pub generator_version: GeneratorVersion,
+    /// Preset/quality parameters stored in the Atlas save header.
+    #[serde(skip)]
+    pub generation: GenerationConfig,
     pub player_x: f32,
     pub player_y: f32,
     pub player_z: f32,
@@ -87,7 +91,7 @@ impl SavedWorld {
             player_pos,
             player_rot,
             inventory,
-            GeneratorVersion::Current,
+            GeneratorVersion::default(),
         )
     }
 
@@ -98,6 +102,28 @@ impl SavedWorld {
         player_rot: (f32, f32),
         inventory: &Inventory,
         generator_version: GeneratorVersion,
+    ) -> Self {
+        Self::from_world_with_config_and_version(
+            chunks,
+            seed,
+            player_pos,
+            player_rot,
+            inventory,
+            generator_version,
+            GenerationConfig::default(),
+        )
+    }
+
+    /// Saves a world while preserving both the generator version and the Atlas
+    /// preset configuration.
+    pub fn from_world_with_config_and_version<S: std::hash::BuildHasher>(
+        chunks: &HashMap<(i32, i32), crate::chunk::Chunk, S>,
+        seed: u32,
+        player_pos: (f32, f32, f32),
+        player_rot: (f32, f32),
+        inventory: &Inventory,
+        generator_version: GeneratorVersion,
+        generation: GenerationConfig,
     ) -> Self {
         let mut saved_chunks = Vec::new();
 
@@ -136,6 +162,7 @@ impl SavedWorld {
         SavedWorld {
             seed,
             generator_version,
+            generation,
             player_x: player_pos.0,
             player_y: player_pos.1,
             player_z: player_pos.2,
@@ -151,9 +178,15 @@ pub fn save_world<P: AsRef<Path>>(path: P, world: &SavedWorld) -> Result<(), Str
     let mut file = File::create(path).map_err(|e| format!("Could not create file: {}", e))?;
     let encoded = postcard::to_stdvec(world)
         .map_err(|e| format!("Serialization error: {}", e))?;
-    let mut output = Vec::with_capacity(SAVE_MAGIC.len() + 1 + encoded.len());
+    let mut output = Vec::with_capacity(SAVE_MAGIC.len() + 4 + encoded.len());
     output.extend_from_slice(SAVE_MAGIC);
     output.push(world.generator_version as u8);
+    if world.generator_version == GeneratorVersion::Atlas {
+        // Atlas saves append the preset and quality so loading restores the
+        // exact terrain. Older versions use the original one-byte header.
+        output.push(world.generation.preset.as_u8());
+        output.push(world.generation.quality.as_u8());
+    }
     output.extend_from_slice(&encoded);
     file.write_all(&output)
         .map_err(|e| format!("Could not write save file: {}", e))
@@ -164,19 +197,44 @@ pub fn load_world<P: AsRef<Path>>(path: P) -> Result<SavedWorld, String> {
     let mut encoded = Vec::new();
     file.read_to_end(&mut encoded)
         .map_err(|e| format!("Could not read save file: {}", e))?;
-    let (generator_version, payload) = if encoded.starts_with(SAVE_MAGIC) {
+    let (generator_version, generation, payload) = if encoded.starts_with(SAVE_MAGIC) {
         if encoded.len() <= SAVE_MAGIC.len() {
             return Err("Save file header is truncated".to_owned());
         }
-        let version = GeneratorVersion::from_u8(encoded[SAVE_MAGIC.len()])
-            .ok_or_else(|| format!("Unsupported generator version {}", encoded[SAVE_MAGIC.len()]))?;
-        (version, &encoded[SAVE_MAGIC.len() + 1..])
+        let version_byte = encoded[SAVE_MAGIC.len()];
+        let version = GeneratorVersion::from_u8(version_byte)
+            .ok_or_else(|| format!("Unsupported generator version {version_byte}"))?;
+        if version == GeneratorVersion::Atlas {
+            if encoded.len() < SAVE_MAGIC.len() + 3 {
+                return Err("Save file header is truncated".to_owned());
+            }
+            let preset = WorldPreset::from_u8(encoded[SAVE_MAGIC.len() + 1])
+                .ok_or_else(|| "Unsupported world preset in save header".to_owned())?;
+            let quality = QualityLevel::from_u8(encoded[SAVE_MAGIC.len() + 2])
+                .ok_or_else(|| "Unsupported generation quality in save header".to_owned())?;
+            (
+                version,
+                GenerationConfig::for_preset(preset, quality),
+                &encoded[SAVE_MAGIC.len() + 3..],
+            )
+        } else {
+            (
+                version,
+                GenerationConfig::default(),
+                &encoded[SAVE_MAGIC.len() + 1..],
+            )
+        }
     } else {
-        (GeneratorVersion::Legacy, encoded.as_slice())
+        (
+            GeneratorVersion::Legacy,
+            GenerationConfig::default(),
+            encoded.as_slice(),
+        )
     };
     let mut world: SavedWorld = postcard::from_bytes(payload)
         .map_err(|e| format!("Deserialization error: {}", e))?;
     world.generator_version = generator_version;
+    world.generation = generation;
     Ok(world)
 }
 
@@ -202,6 +260,7 @@ mod tests {
         SavedWorld {
             seed: 42,
             generator_version,
+            generation: GenerationConfig::default(),
             player_x: 1.0,
             player_y: 70.0,
             player_z: -3.0,

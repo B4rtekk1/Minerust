@@ -9,6 +9,7 @@ use std::thread;
 use crossbeam_channel::{Receiver, TryRecvError, bounded};
 
 use crate::core::chunk::Chunk;
+use crate::world::generation::GenerationConfig;
 use crate::world::generator::{ChunkGenerator, GeneratorVersion};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -144,7 +145,7 @@ impl ChunkLoader {
     /// Generation and meshing share a bounded CPU budget so foreground
     /// rendering retains CPU time.
     pub fn new(seed: u32) -> Self {
-        Self::new_with_version(seed, GeneratorVersion::Current)
+        Self::new_with_version(seed, GeneratorVersion::default())
     }
 
     pub fn new_with_version(seed: u32, generator_version: GeneratorVersion) -> Self {
@@ -152,6 +153,27 @@ impl ChunkLoader {
             crate::constants::get_chunk_worker_count(),
             seed,
             generator_version,
+        )
+    }
+
+    /// Creates a loader for the modular Atlas pipeline with a preset
+    /// configuration.
+    pub fn new_with_config(seed: u32, config: GenerationConfig) -> Self {
+        Self::with_worker_count_and_config(crate::constants::get_chunk_worker_count(), seed, config)
+    }
+
+    /// Creates a loader with exactly `num_workers` threads using a preset
+    /// configuration.
+    pub fn with_worker_count_and_config(
+        num_workers: usize,
+        seed: u32,
+        config: GenerationConfig,
+    ) -> Self {
+        Self::with_worker_count_and_version_and_config(
+            num_workers,
+            seed,
+            GeneratorVersion::Atlas,
+            config,
         )
     }
 
@@ -167,13 +189,29 @@ impl ChunkLoader {
     /// # Panics
     /// Panics if any worker thread cannot be spawned.
     pub fn with_worker_count(num_workers: usize, seed: u32) -> Self {
-        Self::with_worker_count_and_version(num_workers, seed, GeneratorVersion::Current)
+        Self::with_worker_count_and_version(num_workers, seed, GeneratorVersion::default())
     }
 
     pub fn with_worker_count_and_version(
         num_workers: usize,
         seed: u32,
         generator_version: GeneratorVersion,
+    ) -> Self {
+        Self::with_worker_count_and_version_and_config(
+            num_workers,
+            seed,
+            generator_version,
+            GenerationConfig::default(),
+        )
+    }
+
+    /// Creates a loader with exactly `num_workers` background threads using an
+    /// explicit generator version and preset configuration.
+    pub fn with_worker_count_and_version_and_config(
+        num_workers: usize,
+        seed: u32,
+        generator_version: GeneratorVersion,
+        generation: GenerationConfig,
     ) -> Self {
         let (result_tx, result_rx) = bounded::<ChunkGenResult>(MAX_PENDING_CHUNKS);
         let request_queue = Arc::new((
@@ -188,7 +226,8 @@ impl ChunkLoader {
             let request_queue = Arc::clone(&request_queue);
             let tx = result_tx.clone();
             // Each worker owns its own generator — no mutex needed.
-            let generator = ChunkGenerator::new_with_version(seed, generator_version);
+            let generator =
+                ChunkGenerator::with_version_and_config(seed, generator_version, generation);
 
             thread::Builder::new()
                 .name(format!("chunk-gen-{}", worker_id))

@@ -23,6 +23,7 @@ const HEADER: &str = "\
 #   shadows        = true | false
 # [game]
 #   render_distance   = 4..32 chunks
+#   fog               = true | false
 #   fov               = 30..120 degrees (vertical)
 #   mouse_sensitivity = multiplier, 1.0 is the default speed
 
@@ -34,6 +35,11 @@ const HEADER: &str = "\
 pub struct GameOptions {
     /// Render radius in chunks (see `minerust::set_render_distance`).
     pub render_distance: i32,
+    /// Distance haze at the horizon. Defaults on for older settings files.
+    #[serde(default = "default_fog")]
+    pub fog: bool,
+    /// Trace water reflections to half or all of the render distance.
+    pub full_reflection_distance: bool,
     /// Vertical field of view in degrees.
     pub fov: f32,
     /// Mouse-look speed multiplier.
@@ -44,11 +50,15 @@ impl Default for GameOptions {
     fn default() -> Self {
         Self {
             render_distance: minerust::RENDER_DISTANCE,
+            fog: true,
+            full_reflection_distance: false,
             fov: 70.0,
             mouse_sensitivity: 1.0,
         }
     }
 }
+
+const fn default_fog() -> bool { true }
 
 impl GameOptions {
     /// Mouse-look radians per pixel of mouse movement.
@@ -67,6 +77,8 @@ impl GameOptions {
             render_distance: self
                 .render_distance
                 .clamp(minerust::MIN_RENDER_DISTANCE, minerust::RENDER_DISTANCE),
+            fog: self.fog,
+            full_reflection_distance: self.full_reflection_distance,
             fov: finite(self.fov, default.fov).clamp(30.0, 120.0),
             mouse_sensitivity: finite(self.mouse_sensitivity, default.mouse_sensitivity)
                 .clamp(0.05, 10.0),
@@ -162,7 +174,7 @@ mod tests {
                 anti_aliasing: AntiAliasing::Msaa2,
                 shadows: false,
             },
-            game: GameOptions { render_distance: 12, fov: 90.0, mouse_sensitivity: 1.5 },
+            game: GameOptions { render_distance: 12, fog: true, full_reflection_distance: false, fov: 90.0, mouse_sensitivity: 1.5 },
         };
         assert_eq!(Settings::parse(&settings.to_text()).unwrap(), settings);
 

@@ -9,8 +9,6 @@ const SSR_SATURATION:      f32 = 1.45;
 const SSR_BRIGHTNESS:      f32 = 1.18;
 // Reflection rays are traced for water within this distance of the camera
 // and up to this length; further water reflects only the sky.
-const REFLECTION_TRACE_DISTANCE: f32 = 192.0;
-const REFLECTION_RAY_LENGTH:     f32 = 128.0;
 const WATER_LEVEL_OFFSET:  f32 = 0.15;
 
 
@@ -34,6 +32,7 @@ struct Uniforms {
     sky_visibility: f32,
     menu_blur:      f32,
     fog_far:        f32,
+    reflection_distance: f32,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -58,6 +57,9 @@ struct ShadowGrid {
 };
 @group(0) @binding(14) var<storage, read> shadow_bits: array<u32>;
 @group(0) @binding(15) var<storage, read> shadow_grid: ShadowGrid;
+// Header word + sorted records: (subchunk_x, subchunk_y, subchunk_z, pad,
+// 128 u32 occupancy words). Records exist only for non-empty subchunks.
+// Reflection tracing uses the voxel shadow grid bound above.
 
 const GRID_SLOT_WORDS: u32 = 2320u;
 const GRID_BIT_WORDS: u32 = 2048u;
@@ -290,7 +292,26 @@ fn reflection_hit_color(hit: ReflectionHit, origin: vec3<f32>, dir: vec3<f32>, s
             let hit_distance = length(pos - uniforms.camera_pos);
             let scene_distance = length(scene_world - uniforms.camera_pos);
             if abs(scene_distance - hit_distance) < 1.0 + hit_distance * 0.03 {
+                // Reject isolated reflected features (thin strips and points
+                // only a few pixels wide) to keep water reflections stable.
+                var support = 0;
+                let size = vec2<i32>(uniforms.screen_size);
+                for (var y = -1; y <= 1; y++) {
+                    for (var x = -1; x <= 1; x++) {
+                        let neighbor = clamp(pixel + vec2<i32>(x, y), vec2<i32>(0), size - vec2<i32>(1));
+                        let neighbor_depth = textureLoad(ssr_hiz, neighbor, 0).r;
+                        let offset = vec2<f32>(f32(x), f32(-y));
+                        let neighbor_h = uniforms.inv_view_proj * vec4<f32>(ndc.xy + offset * (2.0 / uniforms.screen_size), neighbor_depth, 1.0);
+                        let neighbor_world = neighbor_h.xyz / neighbor_h.w;
+                        let neighbor_distance = length(neighbor_world - uniforms.camera_pos);
+                        if neighbor_depth < 0.9999 && abs(neighbor_distance - hit_distance) < 1.0 + hit_distance * 0.03 {
+                            support += 1;
+                        }
+                    }
+                }
+                if support >= 5 {
                 return textureSampleLevel(scene_color, scene_sampler, uv, 0.0).rgb;
+                }
             }
         }
     }
@@ -604,6 +625,9 @@ fn horizon_color(view_dir: vec3<f32>, sun_dir: vec3<f32>) -> vec3<f32> {
 }
 
 fn aerial_perspective(color: vec3<f32>, world_pos: vec3<f32>, sun_dir: vec3<f32>) -> vec3<f32> {
+    if uniforms.fog_far <= 0.0 {
+        return color;
+    }
     let to_frag = world_pos - uniforms.camera_pos;
     let dist = length(to_frag.xz);
     let fog_far = max(uniforms.fog_far, 64.0);
@@ -664,12 +688,13 @@ fn realistic_water(in: VertexOutput) -> vec4<f32> {
         * mix(0.35, 1.0, clamp(uniforms.sky_visibility, 0.0, 1.0));
     // Reflected terrain: a voxel ray march, only for water near the camera.
     var ssr = vec4<f32>(0.0);
-    if dist < REFLECTION_TRACE_DISTANCE {
+    if dist < uniforms.reflection_distance {
+        let reflection_ray_length = uniforms.reflection_distance;
         let origin = in.world_pos + normal * 0.04;
-        let hit = trace_reflection(origin, refl_dir, REFLECTION_RAY_LENGTH);
+        let hit = trace_reflection(origin, refl_dir, reflection_ray_length);
         if hit.found {
-            let fade = (1.0 - smoothstep(REFLECTION_RAY_LENGTH * 0.8, REFLECTION_RAY_LENGTH, hit.t))
-                * (1.0 - smoothstep(REFLECTION_TRACE_DISTANCE * 0.8, REFLECTION_TRACE_DISTANCE, dist));
+            let fade = (1.0 - smoothstep(reflection_ray_length * 0.8, reflection_ray_length, hit.t))
+                * (1.0 - smoothstep(uniforms.reflection_distance * 0.8, uniforms.reflection_distance, dist));
             ssr = vec4<f32>(reflection_hit_color(hit, origin, refl_dir, sun_dir, day), fade);
         }
     }
@@ -735,8 +760,10 @@ fn glass_shade(in: VertexOutput) -> vec4<f32> {
 
 @fragment
 fn fs_water(in: VertexOutput) -> @location(0) vec4<f32> {
+    // Glass is drawn in a later pass (`fs_glass`) so water can write depth
+    // without hiding panes in front of it.
     if in.material >= GLASS_MATERIAL_BASE {
-        return glass_shade(in);
+        discard;
     }
     // The realistic path samples textures with implicit derivatives, so it
     // runs under a uniform condition only; side faces (rare) fall through.
@@ -781,4 +808,14 @@ fn fs_water(in: VertexOutput) -> @location(0) vec4<f32> {
 
     let alpha = clamp(WATER_OPACITY + fresnel * 0.26 + (1.0 - dist_fade) * 0.10, 0.18, 0.72);
     return vec4<f32>(water_color, alpha);
+}
+
+/// Glass-only pass: drawn after water so panes composite over the refracted
+/// surface instead of fighting it for the same pixels.
+@fragment
+fn fs_glass(in: VertexOutput) -> @location(0) vec4<f32> {
+    if in.material < GLASS_MATERIAL_BASE {
+        discard;
+    }
+    return glass_shade(in);
 }

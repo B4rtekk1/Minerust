@@ -3,8 +3,12 @@
 //! Lets terrain changes be judged without starting the game:
 //!
 //! ```text
-//! cargo run --release --example world_map -- [seed] [radius_chunks] [out.png] [center_x] [center_z]
+//! cargo run --release --example world_map -- [seed] [radius_chunks] [out.png] [center_x] [center_z] [preset] [quality]
 //! ```
+//!
+//! `preset` selects the modular Atlas pipeline (`alpine`, `continents`,
+//! `desert`, `volcanic`, `forest`, `fantasy`); `quality` is `low`, `medium`,
+//! `high` or `ultra`. Omitting both keeps the original Vista generator.
 //!
 //! Each pixel is one block column: the colour of the highest visible block
 //! (taken from the real texture atlas, with biome tint applied), lit by a
@@ -22,8 +26,39 @@ fn main() {
     let center_x: i32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
     let center_z: i32 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(0);
 
+    let preset = args
+        .get(6)
+        .and_then(|name| minerust::WorldPreset::from_name(name))
+        .or_else(|| {
+            std::env::var("MINERUST_WORLD_PRESET")
+                .ok()
+                .and_then(|name| minerust::WorldPreset::from_name(&name))
+        });
+    let quality = args
+        .get(7)
+        .and_then(|name| minerust::QualityLevel::from_name(name))
+        .or_else(|| {
+            std::env::var("MINERUST_QUALITY")
+                .ok()
+                .and_then(|name| minerust::QualityLevel::from_name(&name))
+        });
+
+    let generator = match preset {
+        Some(preset) => {
+            let config =
+                minerust::GenerationConfig::for_preset(preset, quality.unwrap_or_default());
+            println!(
+                "preset: {} ({}), quality: {:?}",
+                preset.name(),
+                preset.key(),
+                config.quality
+            );
+            ChunkGenerator::with_config(seed, config)
+        }
+        None => ChunkGenerator::new(seed),
+    };
+
     let tile_colors = atlas_tile_colors();
-    let generator = ChunkGenerator::new(seed);
     let span = (radius * 2) as usize;
     let size = span * CHUNK_SIZE as usize;
     let cx0 = center_x.div_euclid(CHUNK_SIZE) - radius;

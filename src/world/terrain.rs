@@ -4,6 +4,7 @@ use crate::core::block::{BlockType, GLASS_MATERIAL_BASE, MAX_BLOCK_TYPES};
 use crate::core::chunk::Chunk;
 use crate::render::quad::{PackedQuad, emit_packed_quad};
 use crate::world::generator::{ChunkGenerator, GeneratorVersion};
+use crate::world::generation::GenerationConfig;
 use crate::world::skylight;
 use parking_lot::RwLock;
 use rand::random;
@@ -62,6 +63,11 @@ pub struct World {
     /// Terrain-shaping rules used by synchronous and background generation.
     pub generator_version: GeneratorVersion,
 
+    /// Preset and quality parameters for the modular Atlas pipeline.  Worlds
+    /// using older generator versions keep the defaults so their terrain is
+    /// unchanged.
+    pub generation: crate::world::generation::GenerationConfig,
+
     /// Terrain generator used for synchronous chunk generation.  Worker threads
     /// in `ChunkLoader` each hold their own clone of this generator.
     generator: ChunkGenerator,
@@ -96,6 +102,7 @@ pub struct SubchunkMeshSnapshot {
     pub mesh_version: u64,
     pub has_blocks: bool,
     pub has_stairs: bool,
+    pub has_light_emission: bool,
     /// Climate tint palette index of each column of the meshed chunk,
     /// indexed `x * CHUNK_SIZE + z`.
     pub tint_cache: [u8; (CHUNK_SIZE * CHUNK_SIZE) as usize],
@@ -118,17 +125,41 @@ impl World {
 
     /// Creates a new empty world with the given `seed`.
     pub fn new_empty_with_seed(seed: u32) -> Self {
-        Self::new_empty_with_seed_and_version(seed, GeneratorVersion::Current)
+        Self::new_empty_with_seed_and_version(seed, GeneratorVersion::default())
     }
 
     pub fn new_empty_with_seed_and_version(seed: u32, generator_version: GeneratorVersion) -> Self {
+        Self::new_empty_with_config_and_version(
+            seed,
+            generator_version,
+            GenerationConfig::default(),
+        )
+    }
+
+    /// Creates an empty world using the modular Atlas pipeline and the given
+    /// preset/quality configuration.
+    pub fn new_empty_with_config(seed: u32, config: GenerationConfig) -> Self {
+        Self::new_empty_with_config_and_version(seed, GeneratorVersion::Atlas, config)
+    }
+
+    /// Creates an empty world with an explicit generator version and config.
+    pub fn new_empty_with_config_and_version(
+        seed: u32,
+        generator_version: GeneratorVersion,
+        generation: GenerationConfig,
+    ) -> Self {
         World {
             chunks: FxHashMap::default(),
             last_cleanup_cx: i32::MIN,
             last_cleanup_cz: i32::MIN,
             seed,
             generator_version,
-            generator: ChunkGenerator::new_with_version(seed, generator_version),
+            generation,
+            generator: ChunkGenerator::with_version_and_config(
+                seed,
+                generator_version,
+                generation,
+            ),
             instance_id: {
                 static NEXT_WORLD_ID: std::sync::atomic::AtomicU64 =
                     std::sync::atomic::AtomicU64::new(1);
@@ -145,11 +176,19 @@ impl World {
     /// chunk X and Z, giving the player visible terrain immediately on spawn
     /// without waiting for the background `ChunkLoader`.
     pub fn new_with_seed(seed: u32) -> Self {
-        Self::new_with_seed_and_version(seed, GeneratorVersion::Current)
+        Self::new_with_seed_and_version(seed, GeneratorVersion::default())
     }
 
     pub fn new_with_seed_and_version(seed: u32, generator_version: GeneratorVersion) -> Self {
         let mut world = Self::new_empty_with_seed_and_version(seed, generator_version);
+        world.generate_chunks_in_radius(0, 0, crate::constants::render_distance());
+        world
+    }
+
+    /// Creates a world from a preset configuration and pre-generates the
+    /// initial chunk ring synchronously.
+    pub fn new_with_config(seed: u32, config: GenerationConfig) -> Self {
+        let mut world = Self::new_empty_with_config(seed, config);
         world.generate_chunks_in_radius(0, 0, crate::constants::render_distance());
         world
     }
@@ -181,11 +220,12 @@ impl World {
         outer_radius: i32,
     ) {
         thread::spawn(move || {
-            let (seed, generator_version) = {
+            let (seed, generator_version, generation) = {
                 let world = world.read();
-                (world.seed, world.generator_version)
+                (world.seed, world.generator_version, world.generation)
             };
-            let generator = ChunkGenerator::new_with_version(seed, generator_version);
+            let generator =
+                ChunkGenerator::with_version_and_config(seed, generator_version, generation);
 
             for cx in (center_cx - outer_radius)..=(center_cx + outer_radius) {
                 for cz in (center_cz - outer_radius)..=(center_cz + outer_radius) {
@@ -682,6 +722,7 @@ impl World {
             vec![-1i16; skylight::LIGHT_SIZE * skylight::LIGHT_SIZE].into_boxed_slice();
         let mut has_blocks = false;
         let mut has_stairs = false;
+        let mut has_light_emission = false;
         let mut tint_cache = [0u8; (CHUNK_SIZE * CHUNK_SIZE) as usize];
 
         // Resolve the nine columns once, rather than hashing for every voxel.
@@ -696,6 +737,7 @@ impl World {
         let pad = skylight::LIGHT_PAD;
         let inner = -(MESH_CACHE_PAD as i32)..(CHUNK_SIZE + MESH_CACHE_PAD as i32);
         let inner_y = -(MESH_CACHE_PAD as i32)..(SUBCHUNK_HEIGHT + MESH_CACHE_PAD as i32);
+
         for rx in 0..skylight::LIGHT_SIZE {
             let x = rx as i32 - pad;
             let nx = (x.div_euclid(CHUNK_SIZE) + 1) as usize;
@@ -707,30 +749,69 @@ impl World {
                 let chunk = neighbors[nx][nz];
                 light_sky_height[rx * skylight::LIGHT_SIZE + rz] =
                     chunk.map_or(-1, |chunk| chunk.highest_opaque_y(lx, lz));
+            }
+        }
 
-                for ry in 0..skylight::LIGHT_HEIGHT {
-                    let y = ry as i32 - pad;
-                    let wy = base_y + y;
-                    let block = if !(0..WORLD_HEIGHT).contains(&wy) {
+        for ry in 0..skylight::LIGHT_HEIGHT {
+            let y = ry as i32 - pad;
+            let wy = base_y + y;
+            let y_in_inner = inner_y.contains(&y);
+            let y_in_subchunk = (0..SUBCHUNK_HEIGHT).contains(&y);
+            let py = (y + MESH_CACHE_PAD as i32) as usize;
+            let valid_wy = (0..WORLD_HEIGHT).contains(&wy);
+            let subchunk_idx = (wy / SUBCHUNK_HEIGHT) as usize;
+            let local_y = (wy % SUBCHUNK_HEIGHT) as usize;
+            let fallback_block = if valid_wy && wy < SEA_LEVEL {
+                BlockType::Water
+            } else {
+                BlockType::Air
+            };
+            let fallback_medium = skylight::medium(fallback_block);
+
+            for rx in 0..skylight::LIGHT_SIZE {
+                let x = rx as i32 - pad;
+                let nx = (x.div_euclid(CHUNK_SIZE) + 1) as usize;
+                let lx = x.rem_euclid(CHUNK_SIZE) as usize;
+                let x_in_inner = inner.contains(&x);
+                let x_in_subchunk = (0..CHUNK_SIZE).contains(&x);
+                let px = (x + MESH_CACHE_PAD as i32) as usize;
+
+                for rz in 0..skylight::LIGHT_SIZE {
+                    let z = rz as i32 - pad;
+                    let nz = (z.div_euclid(CHUNK_SIZE) + 1) as usize;
+                    let lz = z.rem_euclid(CHUNK_SIZE) as usize;
+
+                    let block = if !valid_wy {
                         BlockType::Air
-                    } else if let Some(chunk) = chunk {
-                        chunk.get_block(lx, wy, lz)
-                    } else if wy < SEA_LEVEL {
-                        BlockType::Water
+                    } else if let Some(chunk) = neighbors[nx][nz] {
+                        match chunk.subchunks[subchunk_idx].storage() {
+                            crate::core::chunk::SubChunkStorage::Uniform(b) => *b,
+                            crate::core::chunk::SubChunkStorage::Dense(blocks) => {
+                                blocks[(lx * SUBCHUNK_HEIGHT as usize + local_y)
+                                    * CHUNK_SIZE as usize
+                                    + lz]
+                            }
+                        }
                     } else {
-                        BlockType::Air
+                        fallback_block
                     };
                     let light_index = skylight::light_index(rx, ry, rz);
-                    light_media[light_index] = skylight::medium(block);
-                    light_emission[light_index] = block.light_emission();
-                    if !(inner.contains(&x) && inner_y.contains(&y) && inner.contains(&z)) {
+                    if !valid_wy || neighbors[nx][nz].is_none() {
+                        light_media[light_index] = fallback_medium;
+                    } else {
+                        light_media[light_index] = skylight::medium(block);
+                        let em = block.light_emission();
+                        if em != 0 {
+                            light_emission[light_index] = em;
+                            has_light_emission = true;
+                        }
+                    }
+                    if !(x_in_inner && y_in_inner && inner.contains(&z)) {
                         continue;
                     }
-                    let px = (x + MESH_CACHE_PAD as i32) as usize;
-                    let py = (y + MESH_CACHE_PAD as i32) as usize;
                     let pz = (z + MESH_CACHE_PAD as i32) as usize;
-                    if (0..CHUNK_SIZE).contains(&x)
-                        && (0..SUBCHUNK_HEIGHT).contains(&y)
+                    if x_in_subchunk
+                        && y_in_subchunk
                         && (0..CHUNK_SIZE).contains(&z)
                         && block != BlockType::Air
                     {
@@ -756,6 +837,7 @@ impl World {
             mesh_version,
             has_blocks,
             has_stairs,
+            has_light_emission,
             tint_cache,
             block_cache,
             light_media,
@@ -842,7 +924,9 @@ impl World {
             &snapshot.light_sky_height,
             base_y - skylight::LIGHT_PAD,
         );
-        let block_light = skylight::solve_block(&snapshot.light_media, &snapshot.light_emission);
+        let block_light = snapshot
+            .has_light_emission
+            .then(|| skylight::solve_block(&snapshot.light_media, &snapshot.light_emission));
         let light_at = |wx: i32, wy: i32, wz: i32| -> Option<u8> {
             let rx = (wx - base_x + skylight::LIGHT_PAD) as usize;
             let ry = (wy - base_y + skylight::LIGHT_PAD) as usize;
@@ -867,7 +951,8 @@ impl World {
                 return Some(0);
             }
             let i = skylight::light_index(rx, ry, rz);
-            (snapshot.light_media[i] != skylight::MEDIUM_OPAQUE).then_some(block_light[i])
+            (snapshot.light_media[i] != skylight::MEDIUM_OPAQUE)
+                .then_some(block_light.as_ref().map_or(0, |bl| bl[i]))
         };
         // Water depth (blocks, capped at 15) below a water surface cell:
         // counted down through the light region, which reaches LIGHT_PAD
@@ -2355,6 +2440,7 @@ mod tests {
             }
         }
 
+        let has_light_emission = light_emission.iter().any(|&e| e != 0);
         Some(SubchunkMeshSnapshot {
             chunk_x,
             chunk_z,
@@ -2362,6 +2448,7 @@ mod tests {
             mesh_version,
             has_blocks,
             has_stairs: true,
+            has_light_emission,
             tint_cache: [0; (CHUNK_SIZE * CHUNK_SIZE) as usize],
             block_cache,
             light_media: light_media.into_boxed_slice(),

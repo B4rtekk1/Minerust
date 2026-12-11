@@ -318,6 +318,8 @@ pub enum MenuAction {
     ToggleWater,
     CycleAntiAliasing,
     ToggleShadows,
+    ToggleFog,
+    ToggleReflectionDistance,
     FocusUsername,
     FocusServerAddress,
 }
@@ -536,6 +538,18 @@ impl MenuLayout {
                     MenuItemKind::Button,
                     true,
                     "SUN SHADOWS".into(),
+                ),
+                (
+                    Some(MenuAction::ToggleFog),
+                    MenuItemKind::Button,
+                    true,
+                    "FOG".into(),
+                ),
+                (
+                    Some(MenuAction::ToggleReflectionDistance),
+                    MenuItemKind::Button,
+                    true,
+                    "WATER REFLECTION DISTANCE".into(),
                 ),
                 (
                     Some(MenuAction::Back),

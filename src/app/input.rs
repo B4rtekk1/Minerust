@@ -146,6 +146,18 @@ impl State {
                 self.graphics.shadows = !self.graphics.shadows;
                 self.graphics.save();
             }
+            MenuAction::ToggleFog => {
+                self.game_options.fog = !self.game_options.fog;
+                let mut settings = super::settings::Settings::load();
+                settings.game = self.game_options;
+                settings.save();
+            }
+            MenuAction::ToggleReflectionDistance => {
+                self.game_options.full_reflection_distance = !self.game_options.full_reflection_distance;
+                let mut settings = super::settings::Settings::load();
+                settings.game = self.game_options;
+                settings.save();
+            }
             MenuAction::FocusUsername => self.menu_state.select_field(MenuField::Username),
             MenuAction::FocusServerAddress => {
                 self.menu_state.select_field(MenuField::ServerAddress)
@@ -321,10 +333,9 @@ impl State {
     /// Starts a new world; `seed` fixes the world for reproducible runs
     /// (profiling, benchmarks), otherwise a random seed is used.
     pub(super) fn start_new_world_with_seed(&mut self, seed: Option<u32>) {
-        let mut world = match seed {
-            Some(seed) => World::new_empty_with_seed(seed),
-            None => World::new(),
-        };
+        let config = minerust::GenerationConfig::from_env();
+        let seed = seed.unwrap_or_else(rand::random);
+        let mut world = World::new_empty_with_config(seed, config);
         // Spawn selection needs the actual blocks (trees, ceilings, etc.),
         // not only the height-map. Generate the initial area before searching.
         let (spawn_x, spawn_z) = world.spawn_column();
@@ -334,6 +345,7 @@ impl State {
             2,
         );
         let seed = world.seed;
+        let generation = world.generation;
         let spawn = world.find_spawn_point();
         let spawn_cx = (spawn.0 / CHUNK_SIZE as f32).floor() as i32;
         let spawn_cz = (spawn.2 / CHUNK_SIZE as f32).floor() as i32;
@@ -343,7 +355,7 @@ impl State {
             *world_lock = world;
             world_lock.generate_chunks_in_radius(spawn_cx, spawn_cz, 2);
         }
-        self.chunk_loader = minerust::ChunkLoader::new(seed);
+        self.chunk_loader = minerust::ChunkLoader::new_with_config(seed, generation);
         self.mesh_loader =
             minerust::MeshLoader::new(self.world.clone(), minerust::get_mesh_worker_count());
         self.chunks_rendered = 0;

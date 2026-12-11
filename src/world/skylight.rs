@@ -200,9 +200,11 @@ fn spread_block_face(
     }
 
     let local_side = BLOCK_LIGHT_RADIUS * 2 + 1;
-    let mut local_light = vec![0u8; local_side * local_side * local_side];
-    let mut queue = Vec::new();
-    let mut touched = Vec::new();
+    const LOCAL_SIDE: usize = BLOCK_LIGHT_RADIUS * 2 + 1;
+    const LOCAL_LEN: usize = LOCAL_SIDE * LOCAL_SIDE * LOCAL_SIDE;
+    let mut local_light = [0u8; LOCAL_LEN];
+    let mut queue = Vec::with_capacity(64);
+    let mut touched = Vec::with_capacity(64);
     let start_local = block_local_index((start_x, start_y, start_z), source, local_side);
     local_light[start_local] = first_level;
     touched.push((start, start_local));

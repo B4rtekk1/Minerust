@@ -52,7 +52,7 @@ newer one.
 
 Workers produce several quad streams per subchunk: detailed near terrain, a
 greedily merged far variant (selected beyond 160 blocks), a 2×2×2 LOD
-variant (stored, not yet drawn), and water.
+variant (selected beyond 320 blocks), and water.
 
 ### GPU geometry
 

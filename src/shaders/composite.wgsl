@@ -260,14 +260,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         color = mix(color, color * vec3<f32>(0.83, 0.96, 1.08), 0.28);
     }
 
-    // Compact cross-shaped bloom of the HDR highlights.
-    let bloom_radius = texel * 3.25;
-    var bloom = bright_pass(color) * 0.28;
-    bloom += bright_pass(sample_scene(sample_uv + vec2<f32>( bloom_radius.x, 0.0))) * 0.18;
-    bloom += bright_pass(sample_scene(sample_uv + vec2<f32>(-bloom_radius.x, 0.0))) * 0.18;
-    bloom += bright_pass(sample_scene(sample_uv + vec2<f32>(0.0,  bloom_radius.y))) * 0.18;
-    bloom += bright_pass(sample_scene(sample_uv + vec2<f32>(0.0, -bloom_radius.y))) * 0.18;
-    color += bloom * mix(0.20, 0.04, blur);
+    // Compact cross-shaped bloom of the HDR highlights. Kept mild so the
+    // scene stays sharp outside of actual bright spots.
+    let bloom_radius = texel * 2.0;
+    var bloom = bright_pass(color) * 0.22;
+    bloom += bright_pass(sample_scene(sample_uv + vec2<f32>( bloom_radius.x, 0.0))) * 0.14;
+    bloom += bright_pass(sample_scene(sample_uv + vec2<f32>(-bloom_radius.x, 0.0))) * 0.14;
+    bloom += bright_pass(sample_scene(sample_uv + vec2<f32>(0.0,  bloom_radius.y))) * 0.14;
+    bloom += bright_pass(sample_scene(sample_uv + vec2<f32>(0.0, -bloom_radius.y))) * 0.14;
+    color += bloom * mix(0.10, 0.03, blur);
 
     if blur > 0.001 {
         var blurred = color * 0.08;

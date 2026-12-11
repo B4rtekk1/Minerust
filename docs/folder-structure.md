@@ -13,7 +13,7 @@ minerust/
 ├── .github/                      # CI/release workflows, issue/PR templates, community files
 ├── assets/                       # Texture atlas, menu image, fonts
 ├── docs/                         # Project documentation (this folder)
-├── examples/                     # Runnable examples, including mesh_bench
+├── examples/                     # Runnable tools: mesh_bench, world_map, cave_slice, find_volcano
 ├── src/                          # Rust sources and WGSL shaders
 ├── tests/                        # Integration tests
 ├── tools/                        # Asset-generation scripts
@@ -234,8 +234,9 @@ complete authoritative world simulation. Do not treat it as an anti-cheat bounda
 - Near, merged far, and stored 2×2×2 terrain mesh variants
 - Sky-light sampling, structures, and dropped item entities
 
-The far mesh is drawn from 160 blocks; the stored 2×2×2 LOD is currently not selected by
-culling because transitions between independently meshed subchunks are not stitched.
+The far mesh is drawn from 160 blocks and the 2×2×2 LOD from 320 blocks; the LOD grid is
+globally aligned (16-block subchunks are even multiples of the 2-block cells), so
+independently meshed neighbours agree at chunk boundaries.
 
 ---
 

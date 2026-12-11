@@ -149,4 +149,8 @@ pub struct Uniforms {
 
     /// Distance (blocks) at which aerial perspective fully reaches the horizon colour.
     pub fog_far: f32,
+    /// Water reflection trace distance (blocks).
+    pub reflection_distance: f32,
+    /// Padding to keep the uniform buffer size aligned to 16 bytes.
+    pub _reflection_padding: [f32; 3],
 }

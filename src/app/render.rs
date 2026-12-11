@@ -378,7 +378,10 @@ impl State {
                 rain_factor: 0.0,
                 sky_visibility: self.sky_visibility,
                 menu_blur: if menu_visible { 1.0 } else { 0.0 },
-                fog_far: (minerust::render_distance() * minerust::CHUNK_SIZE) as f32,
+                fog_far: if self.game_options.fog { (minerust::render_distance() * minerust::CHUNK_SIZE) as f32 } else { 0.0 },
+                reflection_distance: (minerust::render_distance() * minerust::CHUNK_SIZE) as f32
+                    * if self.game_options.full_reflection_distance { 1.0 } else { 0.5 },
+                _reflection_padding: [0.0; 3],
             }]),
         );
         self.frame_profile.uniform_upload_ms = section_start.elapsed().as_secs_f32() * 1000.0;
@@ -812,23 +815,27 @@ impl State {
                 ..Default::default()
             });
 
-            transparent_pass.set_pipeline(&self.water_pipeline);
-            transparent_pass.set_bind_group(0, &self.water_bind_group, &[]);
-            transparent_pass.set_bind_group(1, &self.water_quad_bind_group, &[]);
-            if self.supports_indirect_count {
-                transparent_pass.multi_draw_indirect_count(
-                    self.water_indirect_manager.draw_commands(),
-                    0,
-                    self.water_indirect_manager.visible_count_buffer(),
-                    0,
-                    self.water_indirect_manager.active_count(),
-                );
-            } else {
-                transparent_pass.multi_draw_indirect(
-                    self.water_indirect_manager.draw_commands(),
-                    0,
-                    self.water_indirect_manager.active_count(),
-                );
+            // Water first (depth write), then glass (read-only depth) so far
+            // water cannot overwrite nearer panes as draw order changes.
+            for pipeline in [&self.water_pipeline, &self.glass_pipeline] {
+                transparent_pass.set_pipeline(pipeline);
+                transparent_pass.set_bind_group(0, &self.water_bind_group, &[]);
+                transparent_pass.set_bind_group(1, &self.water_quad_bind_group, &[]);
+                if self.supports_indirect_count {
+                    transparent_pass.multi_draw_indirect_count(
+                        self.water_indirect_manager.draw_commands(),
+                        0,
+                        self.water_indirect_manager.visible_count_buffer(),
+                        0,
+                        self.water_indirect_manager.active_count(),
+                    );
+                } else {
+                    transparent_pass.multi_draw_indirect(
+                        self.water_indirect_manager.draw_commands(),
+                        0,
+                        self.water_indirect_manager.active_count(),
+                    );
+                }
             }
 
             // --- Targeted block outline ---
@@ -1747,6 +1754,8 @@ impl State {
                     else { format!("{} (RESTART)", aa.menu_label()) }
                 }
                 Some(MenuAction::ToggleShadows) => format!("SUN SHADOWS: {}", if self.graphics.shadows { "ON" } else { "OFF" }),
+                Some(MenuAction::ToggleFog) => format!("FOG: {}", if self.game_options.fog { "ON" } else { "OFF" }),
+                Some(MenuAction::ToggleReflectionDistance) => format!("WATER REFLECTIONS: {}", if self.game_options.full_reflection_distance { "FULL DISTANCE" } else { "HALF DISTANCE" }),
                 _ => item.label.clone(),
             };
             buffer.set_text(&text, &self.ui_font.attrs(), Shaping::Advanced, None);

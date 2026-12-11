@@ -230,6 +230,8 @@ fn is_occlusion_visible(aabb_min: vec3<f32>, aabb_max: vec3<f32>) -> bool {
 const WATER_DETAIL_DISTANCE: f32 = 160.0;
 /// Distance at which AO/light-tolerant terrain replaces the detailed mesh.
 const TERRAIN_FAR_DISTANCE: f32 = 160.0;
+/// Distance at which the 2×2×2 voxel LOD replaces the far terrain mesh.
+const TERRAIN_LOD_DISTANCE: f32 = 320.0;
 
 /// Horizontal distance from the camera to the nearest point of a box.
 fn horizontal_distance_to_box(aabb_min: vec3<f32>, aabb_max: vec3<f32>) -> f32 {
@@ -283,7 +285,12 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var terrain_groups_a = subchunk.terrain_groups_a;
     var terrain_groups_b = subchunk.terrain_groups_b;
     var near_variant = true;
-    if terrain_distance >= TERRAIN_FAR_DISTANCE && subchunk.terrain_far_draw_data.w != 0u {
+    if terrain_distance >= TERRAIN_LOD_DISTANCE && subchunk.terrain_lod_draw_data.w != 0u {
+        near_variant = false;
+        terrain_draw_data = subchunk.terrain_lod_draw_data;
+        terrain_groups_a = subchunk.terrain_lod_groups_a;
+        terrain_groups_b = subchunk.terrain_lod_groups_b;
+    } else if terrain_distance >= TERRAIN_FAR_DISTANCE && subchunk.terrain_far_draw_data.w != 0u {
         near_variant = false;
         terrain_draw_data = subchunk.terrain_far_draw_data;
         terrain_groups_a = subchunk.terrain_far_groups_a;

@@ -622,6 +622,28 @@ fn pixel_hash(p: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
 }
 
+/// Stable across camera motion: screen-space hashes crawl as the surface
+/// slides between pixels and make specular/reflections flicker.
+fn world_hash(p: vec3<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(p, vec3<f32>(0.06711056, 0.00583715, 0.01982793))));
+}
+
+/// Bilinear atlas fetch at mip 0. Used for PBR so Nearest albedo stays crisp
+/// while normals/roughness do not snap between texels when the camera moves.
+fn sample_atlas_bilinear(uv: vec2<f32>, layer: i32) -> vec4<f32> {
+    let size_u = textureDimensions(texture_atlas, 0).xy;
+    let size = vec2<f32>(size_u);
+    let coord = fract(uv) * size - vec2<f32>(0.5);
+    let base = vec2<i32>(floor(coord));
+    let f = fract(coord);
+    let max_c = vec2<i32>(size_u) - vec2<i32>(1);
+    let c00 = textureLoad(texture_atlas, clamp(base, vec2<i32>(0), max_c), layer, 0);
+    let c10 = textureLoad(texture_atlas, clamp(base + vec2<i32>(1, 0), vec2<i32>(0), max_c), layer, 0);
+    let c01 = textureLoad(texture_atlas, clamp(base + vec2<i32>(0, 1), vec2<i32>(0), max_c), layer, 0);
+    let c11 = textureLoad(texture_atlas, clamp(base + vec2<i32>(1, 1), vec2<i32>(0), max_c), layer, 0);
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
 
 /// Light emitted towards traced rays by light-source textures.
 fn emissive_glow(t_idx: u32) -> vec3<f32> {
@@ -710,7 +732,7 @@ fn horizon_color(view_dir: vec3<f32>, sun_dir: vec3<f32>) -> vec3<f32> {
 
 /// Haze colour and amount for a point, evaluated per vertex.
 fn aerial_fog(world_pos: vec3<f32>) -> vec4<f32> {
-    if uniforms.is_underwater > 0.5 {
+    if uniforms.is_underwater > 0.5 || uniforms.fog_far <= 0.0 {
         return vec4<f32>(0.0);
     }
     let to_frag = world_pos - uniforms.camera_pos;
@@ -1148,7 +1170,8 @@ fn shade(in: VertexOutput, texel: vec3<f32>, traced: f32, pbr: vec4<f32>, gi: ve
     // ── Ray-marched global illumination and reflections ───────────────────
     // Both need the voxel grid and are limited to what is near the camera.
     let grid_on = (params.x > 0.5 || params.w > 0.5) && uniforms.is_underwater < 0.5 && in.fog.a < 0.98;
-    let noise = pixel_hash(in.clip_position.xy);
+    // World-space hash so rough-lobe jitter stays put when the camera moves.
+    let noise = world_hash(in.world_pos);
     if grid_on && dist < GI_RANGE {
         let fade = 1.0 - smoothstep(GI_RANGE * 0.6, GI_RANGE, dist);
         light += gi * fade * (1.0 - metallic);
@@ -1181,7 +1204,7 @@ fn shade(in: VertexOutput, texel: vec3<f32>, traced: f32, pbr: vec4<f32>, gi: ve
         refl_dir = normalize(refl_dir + geo_normal * max(0.0, 0.05 - dot(refl_dir, geo_normal)));
         // A cheap stand-in for a rough lobe: wobble the ray by roughness.
         let wobble = vec3<f32>(noise - 0.5, fract(noise * 7.31) - 0.5, fract(noise * 13.7) - 0.5);
-        refl_dir = normalize(refl_dir + wobble * alpha * 0.6);
+        refl_dir = normalize(refl_dir + wobble * alpha * 0.35);
         let sky_vis = mix(0.12, 1.0, in.sun.a);
         var env = sky_color(refl_dir) * sky_vis;
         if grid_on && dist < REFLECTION_RANGE {
@@ -1228,13 +1251,22 @@ fn shade(in: VertexOutput, texel: vec3<f32>, traced: f32, pbr: vec4<f32>, gi: ve
 /// terrain. Sun visibility comes from the deferred shadow mask.
 @fragment
 fn fs_opaque(in: VertexOutput) -> @location(0) vec4<f32> {
-    let tex = textureSample(texture_atlas, texture_sampler, fract(in.uv), i32(in.tex_index));
+    let uv = fract(in.uv);
+    let tex = textureSample(texture_atlas, texture_sampler, uv, i32(in.tex_index));
     let footprint = max(length(dpdx(in.world_pos)), length(dpdy(in.world_pos)));
     var traced = 1.0;
     if sun_trace_wanted(in) {
         traced = masked_visibility(in, footprint);
     }
-    let pbr = textureSample(texture_atlas, texture_sampler, fract(in.uv), i32(in.tex_index + PBR_LAYER_OFFSET));
+    // Bilinear PBR (normals/roughness) avoids lighting flicker under Nearest
+    // albedo; at distance fall back to filtered mips (256×256 tiles → +8 LOD).
+    let uv_grad = max(dot(dpdx(uv), dpdx(uv)), dot(dpdy(uv), dpdy(uv)));
+    let pbr_lod = max(0.5 * log2(max(uv_grad, 1e-12)) + 8.0, 0.0);
+    let pbr = select(
+        sample_atlas_bilinear(uv, i32(in.tex_index + PBR_LAYER_OFFSET)),
+        textureSampleLevel(texture_atlas, texture_sampler, uv, i32(in.tex_index + PBR_LAYER_OFFSET), pbr_lod),
+        pbr_lod > 0.5,
+    );
     let gi = gi_sample(in.clip_position.xy, in.world_pos, NORMALS[in.normal_index]);
     return shade(in, tex.rgb, traced, pbr, gi);
 }
@@ -1243,10 +1275,11 @@ fn fs_opaque(in: VertexOutput) -> @location(0) vec4<f32> {
 /// the alpha test and trace their own shadow rays.
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let tex = textureSample(texture_atlas, texture_sampler, fract(in.uv), i32(in.tex_index));
+    let uv = fract(in.uv);
+    let tex = textureSample(texture_atlas, texture_sampler, uv, i32(in.tex_index));
     let traced = traced_visibility(in);
     if tex.a < 0.5 { discard; }
-    let pbr = textureSample(texture_atlas, texture_sampler, fract(in.uv), i32(in.tex_index + PBR_LAYER_OFFSET));
+    let pbr = sample_atlas_bilinear(uv, i32(in.tex_index + PBR_LAYER_OFFSET));
     // Not in the depth prepass, so the deferred GI has no samples for them.
     return shade(in, tex.rgb, traced, pbr, vec3<f32>(0.0));
 }

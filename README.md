@@ -51,10 +51,15 @@ TCP multiplayer.
 
 ### World
 
-- Deterministic, seed-based generation: 22 biomes (plains, forests, taiga,
-  jungle, savanna, desert, badlands, mountains, snowy peaks, swamps,
-  mushroom fields, cherry groves, oceans, rivers, lakes, islands and more),
-  caves, ores, trees and structures.
+- Deterministic, seed-based generation: 23 biomes (plains, forests, taiga,
+  jungle, savanna, desert, badlands, mountains, snowy peaks, volcanoes,
+  swamps, mushroom fields, cherry groves, oceans, rivers, lakes, islands and
+  more), caves, ores, trees and structures.
+- Dramatic "Vista" terrain (generator version 3, the default for new worlds):
+  sharp snow-capped alpine ranges, basalt volcanoes with glowing lava craters,
+  tall stratified red and painted-pink mesas cut by deep canyons, eroded hoodoo
+  spires, wind-blown dunes, blossom-covered islands and wooded islets in lakes.
+  Existing saves keep the generator version they were created with.
 - 16 × 256 × 16 chunk columns split into 16³ subchunks; 32-chunk render
   distance.
 - Multi-threaded, distance-prioritised chunk generation and meshing with
@@ -159,7 +164,7 @@ Minerust/
 ├── .github/       CI and release workflows, issue/PR templates, community files
 ├── assets/        Texture atlas, item data, fonts, menu art
 ├── docs/          Project documentation
-├── examples/      mesh_bench, world_map, cave_slice
+├── examples/      mesh_bench, world_map, cave_slice, find_volcano
 ├── src/
 │   ├── app/       Event loop, initialisation, input, per-frame update and render
 │   ├── core/      Blocks, items, biomes, chunks
