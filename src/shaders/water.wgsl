@@ -50,17 +50,31 @@ struct Uniforms {
 // terrain.wgsl): one cell word per 4×4×4 brick (empty: leap, full: hit at the
 // brick entry), and an incremental column walk inside partly filled bricks.
 // Unlike a shadow ray it needs the *first* hit: its distance, the face it
-// entered through and what the column looks like there.
+// entered through and what the column looks like there. On leaving the near
+// window the ray continues through the full-range far height field below.
 struct ShadowGrid {
     params: vec4<f32>,
     slots: array<vec4<i32>, 256>,
 };
 @group(0) @binding(14) var<storage, read> shadow_bits: array<u32>;
 @group(0) @binding(15) var<storage, read> shadow_grid: ShadowGrid;
-// Header word + sorted records: (subchunk_x, subchunk_y, subchunk_z, pad,
-// 128 u32 occupancy words). Records exist only for non-empty subchunks.
-// Reflection tracing uses the voxel shadow grid bound above.
 
+/// Coarse continuation over the whole render distance. Its direct toroidal
+/// indexing and chunk/tile height leaps keep far rays cheap; no sparse-list
+/// lookup or CPU sorting is involved.
+struct FarGrid {
+    /// x: highest caster, y: water reflections enabled, z: sun shadows enabled.
+    params: vec4<f32>,
+    slots: array<vec4<i32>, 4096>,
+    heights: array<u32>,
+};
+@group(0) @binding(16) var<storage, read> far_grid: FarGrid;
+/// Per far block column: top layer in bits 0..8, wall layer in bits 8..16.
+@group(0) @binding(17) var<storage, read> far_materials: array<u32>;
+
+const FAR_GRID_CHUNKS: i32 = 64;
+const FAR_SLOT_WORDS: u32 = 80u;
+const FAR_MAX_STEPS: i32 = 384;
 const GRID_SLOT_WORDS: u32 = 2320u;
 const GRID_BIT_WORDS: u32 = 2048u;
 const GRID_COLUMN_WORDS: u32 = 8u;
@@ -134,9 +148,10 @@ fn grid_hit_layer(slot_base: u32, column_id: u32, hit_y: u32) -> u32 {
 /// incremental 3-D brick DDA as sun shadows (`trace_sun_near` in
 /// terrain.wgsl), keeping track of the face each brick and column is
 /// entered through.
-fn trace_reflection(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> ReflectionHit {
+fn trace_reflection_near(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> ReflectionHit {
     var result: ReflectionHit;
     result.found = false;
+    result.t = 0.0;
     // `params.w`: the grid is being streamed for reflections.
     if shadow_grid.params.w < 0.5 || dir.y <= 0.0 {
         return result;
@@ -168,6 +183,7 @@ fn trace_reflection(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> Reflection
     for (var i = 0; i < GRID_MAX_ITERATIONS; i++) {
         let y = origin.y + dir.y * t;
         if y >= top || t > max_t {
+            result.t = t;
             return result;
         }
         let chunk = brick.xz >> vec2<u32>(2u);
@@ -178,6 +194,7 @@ fn trace_reflection(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> Reflection
             slot_valid = slot.x == chunk.x && slot.y == chunk.y;
         }
         if !slot_valid {
+            result.t = t;
             return result;
         }
         let slot_base = u32(index) * GRID_SLOT_WORDS;
@@ -273,7 +290,142 @@ fn trace_reflection(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> Reflection
         brick += select(vec3<i32>(0), brick_step, axis);
         entry_normal = select(vec3<f32>(0.0), step_normal, axis);
     }
+    result.t = t;
     return result;
+}
+
+/// Exit of a square in the far 2-D DDA: ray parameter and entered side (x,z).
+fn far_square_exit(
+    cell: vec2<i32>,
+    size: f32,
+    origin: vec2<f32>,
+    inv_dir: vec2<f32>,
+    step: vec2<i32>,
+    offset: vec2<i32>,
+    moving: vec2<bool>,
+) -> vec3<f32> {
+    let exits = select(
+        vec2<f32>(1e30),
+        (vec2<f32>(cell + offset) * size - origin) * inv_dir,
+        moving,
+    );
+    if exits.x <= exits.y {
+        return vec3<f32>(exits.x, -f32(step.x), 0.0);
+    }
+    return vec3<f32>(exits.y, 0.0, -f32(step.y));
+}
+
+/// First hit in the far height field. Each column is a solid prism up to its
+/// highest caster. Above a tile/chunk top the ray crosses it in one leap.
+fn trace_reflection_far(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> ReflectionHit {
+    var result: ReflectionHit;
+    result.found = false;
+    result.t = max_t;
+    result.normal = vec3<f32>(0.0, -1.0, 0.0);
+    result.layer = 0u;
+    if far_grid.params.y < 0.5 {
+        return result;
+    }
+    let top = far_grid.params.x;
+    let positive = dir.xz > vec2<f32>(0.0);
+    let moving = abs(dir.xz) > vec2<f32>(1e-5);
+    let inv_dir = 1.0 / select(vec2<f32>(1.0), dir.xz, moving);
+    let step = select(vec2<i32>(-1), vec2<i32>(1), positive);
+    let column_delta = select(vec2<f32>(1e30), abs(inv_dir), moving);
+    let offset = select(vec2<i32>(0), vec2<i32>(1), positive);
+
+    var t = 0.0;
+    var column = vec2<i32>(floor(origin.xz));
+    var t_column = select(
+        vec2<f32>(1e30),
+        (vec2<f32>(column + offset) - origin.xz) * inv_dir,
+        moving,
+    );
+    var column_normal = vec3<f32>(0.0, -1.0, 0.0);
+    var slot_index = -1;
+    var slot = vec4<i32>(0);
+    var slot_valid = false;
+
+    for (var i = 0; i < FAR_MAX_STEPS; i++) {
+        let y = origin.y + dir.y * t;
+        if y >= top || t > max_t {
+            result.t = t;
+            return result;
+        }
+        let chunk = column >> vec2<u32>(4u);
+        let index = (chunk.x & (FAR_GRID_CHUNKS - 1)) + (chunk.y & (FAR_GRID_CHUNKS - 1)) * FAR_GRID_CHUNKS;
+        if index != slot_index {
+            slot_index = index;
+            slot = far_grid.slots[index];
+            slot_valid = slot.x == chunk.x && slot.y == chunk.y;
+        }
+        if !slot_valid {
+            result.t = t;
+            return result;
+        }
+
+        let base = u32(index) * FAR_SLOT_WORDS;
+        let local = column & vec2<i32>(15);
+        let packed = u32(local.y * 16 + local.x);
+        var leap = vec3<f32>(-1.0, 0.0, 0.0);
+        if y >= f32(slot.z) {
+            leap = far_square_exit(chunk, 16.0, origin.xz, inv_dir, step, offset, moving);
+        } else if y >= f32(far_grid.heights[base + u32((local.y >> 2) * 4 + (local.x >> 2))]) {
+            leap = far_square_exit(column >> vec2<u32>(2u), 4.0, origin.xz, inv_dir, step, offset, moving);
+        } else {
+            let height = (far_grid.heights[base + 16u + (packed >> 2u)] >> ((packed & 3u) * 8u)) & 0xffu;
+            if y < f32(height) {
+                result.found = true;
+                result.t = t;
+                result.normal = column_normal;
+                let material = far_materials[u32(index) * 256u + packed];
+                let near_top = u32(max(floor(y), 0.0)) + 2u >= height;
+                result.layer = select((material >> 8u) & 0xffu, material & 0xffu, near_top);
+                return result;
+            }
+        }
+        if leap.x >= 0.0 {
+            t = max(t, leap.x);
+            column_normal = vec3<f32>(leap.y, 0.0, leap.z);
+            column = vec2<i32>(floor(origin.xz + dir.xz * (t + GRID_STEP_EPSILON)));
+            t_column = select(
+                vec2<f32>(1e30),
+                (vec2<f32>(column + offset) - origin.xz) * inv_dir,
+                moving,
+            );
+            continue;
+        }
+
+        if t_column.x <= t_column.y {
+            t = t_column.x;
+            t_column.x += column_delta.x;
+            column.x += step.x;
+            column_normal = vec3<f32>(-f32(step.x), 0.0, 0.0);
+        } else {
+            t = t_column.y;
+            t_column.y += column_delta.y;
+            column.y += step.y;
+            column_normal = vec3<f32>(0.0, 0.0, -f32(step.y));
+        }
+    }
+    result.t = t;
+    return result;
+}
+
+/// Exact near voxels first, then the coarse full-range height field from the
+/// precise handoff distance. Short rays retain the old, fast path.
+fn trace_reflection(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> ReflectionHit {
+    let near = trace_reflection_near(origin, dir, max_t);
+    if near.found || near.t >= max_t || dir.y <= 0.0 {
+        return near;
+    }
+    let handoff = near.t + GRID_STEP_EPSILON;
+    if handoff >= max_t {
+        return near;
+    }
+    var far = trace_reflection_far(origin + dir * handoff, dir, max_t - handoff);
+    far.t += handoff;
+    return far;
 }
 
 /// Colour of a reflected hit: the lit scene when the point is visible on

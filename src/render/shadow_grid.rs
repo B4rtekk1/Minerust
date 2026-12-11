@@ -128,6 +128,8 @@ pub const FAR_SLOTS: usize = (FAR_GRID_CHUNKS * FAR_GRID_CHUNKS) as usize;
 /// 256 block-column heights packed four per word (u8, one past the highest
 /// shadow caster, 255 at most).
 pub const FAR_HEIGHTS_PER_SLOT: usize = 16 + COLUMNS / 4;
+/// Packed top/wall atlas layers per block column, used by water reflections.
+pub const FAR_MATERIALS_PER_SLOT: usize = COLUMNS;
 /// Sun shadows reach this far: exact through the near grid, coarse (one
 /// height per 4×4 block column) beyond it. Mirrors `params.y`.
 pub const FAR_SHADOW_DISTANCE: f32 = 448.0;
@@ -451,6 +453,33 @@ pub fn far_column_heights(chunk: &Chunk) -> [u32; FAR_HEIGHTS_PER_SLOT] {
     heights
 }
 
+/// Top and side atlas layers for every far block column. The height field
+/// already identifies the visible top block; a few blocks lower gives cliffs
+/// a useful wall colour without storing a second voxel grid.
+fn far_column_materials(
+    chunk: &Chunk,
+    heights: &[u32; FAR_HEIGHTS_PER_SLOT],
+) -> [u32; FAR_MATERIALS_PER_SLOT] {
+    let mut materials = [0u32; FAR_MATERIALS_PER_SLOT];
+    for lz in 0..CHUNK_SIZE {
+        for lx in 0..CHUNK_SIZE {
+            let column = column_index(lx, lz);
+            let height = (heights[16 + column / 4] >> ((column % 4) * 8)) & 0xff;
+            if height == 0 {
+                continue;
+            }
+            let top = chunk.get_block(lx, height as i32 - 1, lz);
+            let wall_y = (height as i32 - 1 - WALL_DEPTH).max(0);
+            let wall = match chunk.get_block(lx, wall_y, lz) {
+                block if casts_shadow(block) => block,
+                _ => top,
+            };
+            materials[column] = top.tex_top() as u32 | (wall.tex_side() as u32) << 8;
+        }
+    }
+    materials
+}
+
 /// Sum of the subchunk block-edit counters: changes only when a block of
 /// the column changes (not when a neighbour's lighting re-meshes it).
 fn column_version(chunk: &Chunk) -> u64 {
@@ -504,6 +533,8 @@ struct FarSlot {
     version: u64,
     /// One past the chunk's highest shadow caster.
     max_y: u32,
+    /// Water materials were uploaded for this tag and version.
+    materials_valid: bool,
 }
 
 /// Coarse height field covering the whole view distance (`FarGrid` in
@@ -511,10 +542,12 @@ struct FarSlot {
 /// each with one height per 4×4-block column. Shadow rays that leave the
 /// near grid, and pixels beyond it, continue here.
 ///
-/// GPU layout: params (x: highest caster, y: unused, z: enabled), then
-/// [`FAR_SLOTS`] `[cx, cz, max_y, 0]` tags, then 16 heights per slot.
+/// GPU layout: params (x: highest caster, y: water reflections, z: shadows),
+/// then [`FAR_SLOTS`] `[cx, cz, max_y, 0]` tags and height words. A separate
+/// buffer stores top/wall atlas layers for water's off-screen far hits.
 struct FarGrid {
     buffer: wgpu::Buffer,
+    materials: wgpu::Buffer,
     slots: Vec<FarSlot>,
     params: [f32; 4],
     params_dirty: bool,
@@ -529,7 +562,13 @@ impl FarGrid {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
-            slots: vec![FarSlot { tag: (EMPTY_TAG, EMPTY_TAG), version: 0, max_y: 0 }; FAR_SLOTS],
+            materials: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Far Water Reflection Materials"),
+                size: (FAR_SLOTS * FAR_MATERIALS_PER_SLOT * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            slots: vec![FarSlot { tag: (EMPTY_TAG, EMPTY_TAG), version: 0, max_y: 0, materials_valid: false }; FAR_SLOTS],
             params: [0.0; 4],
             params_dirty: true,
         }
@@ -548,6 +587,7 @@ impl FarGrid {
         for index in 0..FAR_SLOTS {
             if self.slots[index].tag != (EMPTY_TAG, EMPTY_TAG) {
                 self.slots[index].tag = (EMPTY_TAG, EMPTY_TAG);
+                self.slots[index].materials_valid = false;
                 self.write_tag(queue, index, [EMPTY_TAG, EMPTY_TAG, 0, 0]);
             }
         }
@@ -555,14 +595,24 @@ impl FarGrid {
     }
 
     /// Streams changed chunks of the window around `(center_cx, center_cz)`,
-    /// nearest first.
-    fn update(&mut self, queue: &wgpu::Queue, world: &World, center_cx: i32, center_cz: i32, enabled: bool) {
-        let enabled_flag = f32::from(u8::from(enabled));
-        if self.params[2] != enabled_flag {
-            self.params[2] = enabled_flag;
+    /// nearest first. Shadow and reflection enable bits are independent so
+    /// `MINERUST_FAR_SHADOWS=off` does not remove water's world-space data.
+    fn update(
+        &mut self,
+        queue: &wgpu::Queue,
+        world: &World,
+        center_cx: i32,
+        center_cz: i32,
+        shadows: bool,
+        reflections: bool,
+    ) {
+        let flags = [f32::from(u8::from(reflections)), f32::from(u8::from(shadows))];
+        if self.params[1] != flags[0] || self.params[2] != flags[1] {
+            self.params[1] = flags[0];
+            self.params[2] = flags[1];
             self.params_dirty = true;
         }
-        if enabled {
+        if shadows || reflections {
             let half = FAR_GRID_CHUNKS / 2;
             let mut pending: Vec<(i32, i32, i32, u64)> = Vec::new();
             for cx in center_cx - half..center_cx + half {
@@ -572,13 +622,17 @@ impl FarGrid {
                         Some(chunk) => {
                             let version = column_version(chunk);
                             let slot = self.slots[index];
-                            if slot.tag != (cx, cz) || slot.version != version {
+                            if slot.tag != (cx, cz)
+                                || slot.version != version
+                                || (reflections && !slot.materials_valid)
+                            {
                                 let d = (cx - center_cx).abs().max((cz - center_cz).abs());
                                 pending.push((d, cx, cz, version));
                             }
                         }
                         None if self.slots[index].tag != (EMPTY_TAG, EMPTY_TAG) => {
                             self.slots[index].tag = (EMPTY_TAG, EMPTY_TAG);
+                            self.slots[index].materials_valid = false;
                             self.write_tag(queue, index, [EMPTY_TAG, EMPTY_TAG, 0, 0]);
                             self.params_dirty = true;
                         }
@@ -596,8 +650,16 @@ impl FarGrid {
                     (FAR_HEIGHTS_OFFSET + index * FAR_HEIGHTS_PER_SLOT * 4) as u64,
                     bytemuck::cast_slice(&heights),
                 );
+                if reflections {
+                    let materials = far_column_materials(&world.chunks[&(cx, cz)], &heights);
+                    queue.write_buffer(
+                        &self.materials,
+                        (index * FAR_MATERIALS_PER_SLOT * 4) as u64,
+                        bytemuck::cast_slice(&materials),
+                    );
+                }
                 self.write_tag(queue, index, [cx, cz, max_y as i32, 0]);
-                self.slots[index] = FarSlot { tag: (cx, cz), version, max_y };
+                self.slots[index] = FarSlot { tag: (cx, cz), version, max_y, materials_valid: reflections };
                 self.params_dirty = true;
             }
         }
@@ -760,9 +822,14 @@ impl ShadowGrid {
         &self.header_buffer
     }
 
-    /// The far height field (`FarGrid` in shadow_mask.wgsl).
+    /// The far height field (`FarGrid` in shadow_mask.wgsl and water.wgsl).
     pub fn far_buffer(&self) -> &wgpu::Buffer {
         &self.far.buffer
+    }
+
+    /// Top/wall materials matching the far height field's block columns.
+    pub fn far_material_buffer(&self) -> &wgpu::Buffer {
+        &self.far.materials
     }
 
     /// Forgets every uploaded column (new or loaded world).
@@ -909,11 +976,17 @@ impl ShadowGrid {
             queue.write_buffer(&self.header_buffer, 0, bytemuck::bytes_of(&*self.header));
             self.header_dirty = false;
         }
-        // The far field serves sun shadows only.
         if std::mem::take(&mut self.far_clear_pending) {
             self.far.clear(queue);
         }
-        self.far.update(queue, world, center_cx, center_cz, shadows && !self.far_disabled);
+        self.far.update(
+            queue,
+            world,
+            center_cx,
+            center_cz,
+            shadows && !self.far_disabled,
+            reflections,
+        );
     }
 
     /// Records a GPU rebuild of the conservative brick distance field.
@@ -989,6 +1062,20 @@ fn sdf_storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntr
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn far_materials_describe_column_top_and_wall() {
+        let mut chunk = Chunk::new(0, 0);
+        chunk.set_block_raw(3, 66, 5, BlockType::Stone);
+        chunk.set_block_raw(3, 70, 5, BlockType::Grass);
+        chunk.rebuild_metadata();
+        let heights = far_column_heights(&chunk);
+        let materials = far_column_materials(&chunk, &heights);
+        let material = materials[column_index(3, 5)];
+        assert_eq!(material & 0xff, BlockType::Grass.tex_top() as u32);
+        assert_eq!((material >> 8) & 0xff, BlockType::Stone.tex_side() as u32);
+        assert!(materials[column_index(0, 0)] == 0);
+    }
 
     #[test]
     fn sdf_rebuild_scheduling_prioritizes_urgent_and_delays_streaming() {
@@ -1105,6 +1192,10 @@ mod tests {
         }
         assert!(include_str!("../shaders/voxel_sdf.wgsl")
             .contains(&format!("const SDF_RADIUS: i32 = {SDF_RADIUS};")));
+        let water = include_str!("../shaders/water.wgsl");
+        assert!(water.contains(&format!("const FAR_GRID_CHUNKS: i32 = {FAR_GRID_CHUNKS};")));
+        assert!(water.contains(&format!("const FAR_SLOT_WORDS: u32 = {FAR_HEIGHTS_PER_SLOT}u;")));
+        assert!(water.contains("far_grid.params.y"));
         let mask = include_str!("../shaders/shadow_mask.wgsl");
         assert!(mask.contains(&format!("const FAR_GRID_CHUNKS: i32 = {FAR_GRID_CHUNKS};")));
         assert!(mask.contains(&format!("const FAR_SLOT_WORDS: u32 = {FAR_HEIGHTS_PER_SLOT}u;")));

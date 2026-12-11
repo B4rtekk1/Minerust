@@ -89,6 +89,11 @@ how many draws run; otherwise unused draw slots are cleared to empty draws.
 Sun shadows, reflections, GI bounces and water reflections all trace rays
 through the same occupancy grid (`src/render/shadow_grid.rs`): one bit per
 block for a 16 × 16 chunk window around the player, plus a brick (4 × 4 × 4)
-distance field that lets rays skip empty space. Ray cost grows with the
-number of bricks and blocks visited, so it is the main lever for GPU time;
-see [profiling.md](profiling.md) for how to measure it.
+distance field that lets rays skip empty space. Water and shadow rays continue
+from their exact near-grid exit point into the 64 × 64 chunk far height field.
+Its per-chunk and per-tile height leaps cover the whole render distance without
+a sparse-list search; water additionally reads per-column top/wall materials,
+so off-screen and distant terrain remains visible in reflections. Far hits are
+height-field approximations (no caves or overhangs), while near hits remain
+exact. Ray cost grows with the number of bricks and blocks visited, so it is
+the main lever for GPU time; see [profiling.md](profiling.md) for measurement.

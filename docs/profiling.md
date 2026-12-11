@@ -20,7 +20,8 @@ MINERUST_AUTOSTART=12345 MINERUST_BENCH=30 cargo run --release
 
 | Variable | Effect |
 |---|---|
-| `MINERUST_AUTOSTART=<seed>` | Skips the menu and enters a fresh world with this seed |
+| `--seed <seed>` | Skips the menu and enters a fresh world with this seed |
+| `MINERUST_AUTOSTART=<seed>` | Same as `--seed`, for scripts and benchmarks |
 | `MINERUST_BENCH=<seconds>` | Runs the benchmark for this long, then prints the report and exits |
 | `MINERUST_BENCH_SPEED=<blocks/s>` | Flight speed of the default scenario (default 20), which keeps streaming and meshing busy |
 | `MINERUST_BENCH_VIEW=horizon` | Hovers above spawn and slowly turns looking at the horizon: rendering cost without streaming |

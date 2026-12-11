@@ -18,7 +18,12 @@
 
 </div>
 
-<https://github.com/user-attachments/assets/3f86d46e-7a33-4144-ae3d-f78887f2b1a7>
+<div align="center">
+
+<img src="docs/images/screenshots/lake-volcano.png" alt="Zatoka z widokiem na wulkan" width="49%">
+<img src="docs/images/screenshots/painted-cliffs.png" alt="Malowane klify nad oceanem" width="49%">
+
+</div>
 
 Minerust renders large procedural voxel worlds with GPU-side culling and
 indirect drawing, ray-traces sun shadows, reflections and bounce light

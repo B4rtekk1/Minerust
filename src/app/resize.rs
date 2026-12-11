@@ -287,6 +287,14 @@ impl State {
                     binding: 15,
                     resource: self.shadow_grid.header_buffer().as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: self.shadow_grid.far_buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: self.shadow_grid.far_material_buffer().as_entire_binding(),
+                },
             ],
         });
     }

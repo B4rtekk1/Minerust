@@ -623,6 +623,8 @@ impl State {
         //   13 – full-resolution non-filterable scene depth (fragment)
         //   14 – voxel occupancy bits for reflection rays (fragment)
         //   15 – voxel grid header / slot table (fragment)
+        //   16 – full-range far height field (fragment)
+        //   17 – far-column top/wall materials (fragment)
         let water_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("water_bind_group_layout"),
@@ -717,6 +719,26 @@ impl State {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 16,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 17,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             });
 
@@ -762,6 +784,14 @@ impl State {
                 wgpu::BindGroupEntry {
                     binding: 15,
                     resource: shadow_grid.header_buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: shadow_grid.far_buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: shadow_grid.far_material_buffer().as_entire_binding(),
                 },
             ],
             label: Some("water_bind_group"),

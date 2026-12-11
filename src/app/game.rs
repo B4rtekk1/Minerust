@@ -96,6 +96,10 @@ struct Args {
     /// TCP port the dedicated server listens on.
     #[arg(long, default_value_t = 25565)]
     port: u16,
+
+    /// Skip the menu and start a fresh world with this seed.
+    #[arg(long)]
+    seed: Option<u32>,
 }
 
 #[cfg(target_os = "windows")]
@@ -404,9 +408,9 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
                     // MINERUST_AUTOSTART=<seed> enters a fixed world straight
                     // away, for reproducible profiling and benchmarks.
                     if !state.has_entered_world && state.game_state == GameState::Menu {
-                        if let Some(seed) = std::env::var("MINERUST_AUTOSTART")
+                        if let Some(seed) = args.seed.or_else(|| std::env::var("MINERUST_AUTOSTART")
                             .ok()
-                            .and_then(|s| s.parse::<u32>().ok())
+                            .and_then(|s| s.parse::<u32>().ok()))
                         {
                             state.start_new_world_with_seed(Some(seed));
                         }
