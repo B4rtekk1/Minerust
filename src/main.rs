@@ -29,7 +29,9 @@ fn setup_logger() -> Result<(), Box<dyn std::error::Error>> {
 
     let log_dir = proj_dirs.data_dir().join("logs");
     fs::create_dir_all(&log_dir)?;
-    let timestamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+    let timestamp = jiff::ZonedDateTime::now()
+        .strftime("%Y-%m-%d_%H-%M-%S")
+        .to_string();
     let log_path = log_dir.join(format!("minerust-{}.log", timestamp));
     let log_path_str = log_path
         .to_str()

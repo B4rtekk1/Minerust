@@ -1,4 +1,4 @@
-use chrono;
+use jiff::ZonedDateTime;
 use lazy_static::lazy_static;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -43,7 +43,9 @@ pub fn init_logger(log_path: &str) {
 }
 
 pub fn log(level: LogLevel, message: &str) {
-    let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let timestamp = ZonedDateTime::now()
+        .strftime("%Y-%m-%d %H:%M:%S")
+        .to_string();
     let log_message = LogMessage {
         level,
         timestamp,

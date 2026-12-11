@@ -1,0 +1,34 @@
+# RustSec audit configuration.
+#
+# RUSTSEC-2026-0253: use-after-free in `lru::LruCache::pop()` when a stored
+# key's `Drop` panics.
+#
+# `lru 0.16.4` is pulled in only by `glyphon 0.12.0`, which requires
+# `lru ^0.16.2`. There is no fixed 0.16.x release, and glyphon still pins
+# `^0.16.2` upstream, so the version cannot be bumped without vendoring.
+#
+# This is not reachable from this project:
+# - The vulnerable methods are `pop()` and `pop_entry()`. Glyphon only calls
+#   `pop_lru()` and `peek_lru()`.
+# - `pop_lru()` detaches the node before dropping the key, so it does not have
+#   the panic-safety bug.
+# - Glyphon's cache keys are plain `Copy` structs with no panicking `Drop`.
+# - Exploitation additionally requires `std::panic::catch_unwind` around the
+#   cache operation.
+#
+# RUSTSEC-2026-0192: `ttf-parser` is unmaintained.
+#
+# `ttf-parser` is pulled in transitively by both GUI/text paths:
+# - `glyphon -> cosmic-text -> fontdb -> ttf-parser`
+# - `winit -> sctk-adwaita -> ab_glyph -> owned_ttf_parser -> ttf-parser`
+#
+# All versions are affected, and the current releases of `cosmic-text`,
+# `fontdb`, `ab_glyph`, and `owned_ttf_parser` still depend on it. Replacing it
+# requires upstream migrations (e.g. cosmic-text/fontdb moving to `skrifa`).
+# The project only parses the fonts bundled in `assets/`, not untrusted input.
+#
+# Revisit when the transitive dependents switch away from `ttf-parser`.
+#
+# Revisit the lru ignore when glyphon depends on `lru >= 0.18.2`.
+[advisories]
+ignore = ["RUSTSEC-2026-0253", "RUSTSEC-2026-0192"]
