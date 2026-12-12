@@ -1,4 +1,5 @@
 mod bench;
+mod clouds;
 mod game;
 mod gi;
 mod graphics;

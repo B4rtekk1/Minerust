@@ -1582,6 +1582,15 @@ impl State {
             &god_rays_view,
         );
 
+        let cloud_renderer = super::clouds::CloudRenderer::new(
+            &device,
+            &config,
+            &uniform_buffer,
+            &ssr_hiz_view,
+            hdr_format,
+            msaa_sample_count,
+        );
+
         // ------------------------------------------------------------------ //
         // Composite pipeline (post-processing blit)
         // ------------------------------------------------------------------ //
@@ -1973,6 +1982,7 @@ impl State {
             terrain_depth_cutout_pipeline,
             shadow_mask,
             gi,
+            cloud_renderer,
             player_model_pipeline,
             water_pipeline,
             glass_pipeline,

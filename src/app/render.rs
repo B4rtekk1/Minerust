@@ -612,6 +612,10 @@ impl State {
             write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 6, 7);
         }
 
+        if render_world_scene {
+            self.cloud_renderer.encode_march(&mut encoder);
+        }
+
         // ── Opaque shading pass ───────────────────────────────────────────── //
         // Renders: terrain (depth `Equal`, prepass depth) → remote player
         // models → sky dome → sun/moon. Writes to the 4× MSAA color target
@@ -710,6 +714,13 @@ impl State {
             opaque_pass.draw_indexed(0..6, 0, 0..1);
         }
 
+        if render_world_scene {
+            self.cloud_renderer.encode_composite(
+                &mut encoder,
+                &self.msaa_texture_view,
+                (self.msaa_samples > 1).then_some(&self.ssr_color_view),
+            );
+        }
         self.copy_single_sample_color(&mut encoder, &self.ssr_color_view);
 
         if render_world_scene {

@@ -368,6 +368,8 @@ pub struct State {
     pub shadow_mask: super::shadow_mask::ShadowMask,
     /// Deferred, denoised one-bounce GI (group 3 of the terrain pipelines).
     pub gi: super::gi::Gi,
+    /// Quarter-resolution volumetric clouds and their depth-aware compositor.
+    pub cloud_renderer: super::clouds::CloudRenderer,
     /// Legacy vertex-input pipeline used only by dynamic player models.
     pub player_model_pipeline: wgpu::RenderPipeline,
     /// Water-only translucent pipeline (writes depth; glass is discarded).
@@ -877,9 +879,33 @@ mod depth_resolve_tests {
     }
 
     #[test]
+    fn sun_shader_parses_and_validates() {
+        let source = include_str!("../shaders/sun.wgsl");
+        let module = wgpu::naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{e:?}"));
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    }
+
+    #[test]
     fn god_rays_shader_parses_and_validates() {
         let source = minerust::render::shadow_grid::god_rays_source();
         let module = wgpu::naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{e:?}"));
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    }
+
+    #[test]
+    fn clouds_shader_parses_and_validates() {
+        let source = include_str!("../shaders/clouds.wgsl");
+        let module = wgpu::naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{e:?}"));
         wgpu::naga::valid::Validator::new(
             wgpu::naga::valid::ValidationFlags::all(),
             wgpu::naga::valid::Capabilities::all(),

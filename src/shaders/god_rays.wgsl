@@ -64,18 +64,15 @@ const SHADOW_TRACE_DISTANCE: f32 = 64.0;
 
 // Few, jittered steps: the `denoise` pass below and the composite's
 // depth-aware upsample smooth the remaining noise.
-const MARCH_STEPS: i32 = 7;
+const MARCH_STEPS: i32 = 9;
 const MARCH_DISTANCE: f32 = 96.0;
 const SCATTERING: f32 = 0.02;
-const HG_G: f32 = 0.55;
-const SHAFT_BASELINE: f32 = 0.7;
-const SHADOW_DARKENING: f32 = 0.3;
+const HG_G: f32 = 0.68;
+const AMBIENT_SCATTER: f32 = 0.045;
 const NEAR_SHAFT_FADE_START: f32 = 0.5;
 const NEAR_SHAFT_FADE_END: f32 = 3.0;
-const SHADOW_FADE_START: f32 = 2.0;
-const SHADOW_FADE_END: f32 = 12.0;
-// Final brightness of the shafts.
-const INTENSITY: f32 = 2.6;
+const SHAFT_DISTANCE_FADE: f32 = 220.0;
+const INTENSITY: f32 = 3.6;
 
 fn interleaved_gradient_noise(pixel: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(pixel, vec2<f32>(0.06711056, 0.00583715))));
@@ -129,8 +126,8 @@ fn march(texel: vec2<u32>, out_size: vec2<u32>) -> vec4<f32> {
         return vec4<f32>(vec3<f32>(0.0), MARCH_DISTANCE);
     }
     // Shafts read best with a low sun; at noon they are kept but subtler.
-    let sun_strength = smoothstep(0.02, 0.12, sun_dir.y)
-        * mix(1.0, 0.75, smoothstep(0.35, 0.9, sun_dir.y));
+    let sun_strength = smoothstep(0.008, 0.10, sun_dir.y)
+        * mix(1.0, 0.82, smoothstep(0.35, 0.9, sun_dir.y));
     let moon_strength = clamp(uniforms.moon_intensity, 0.0, 1.0) * 0.25;
     let rain = clamp(uniforms.rain_factor, 0.0, 1.0);
     let light_strength = select(sun_strength, moon_strength, use_moon) * (1.0 - 0.65 * rain);
@@ -155,9 +152,12 @@ fn march(texel: vec2<u32>, out_size: vec2<u32>) -> vec4<f32> {
     let g2 = HG_G * HG_G;
     let hg = max(1.0 + g2 - 2.0 * HG_G * cos_theta, 1e-3);
     let phase = (1.0 - g2) / (12.56637 * hg * sqrt(hg)) + 0.06;
-    let sun_color = mix(vec3<f32>(1.0, 0.62, 0.32), vec3<f32>(1.0, 0.93, 0.80),
-        smoothstep(0.06, 0.55, sun_dir.y));
-    let light_color = select(sun_color, vec3<f32>(0.42, 0.56, 1.0), use_moon);
+    let sun_color = mix(vec3<f32>(1.0, 0.48, 0.24), vec3<f32>(1.0, 0.94, 0.82),
+        smoothstep(0.04, 0.50, sun_dir.y));
+    let moon_color = vec3<f32>(0.48, 0.62, 1.0);
+    let light_color = select(sun_color, moon_color, use_moon);
+    let horizon_haze = 1.0
+        + (1.0 - smoothstep(0.02, 0.35, abs(ray_dir.y))) * 0.35;
 
     let jitter = interleaved_gradient_noise(vec2<f32>(texel));
     let trace_distance = min(shadow_grid.params.y, SHADOW_TRACE_DISTANCE);
@@ -175,20 +175,19 @@ fn march(texel: vec2<u32>, out_size: vec2<u32>) -> vec4<f32> {
         let distance = distance0 + jitter * step_length;
         let sample_pos = uniforms.camera_pos + ray_dir * distance;
         let height = sample_pos.y - uniforms.water_level;
-        let density = exp(-max(height, 0.0) / 48.0);
+        let density = exp(-max(height, 0.0) / 48.0) * horizon_haze;
         let segment = 1.0 - exp(-density * SCATTERING * step_length);
         // Samples above every occluder are always lit; skip the trace.
         var visible = 1.0;
         if sample_pos.y < shadow_grid.params.z {
             visible = light_visible(sample_pos, light_dir, trace_distance);
         }
-        let shadow_contrast = visible - SHAFT_BASELINE;
-        let contribution_fade = select(
-            smoothstep(SHADOW_FADE_START, SHADOW_FADE_END, distance) * SHADOW_DARKENING,
-            smoothstep(NEAR_SHAFT_FADE_START, NEAR_SHAFT_FADE_END, distance),
-            shadow_contrast >= 0.0
-        );
-        shaft_scattering += transmittance * segment * shadow_contrast * contribution_fade;
+        // Keep a faint atmospheric veil in shadow while concentrating most
+        // of the energy in light-visible gaps between terrain silhouettes.
+        let direct_scatter = mix(AMBIENT_SCATTER, 1.0, visible);
+        let near_fade = smoothstep(NEAR_SHAFT_FADE_START, NEAR_SHAFT_FADE_END, distance);
+        let distance_fade = exp(-distance / SHAFT_DISTANCE_FADE);
+        shaft_scattering += transmittance * segment * direct_scatter * near_fade * distance_fade;
         transmittance *= 1.0 - segment;
     }
 

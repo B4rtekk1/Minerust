@@ -192,6 +192,12 @@ impl State {
         self.surface.configure(&self.device, &self.config);
         self.recreate_size_dependent_targets();
         self.recreate_ssr_hiz_targets();
+        self.cloud_renderer.resize(
+            &self.device,
+            &self.config,
+            &self.uniform_buffer,
+            &self.ssr_hiz_view,
+        );
         self.viewport.update(
             &self.queue,
             Resolution {

@@ -79,32 +79,36 @@ fn fs_sun(in: VertexOutput) -> @location(0) vec4<f32> {
         discard;
     }
 
-    let sunset_factor = clamp(1.0 - abs(sun_height), 0.0, 1.0);
-    let air_mass = 1.0 / max(0.10, sun_height + 0.13);
-    let extinction = exp(-vec3<f32>(0.022, 0.052, 0.115) * air_mass * 0.9);
+    let sunset_factor = 1.0 - smoothstep(0.08, 0.72, sun_height);
+    let air_mass = clamp(1.0 / max(0.14, sun_height + 0.14), 1.0, 7.0);
+    let extinction = exp(-vec3<f32>(0.018, 0.043, 0.095) * air_mass * 0.9);
     let base_color = vec3<f32>(1.20, 1.14, 1.05) * extinction;
-    let reddening = clamp((air_mass - 1.0) * 0.35, 0.0, 1.0);
+    let reddening = smoothstep(1.0, 5.5, air_mass);
 
     let disk_radius = 0.025;
-    let disk_mask = smoothstep(disk_radius + 0.0015, disk_radius - 0.0015, dist);
+    let disk_mask = 1.0 - smoothstep(disk_radius - 0.0015, disk_radius + 0.0015, dist);
     let disk_n = clamp(dist / disk_radius, 0.0, 1.0);
-    let limb_darkening = mix(1.08, 0.90, pow(disk_n, 1.55));
-    let disk_color = base_color * limb_darkening;
+    let limb_darkening = mix(1.14, 0.76, pow(disk_n, 1.65));
+    let solar_rim = exp(-pow((disk_n - 0.91) / 0.065, 2.0));
+    let rim_color = mix(vec3<f32>(1.0, 0.46, 0.19), vec3<f32>(1.0, 0.82, 0.54),
+        smoothstep(0.02, 0.38, sun_height));
+    let disk_color = base_color * limb_darkening + rim_color * solar_rim * 0.18;
 
-    let inner_halo = exp(-pow(dist / (disk_radius * 2.2), 2.0));
-    let outer_radius = mix(0.10, 0.16, sunset_factor);
-    let outer_halo = exp(-pow(dist / outer_radius, 2.0));
-    let halo_tint = mix(base_color, vec3<f32>(1.0, 0.72, 0.50), reddening * 0.8);
+    let inner_halo = exp(-pow(dist / (disk_radius * 2.0), 2.0));
+    let outer_radius = mix(0.085, 0.15, sunset_factor);
+    let outer_halo = exp(-pow(dist / outer_radius, 1.35));
+    let halo_tint = mix(base_color, vec3<f32>(1.0, 0.49, 0.23), reddening * 0.88);
 
     var final_color = vec3<f32>(0.0);
-    final_color += disk_color * disk_mask * 1.75;
-    final_color += halo_tint * inner_halo * 0.16;
-    final_color += halo_tint * outer_halo * 0.06;
+    final_color += disk_color * disk_mask * 1.85;
+    final_color += rim_color * solar_rim * disk_mask * 0.12;
+    final_color += halo_tint * inner_halo * 0.20;
+    final_color += halo_tint * outer_halo * 0.045;
 
     var final_alpha = 0.0;
     final_alpha += disk_mask;
-    final_alpha += inner_halo * 0.12;
-    final_alpha += outer_halo * 0.05;
+    final_alpha += inner_halo * 0.14;
+    final_alpha += outer_halo * 0.035;
 
     if uniforms.is_underwater > 0.5 {
         final_color *= vec3<f32>(0.1, 0.4, 0.8);

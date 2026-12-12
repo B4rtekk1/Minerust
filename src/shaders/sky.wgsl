@@ -130,9 +130,9 @@ fn fbm_lite(p: vec2<f32>) -> f32 {
 // (`horizon_color` in terrain.wgsl), so distant terrain fades into the sky.
 // ---------------------------------------------------------------------------
 fn horizon_fog_color(view_dir: vec3<f32>, ap: AtmosParams) -> vec3<f32> {
-    let color = vec3<f32>(0.70, 0.84, 0.98) * ap.day
-        + vec3<f32>(0.010, 0.014, 0.034) * ap.night
-        + vec3<f32>(0.96, 0.52, 0.30) * ap.dusk * 0.55;
+    let color = vec3<f32>(0.62, 0.77, 0.94) * ap.day
+        + vec3<f32>(0.014, 0.020, 0.050) * ap.night
+        + vec3<f32>(1.00, 0.43, 0.22) * ap.dusk * 0.62;
     let flat_sun = normalize(vec3<f32>(ap.sun_dir.x, 0.0, ap.sun_dir.z) + vec3<f32>(1e-4));
     let flat_view = normalize(vec3<f32>(view_dir.x, 0.0, view_dir.z) + vec3<f32>(1e-4));
     let forward = max(dot(flat_view, flat_sun), 0.0);
@@ -144,31 +144,36 @@ fn horizon_fog_color(view_dir: vec3<f32>, ap: AtmosParams) -> vec3<f32> {
 fn sky_gradient(view_dir: vec3<f32>, ap: AtmosParams) -> vec3<f32> {
     let y = max(view_dir.y, 0.0);
     let u = 1.0 - y;
-    let u2 = u * u;
-    let w = u2 * u;                 // 1 at the horizon, falls off quickly upwards
+    let horizon = pow(u, 3.2);
+    let mid_sky = pow(u, 1.15);
     let flat_sun = normalize(vec3<f32>(ap.sun_dir.x, 0.0, ap.sun_dir.z) + vec3<f32>(1e-4));
     let flat_view = normalize(vec3<f32>(view_dir.x, 0.0, view_dir.z) + vec3<f32>(1e-4));
     let toward = clamp(dot(flat_view, flat_sun) * 0.5 + 0.5, 0.0, 1.0);
-    let toward2 = toward * toward;
+    let sunward = toward * toward;
+    let anti_sun = (1.0 - toward) * (1.0 - toward);
 
-    // Day: deep blue zenith, pale haze at the horizon, a touch of warmth
-    // around the sun.
-    let day_zenith = vec3<f32>(0.12, 0.30, 0.72);
-    let day_mid    = vec3<f32>(0.30, 0.55, 0.90);
-    let day_horiz  = vec3<f32>(0.70, 0.84, 0.98);
-    var day_col = mix(mix(day_zenith, day_mid, smoothstep(0.0, 0.5, 1.0 - y)), day_horiz, w);
-    day_col += vec3<f32>(0.16, 0.10, 0.02) * toward2 * w;
+    // A richer zenith-to-horizon gradient, with a warm aureole on the
+    // sunward horizon and cooler atmospheric haze on the opposite side.
+    let day_zenith = vec3<f32>(0.045, 0.12, 0.34);
+    let day_mid    = vec3<f32>(0.12, 0.28, 0.55);
+    let day_horiz  = mix(vec3<f32>(0.34, 0.48, 0.67), vec3<f32>(0.68, 0.52, 0.40), sunward);
+    var day_col = mix(day_zenith, day_mid, mid_sky);
+    day_col = mix(day_col, day_horiz, horizon);
+    day_col += vec3<f32>(0.24, 0.11, 0.035) * sunward * horizon * ap.day;
 
-    // Dusk: indigo above, orange on the sun side, mauve opposite it.
-    let dusk_zenith = vec3<f32>(0.09, 0.13, 0.36);
-    let dusk_horiz  = mix(vec3<f32>(0.60, 0.40, 0.60), vec3<f32>(1.00, 0.52, 0.24), toward);
-    var dusk_col = mix(dusk_zenith, dusk_horiz, u2);
-    dusk_col += vec3<f32>(1.0, 0.60, 0.28) * w * toward2 * 0.30;
+    // Dusk keeps a saturated indigo zenith while the horizon grades from
+    // peach near the sun to muted violet in the anti-solar direction.
+    let dusk_zenith = vec3<f32>(0.055, 0.075, 0.22);
+    let dusk_mid    = vec3<f32>(0.22, 0.18, 0.39);
+    let dusk_horiz  = mix(vec3<f32>(0.46, 0.30, 0.53), vec3<f32>(1.08, 0.40, 0.17), sunward);
+    var dusk_col = mix(dusk_zenith, dusk_mid, mid_sky);
+    dusk_col = mix(dusk_col, dusk_horiz, horizon);
+    dusk_col += vec3<f32>(0.32, 0.10, 0.025) * sunward * horizon;
+    dusk_col += vec3<f32>(0.035, 0.025, 0.08) * anti_sun * horizon;
 
-    // Night: near-black blue with a faint lift towards the horizon and a
-    // wash of moonlight.
-    let night_col = mix(vec3<f32>(0.004, 0.009, 0.030), vec3<f32>(0.024, 0.040, 0.092), w)
-        + vec3<f32>(0.018, 0.028, 0.058) * uniforms.moon_intensity * (0.35 + 0.65 * w);
+    // Blue-hour night with a restrained moonlit gradient.
+    let night_col = mix(vec3<f32>(0.002, 0.004, 0.016), vec3<f32>(0.018, 0.032, 0.074), horizon)
+        + vec3<f32>(0.020, 0.031, 0.066) * uniforms.moon_intensity * (0.25 + 0.75 * horizon);
 
     var col = mix(night_col, day_col, ap.day);
     col = mix(col, dusk_col, ap.dusk * 0.88);
@@ -193,55 +198,14 @@ fn sun_glow(view_dir: vec3<f32>, ap: AtmosParams) -> vec3<f32> {
     let core  = c128 * c32;         // ≈ cos^160
     let inner = c32 * c4;           // ≈ cos^36
     let outer = c8;
-    let halo  = c2 * sqrt(cos_s) * 0.03;   // cos^2.5
+    let broad = c2 * sqrt(cos_s);   // soft atmospheric aureole
 
     let horizon_boost = 1.0 - smoothstep(-0.12, 0.42, ap.sun_h);
-    let warm = mix(vec3<f32>(1.0, 0.82, 0.54), vec3<f32>(1.0, 0.97, 0.93),
-                   smoothstep(0.12, 0.75, ap.sun_h));
+    let warm = mix(vec3<f32>(1.0, 0.48, 0.22), vec3<f32>(1.0, 0.97, 0.88),
+                   smoothstep(0.10, 0.72, ap.sun_h));
 
-    return warm * (core * 1.8 + inner * 0.52 + outer * 0.12 + halo * 0.8)
-        * sqrt(above) * (0.65 + 0.45 * horizon_boost);
-}
-
-// ---------------------------------------------------------------------------
-// Clouds: a single flat layer projected onto the sky, so they shrink towards
-// the horizon in perspective. Shaded by one density tap towards the sun
-// (thick towards the sun = dark base, thin = bright silver rim), then blended
-// over the sky rather than added to it. Returns (rgb, alpha).
-// ---------------------------------------------------------------------------
-fn cloud_layer(view_dir: vec3<f32>, ap: AtmosParams, time: f32) -> vec4<f32> {
-    let vis = clamp(ap.day * 1.4 + ap.dusk * 0.8 + ap.night * 0.18, 0.0, 1.0);
-    let y = view_dir.y;
-    if vis <= 0.001 || y <= 0.015 { return vec4<f32>(0.0); }
-
-    let p = view_dir.xz / (y + 0.14) * 0.42 + vec2<f32>(time * 0.010, time * 0.004);
-    let rain = clamp(uniforms.rain_factor, 0.0, 1.0);
-    let threshold = mix(0.54, 0.36, rain);
-    let n = fbm(p);
-    let coverage = smoothstep(threshold, threshold + 0.24, n);
-    let fade = smoothstep(0.015, 0.22, y);
-    var alpha = coverage * fade * vis;
-    if alpha <= 0.002 { return vec4<f32>(0.0); }
-
-    // Density one step towards the sun decides how much light gets through.
-    let sun_flat = ap.sun_dir.xz / max(length(ap.sun_dir.xz), 1e-3);
-    let toward_sun = fbm_lite(p + sun_flat * 0.07);
-    let lit = clamp(0.55 + (n - toward_sun) * 3.2, 0.0, 1.0);
-    let thin = 1.0 - smoothstep(threshold, threshold + 0.40, n);
-    let sun_align = max(dot(view_dir, ap.sun_dir), 0.0);
-    let sa2 = sun_align * sun_align;
-
-    var lit_col = mix(vec3<f32>(0.46, 0.52, 0.66), vec3<f32>(1.0, 0.99, 0.97), ap.day);
-    lit_col = mix(lit_col, vec3<f32>(1.0, 0.64, 0.40), ap.dusk * 0.75);
-    lit_col = mix(lit_col, vec3<f32>(0.10, 0.12, 0.20), ap.night * 0.9);
-    var shade_col = lit_col * vec3<f32>(0.56, 0.63, 0.80);
-    shade_col = mix(shade_col, vec3<f32>(0.46, 0.30, 0.46), ap.dusk * 0.55);
-
-    var col = mix(shade_col, lit_col, lit);
-    col += vec3<f32>(1.0, 0.90, 0.72) * thin * sa2 * sa2 * (0.20 + 0.40 * ap.day) * (1.0 - ap.night);
-    col = mix(col, vec3<f32>(0.24, 0.28, 0.34), rain * 0.85);
-    alpha = min(alpha * mix(1.0, 1.15, rain), 0.94);
-    return vec4<f32>(col, alpha);
+    return warm * (core * 2.8 + inner * 0.78 + outer * 0.16 + broad * 0.025)
+        * sqrt(above) * (0.55 + 0.65 * horizon_boost);
 }
 
 // ---------------------------------------------------------------------------
@@ -473,8 +437,8 @@ fn fs_sky(in: VertexOutput) -> @location(0) vec4<f32> {
     let night_sky = ap.night * celestial_visibility;
 
     var sky = sky_gradient(view_dir, ap);
-    let horizon_airglow = exp2(-abs(view_dir.y) * 23.0) * ap.night * 0.035;
-    sky += vec3<f32>(0.12, 0.18, 0.32) * horizon_airglow;
+    let horizon_airglow = exp2(-abs(view_dir.y) * 23.0) * ap.night * 0.045;
+    sky += vec3<f32>(0.12, 0.18, 0.36) * horizon_airglow;
     // Overcast weather keeps a brighter horizon and a darker zenith.
     if rain > 0.001 {
         let overcast_h = sqrt(clamp(view_dir.y * 0.5 + 0.5, 0.0, 1.0));
@@ -493,9 +457,6 @@ fn fs_sky(in: VertexOutput) -> @location(0) vec4<f32> {
     sky += aurora(view_dir, uniforms.time, night_sky);
     sky += moon_disk(view_dir, ap) * celestial_visibility;
 
-    let clouds = cloud_layer(view_dir, ap, uniforms.time);
-    sky = mix(sky, clouds.rgb, clouds.a * open_sky);
-
     sky += rainbow(view_dir, ap) * open_sky;
 
     if ap.dusk > 0.01 {
@@ -505,5 +466,7 @@ fn fs_sky(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     sky *= vec3<f32>(0.98, 0.99, 1.02);
-    return vec4<f32>(clamp(sky, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    // Keep bright celestial highlights in HDR so the composite bloom can
+    // roll them off naturally instead of clipping them in the sky pass.
+    return vec4<f32>(max(sky, vec3<f32>(0.0)), 1.0);
 }
