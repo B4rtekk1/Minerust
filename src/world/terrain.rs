@@ -6,9 +6,9 @@ use crate::render::quad::{PackedQuad, emit_packed_quad};
 use crate::world::generator::{ChunkGenerator, GeneratorVersion};
 use crate::world::generation::GenerationConfig;
 use crate::world::skylight;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rand::random;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 use std::thread;
 
@@ -77,6 +77,12 @@ pub struct World {
     /// this one.
     pub instance_id: u64,
 
+    /// Columns whose blocks or presence changed since the sun-shadow grid
+    /// last consumed them. Grid updates then touch only the changed columns
+    /// instead of rescanning their whole window every frame. A set keeps the
+    /// cost and memory bounded regardless of how many blocks were edited.
+    dirty_columns: Mutex<FxHashSet<(i32, i32)>>,
+
     /// Scheduled dynamic-water updates (see [`crate::world::fluid`]).
     pub(crate) fluid: crate::world::fluid::FluidQueue,
 }
@@ -109,11 +115,30 @@ pub struct SubchunkMeshSnapshot {
     pub block_cache: [BlockType; MESH_CACHE_LEN],
     /// Light transport medium of every cell in the padded light region
     /// (see [`crate::world::skylight`]).
-    pub light_media: Box<[u8]>,
+    pub light_media: Vec<u8>,
     /// Emission level of every cell in the padded light region.
-    pub light_emission: Box<[u8]>,
+    pub light_emission: Vec<u8>,
     /// Highest opaque block (world Y) of every light-region column.
-    pub light_sky_height: Box<[i16]>,
+    pub light_sky_height: Vec<i16>,
+}
+
+impl Default for SubchunkMeshSnapshot {
+    fn default() -> Self {
+        Self {
+            chunk_x: 0,
+            chunk_z: 0,
+            subchunk_y: 0,
+            mesh_version: 0,
+            has_blocks: false,
+            has_stairs: false,
+            has_light_emission: false,
+            tint_cache: [0; (CHUNK_SIZE * CHUNK_SIZE) as usize],
+            block_cache: [BlockType::Air; MESH_CACHE_LEN],
+            light_media: vec![skylight::MEDIUM_AIR; skylight::LIGHT_LEN],
+            light_emission: vec![0; skylight::LIGHT_LEN],
+            light_sky_height: vec![-1; skylight::LIGHT_SIZE * skylight::LIGHT_SIZE],
+        }
+    }
 }
 
 impl World {
@@ -165,6 +190,7 @@ impl World {
                     std::sync::atomic::AtomicU64::new(1);
                 NEXT_WORLD_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             },
+            dirty_columns: Mutex::new(FxHashSet::default()),
             fluid: Default::default(),
         }
     }
@@ -193,6 +219,28 @@ impl World {
         world
     }
 
+    /// Records that `(cx, cz)` changed so the sun-shadow grid revisits it.
+    ///
+    /// Block edits and chunk insertions/evictions call this; the grid drains
+    /// the set once per frame (see [`Self::take_dirty_columns`]).
+    pub fn mark_column_dirty(&self, cx: i32, cz: i32) {
+        self.dirty_columns.lock().insert((cx, cz));
+    }
+
+    /// Takes the set of columns changed since the previous call.
+    ///
+    /// Draining (rather than reading) keeps the set small even when the same
+    /// column is edited every frame.
+    pub fn take_dirty_columns(&self) -> FxHashSet<(i32, i32)> {
+        std::mem::take(&mut *self.dirty_columns.lock())
+    }
+
+    /// Inserts a generated column and records it as changed for caches.
+    pub fn insert_chunk(&mut self, cx: i32, cz: i32, chunk: Chunk) {
+        self.chunks.insert((cx, cz), chunk);
+        self.mark_column_dirty(cx, cz);
+    }
+
     /// Generates all chunks within `radius` of `(center_cx, center_cz)` on the
     /// calling thread.
     pub fn generate_chunks_in_radius(&mut self, center_cx: i32, center_cz: i32, radius: i32) {
@@ -200,7 +248,7 @@ impl World {
             for cz in (center_cz - radius)..=(center_cz + radius) {
                 if !self.chunks.contains_key(&(cx, cz)) {
                     let chunk = self.generator.generate_chunk(cx, cz);
-                    self.chunks.insert((cx, cz), chunk);
+                    self.insert_chunk(cx, cz, chunk);
                 }
             }
         }
@@ -235,7 +283,7 @@ impl World {
                     let chunk = generator.generate_chunk(cx, cz);
                     let mut world = world.write();
                     if !world.chunks.contains_key(&(cx, cz)) {
-                        world.chunks.insert((cx, cz), chunk);
+                        world.insert_chunk(cx, cz, chunk);
                     }
                 }
             }
@@ -302,6 +350,9 @@ impl World {
             removed.chunks.push((cx, cz));
             false
         });
+        for &(cx, cz) in &removed.chunks {
+            self.mark_column_dirty(cx, cz);
+        }
         removed
     }
 
@@ -338,7 +389,7 @@ impl World {
     /// `new_with_seed`.  Background generation is handled by `ChunkLoader`.
     fn generate_chunk(&mut self, cx: i32, cz: i32) {
         let chunk = self.generator.generate_chunk(cx, cz);
-        self.chunks.insert((cx, cz), chunk);
+        self.insert_chunk(cx, cz, chunk);
     }
 
     // ── Block access ──────────────────────────────────────────────────────── //
@@ -402,6 +453,7 @@ impl World {
 
         if let Some(chunk) = self.chunks.get_mut(&(cx, cz)) {
             chunk.set_block(lx, y, lz, block);
+            self.dirty_columns.lock().insert((cx, cz));
         }
     }
 
@@ -437,6 +489,7 @@ impl World {
         if let Some(chunk) = self.chunks.get_mut(&(cx, cz)) {
             chunk.set_block(lx, y, lz, block);
             chunk.player_modified = true; // flag for save-on-F5
+            self.dirty_columns.lock().insert((cx, cz));
         }
 
         if block != BlockType::Air
@@ -706,24 +759,55 @@ impl World {
         chunk_z: i32,
         subchunk_y: i32,
     ) -> Option<SubchunkMeshSnapshot> {
-        let mesh_version = self
+        let mut snapshot = SubchunkMeshSnapshot::default();
+        self.fill_mesh_snapshot(chunk_x, chunk_z, subchunk_y, &mut snapshot)
+            .then_some(snapshot)
+    }
+
+    /// Fills `snapshot` with the mesher's padded inputs, reusing its buffers.
+    ///
+    /// Mesh workers keep one snapshot alive and call this for every job, so
+    /// the three region-sized arrays are allocated once per worker instead of
+    /// once per subchunk. Returns `false` when the subchunk is gone (evicted
+    /// while the request was queued).
+    pub fn fill_mesh_snapshot(
+        &self,
+        chunk_x: i32,
+        chunk_z: i32,
+        subchunk_y: i32,
+        snapshot: &mut SubchunkMeshSnapshot,
+    ) -> bool {
+        let Some(mesh_version) = self
             .chunks
-            .get(&(chunk_x, chunk_z))?
-            .subchunks
-            .get(subchunk_y as usize)?
-            .mesh_version;
+            .get(&(chunk_x, chunk_z))
+            .and_then(|chunk| chunk.subchunks.get(subchunk_y as usize))
+            .map(|subchunk| subchunk.mesh_version)
+        else {
+            return false;
+        };
 
         let base_y = subchunk_y * SUBCHUNK_HEIGHT;
 
-        let mut block_cache = [BlockType::Air; MESH_CACHE_LEN];
-        let mut light_media = vec![skylight::MEDIUM_AIR; skylight::LIGHT_LEN].into_boxed_slice();
-        let mut light_emission = vec![0u8; skylight::LIGHT_LEN].into_boxed_slice();
-        let mut light_sky_height =
-            vec![-1i16; skylight::LIGHT_SIZE * skylight::LIGHT_SIZE].into_boxed_slice();
+        snapshot.chunk_x = chunk_x;
+        snapshot.chunk_z = chunk_z;
+        snapshot.subchunk_y = subchunk_y;
+        snapshot.mesh_version = mesh_version;
+        snapshot.has_blocks = false;
+        snapshot.has_stairs = false;
+        snapshot.has_light_emission = false;
+        snapshot.tint_cache = [0; (CHUNK_SIZE * CHUNK_SIZE) as usize];
+        // `light_media` and `light_sky_height` are fully overwritten below;
+        // emission is sparse, so it needs an explicit reset.
+        snapshot.light_media.resize(skylight::LIGHT_LEN, skylight::MEDIUM_AIR);
+        snapshot.light_emission.resize(skylight::LIGHT_LEN, 0);
+        snapshot.light_emission.fill(0);
+        snapshot
+            .light_sky_height
+            .resize(skylight::LIGHT_SIZE * skylight::LIGHT_SIZE, -1);
+
         let mut has_blocks = false;
         let mut has_stairs = false;
         let mut has_light_emission = false;
-        let mut tint_cache = [0u8; (CHUNK_SIZE * CHUNK_SIZE) as usize];
 
         // Resolve the nine columns once, rather than hashing for every voxel.
         let neighbors: [[Option<&Chunk>; 3]; 3] = std::array::from_fn(|nx| {
@@ -747,7 +831,7 @@ impl World {
                 let nz = (z.div_euclid(CHUNK_SIZE) + 1) as usize;
                 let lz = z.rem_euclid(CHUNK_SIZE);
                 let chunk = neighbors[nx][nz];
-                light_sky_height[rx * skylight::LIGHT_SIZE + rz] =
+                snapshot.light_sky_height[rx * skylight::LIGHT_SIZE + rz] =
                     chunk.map_or(-1, |chunk| chunk.highest_opaque_y(lx, lz));
             }
         }
@@ -797,12 +881,12 @@ impl World {
                     };
                     let light_index = skylight::light_index(rx, ry, rz);
                     if !valid_wy || neighbors[nx][nz].is_none() {
-                        light_media[light_index] = fallback_medium;
+                        snapshot.light_media[light_index] = fallback_medium;
                     } else {
-                        light_media[light_index] = skylight::medium(block);
+                        snapshot.light_media[light_index] = skylight::medium(block);
                         let em = block.light_emission();
                         if em != 0 {
-                            light_emission[light_index] = em;
+                            snapshot.light_emission[light_index] = em;
                             has_light_emission = true;
                         }
                     }
@@ -818,32 +902,23 @@ impl World {
                         has_blocks = true;
                     }
                     has_stairs |= block == BlockType::WoodStairs;
-                    block_cache[(px * MESH_CACHE_HEIGHT + py) * MESH_CACHE_SIZE + pz] = block;
+                    snapshot.block_cache
+                        [(px * MESH_CACHE_HEIGHT + py) * MESH_CACHE_SIZE + pz] = block;
                 }
             }
         }
         if let Some(chunk) = neighbors[1][1] {
             for x in 0..CHUNK_SIZE {
                 for z in 0..CHUNK_SIZE {
-                    tint_cache[(x * CHUNK_SIZE + z) as usize] = chunk.column_tint(x, z);
+                    snapshot.tint_cache[(x * CHUNK_SIZE + z) as usize] = chunk.column_tint(x, z);
                 }
             }
         }
 
-        Some(SubchunkMeshSnapshot {
-            chunk_x,
-            chunk_z,
-            subchunk_y,
-            mesh_version,
-            has_blocks,
-            has_stairs,
-            has_light_emission,
-            tint_cache,
-            block_cache,
-            light_media,
-            light_emission,
-            light_sky_height,
-        })
+        snapshot.has_blocks = has_blocks;
+        snapshot.has_stairs = has_stairs;
+        snapshot.has_light_emission = has_light_emission;
+        true
     }
 
     pub fn build_subchunk_mesh(
@@ -861,6 +936,17 @@ impl World {
     }
 
     pub fn build_subchunk_mesh_from_snapshot(snapshot: &SubchunkMeshSnapshot) -> SubchunkMeshes {
+        let mut light_scratch = skylight::LightScratch::new();
+        Self::build_subchunk_mesh_from_snapshot_with(snapshot, &mut light_scratch)
+    }
+
+    /// Like [`Self::build_subchunk_mesh_from_snapshot`], but reuses
+    /// `light_scratch` for the light solver instead of allocating fresh
+    /// region-sized buffers on every call.
+    pub fn build_subchunk_mesh_from_snapshot_with(
+        snapshot: &SubchunkMeshSnapshot,
+        light_scratch: &mut skylight::LightScratch,
+    ) -> SubchunkMeshes {
         if !snapshot.has_blocks {
             return SubchunkMeshes::default();
         }
@@ -919,14 +1005,17 @@ impl World {
 
         // ── Global sky light ──────────────────────────────────────────────── //
         // Solved over the padded light region; depends only on the world.
-        let light = skylight::solve(
+        light_scratch.solve_sky(
             &snapshot.light_media,
             &snapshot.light_sky_height,
             base_y - skylight::LIGHT_PAD,
         );
-        let block_light = snapshot
-            .has_light_emission
-            .then(|| skylight::solve_block(&snapshot.light_media, &snapshot.light_emission));
+        if snapshot.has_light_emission {
+            light_scratch.solve_block_light(&snapshot.light_media, &snapshot.light_emission);
+        }
+        let light: &[u8] = &light_scratch.sky;
+        let block_light: Option<&[u8]> =
+            snapshot.has_light_emission.then_some(&light_scratch.block[..]);
         let light_at = |wx: i32, wy: i32, wz: i32| -> Option<u8> {
             let rx = (wx - base_x + skylight::LIGHT_PAD) as usize;
             let ry = (wy - base_y + skylight::LIGHT_PAD) as usize;
@@ -952,7 +1041,7 @@ impl World {
             }
             let i = skylight::light_index(rx, ry, rz);
             (snapshot.light_media[i] != skylight::MEDIUM_OPAQUE)
-                .then_some(block_light.as_ref().map_or(0, |bl| bl[i]))
+                .then_some(block_light.map_or(0, |bl| bl[i]))
         };
         // Water depth (blocks, capped at 15) below a water surface cell:
         // counted down through the light region, which reaches LIGHT_PAD
@@ -2451,9 +2540,9 @@ mod tests {
             has_light_emission,
             tint_cache: [0; (CHUNK_SIZE * CHUNK_SIZE) as usize],
             block_cache,
-            light_media: light_media.into_boxed_slice(),
-            light_emission: light_emission.into_boxed_slice(),
-            light_sky_height: light_sky_height.into_boxed_slice(),
+            light_media,
+            light_emission,
+            light_sky_height,
         })
     }
 
@@ -2886,6 +2975,47 @@ mod tests {
         assert!(world.snapshot_subchunk_mesh(0, -1, 0).is_none());
         assert!(world.snapshot_subchunk_mesh(0, 0, -1).is_none());
         assert!(world.snapshot_subchunk_mesh(0, 0, NUM_SUBCHUNKS).is_none());
+    }
+
+    #[test]
+    fn filled_snapshot_reuse_matches_fresh_snapshots() {
+        let world = snapshot_fixture();
+        let mut reused = SubchunkMeshSnapshot::default();
+        let mut buffers: Option<[usize; 3]> = None;
+        for (cx, cz) in [(-1, -1), (0, 0)] {
+            for sy in 0..NUM_SUBCHUNKS {
+                assert!(world.fill_mesh_snapshot(cx, cz, sy, &mut reused));
+                let fresh = world.snapshot_subchunk_mesh(cx, cz, sy).unwrap();
+                assert_eq!(reused.block_cache, fresh.block_cache, "{cx}, {cz}, {sy}");
+                assert_eq!(reused.light_media, fresh.light_media);
+                assert_eq!(reused.light_emission, fresh.light_emission);
+                assert_eq!(reused.light_sky_height, fresh.light_sky_height);
+                assert_eq!(reused.tint_cache, fresh.tint_cache);
+                assert_eq!(reused.has_blocks, fresh.has_blocks);
+                assert_eq!(reused.has_stairs, fresh.has_stairs);
+                assert_eq!(reused.has_light_emission, fresh.has_light_emission);
+                assert_eq!(reused.mesh_version, fresh.mesh_version);
+
+                // Every refresh must write into the same region-sized buffers;
+                // a reallocation here would put the allocation back on every
+                // mesh job.
+                let current = [
+                    reused.light_media.as_ptr() as usize,
+                    reused.light_emission.as_ptr() as usize,
+                    reused.light_sky_height.as_ptr() as usize,
+                ];
+                match buffers {
+                    Some(expected) => assert_eq!(current, expected),
+                    None => buffers = Some(current),
+                }
+            }
+        }
+
+        // An evicted subchunk reports the failure and leaves the buffers as
+        // they were, so the next job can still reuse them.
+        let before = reused.light_media.clone();
+        assert!(!world.fill_mesh_snapshot(0, 0, NUM_SUBCHUNKS, &mut reused));
+        assert_eq!(reused.light_media, before);
     }
 
     #[test]

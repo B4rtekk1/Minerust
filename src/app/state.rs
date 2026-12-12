@@ -620,6 +620,10 @@ pub struct State {
     /// Keys already present in `dirty_mesh_queue`, used to coalesce repeated
     /// edits to the same subchunk while it awaits processing.
     pub dirty_mesh_queued: FxHashSet<SubchunkKey>,
+    /// Adaptive number of finished chunk columns the next update may commit.
+    /// Grows while the commit window is cheap and shrinks when it gets
+    /// expensive (see `State::adapt_chunk_commit_allowance`).
+    pub chunk_commit_allowance: usize,
     /// Cached list of currently loaded chunk columns inside the render radius.
     pub visible_chunk_columns: Vec<(i32, i32)>,
     /// Player chunk coordinate at which `visible_chunk_columns` was last rebuilt.

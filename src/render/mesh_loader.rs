@@ -1,8 +1,11 @@
 use crate::constants::MAX_PENDING_MESHES;
+use crate::render::indirect::{CullBounds, PreparedTerrain};
 use crate::render::quad::PackedQuad;
 use crate::world::World;
+use crate::world::skylight::LightScratch;
+use crate::world::terrain::{SubchunkMeshSnapshot, SubchunkMeshes};
 use crossbeam_channel::{Receiver, Sender, bounded};
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 use std::sync::Arc;
 use std::thread;
 
@@ -17,6 +20,11 @@ pub struct MeshRequest {
 }
 
 /// The completed mesh data produced by a worker thread for one subchunk.
+///
+/// Everything the main thread needs is already prepared here: terrain quads
+/// are grouped by draw variant, culling bounds are computed and the near/far
+/// water sets are merged. Committing a result is therefore limited to GPU
+/// buffer writes.
 pub struct MeshResult {
     /// X coordinate of the parent chunk column (in chunk units).
     pub cx: i32,
@@ -26,16 +34,60 @@ pub struct MeshResult {
     pub sy: i32,
     /// Mesh-input revision captured with the world snapshot used for this mesh.
     pub mesh_version: u64,
-    /// Opaque terrain faces, ready for vertex pulling.
-    pub terrain: Vec<PackedQuad>,
-    /// Greedily merged terrain for the distant ring.
-    pub terrain_far: Vec<PackedQuad>,
-    /// 2×2×2 voxel LOD for the furthest terrain ring.
-    pub terrain_lod: Vec<PackedQuad>,
-    /// Water faces, in the same vertex-pulling format.
+    /// Terrain quads grouped by draw variant, with their near/far/LOD ranges.
+    pub prepared_terrain: PreparedTerrain,
+    /// Exact geometry extents for the GPU culling pass.
+    pub cull_bounds: CullBounds,
+    /// Near water quads followed by the merged far set.
     pub water: Vec<PackedQuad>,
-    /// Merged water for distant drawing (see `SubchunkMeshes::water_far`).
-    pub water_far: Vec<PackedQuad>,
+    /// Number of leading quads in [`Self::water`] that carry wave detail.
+    pub water_detail: u32,
+    /// Near opaque terrain quads, used for CPU-side visibility accounting.
+    pub num_quads: u32,
+}
+
+impl MeshResult {
+    /// Prepares freshly meshed geometry for upload.
+    ///
+    /// This is the only place that groups terrain variants, computes culling
+    /// bounds and merges the water sets, so mesh workers and the synchronous
+    /// player-edit path produce identical results.
+    pub fn from_meshes(
+        cx: i32,
+        cz: i32,
+        sy: i32,
+        mesh_version: u64,
+        meshes: SubchunkMeshes,
+    ) -> Self {
+        let cull_bounds = CullBounds::from_mesh(
+            &meshes.terrain,
+            &meshes.terrain_far,
+            &meshes.terrain_lod,
+            &meshes.water,
+            &meshes.water_far,
+        );
+        let prepared_terrain =
+            PreparedTerrain::new(&meshes.terrain, &meshes.terrain_far, &meshes.terrain_lod);
+        let num_quads = meshes.terrain.len() as u32;
+        let water_detail = meshes.water.len() as u32;
+        let mut water = meshes.water;
+        // An empty near set means the subchunk draws no water at all; the
+        // merged far quads would have nothing to stand in for.
+        if water_detail > 0 {
+            water.extend_from_slice(&meshes.water_far);
+        }
+        Self {
+            cx,
+            cz,
+            sy,
+            mesh_version,
+            prepared_terrain,
+            cull_bounds,
+            water,
+            water_detail,
+            num_quads,
+        }
+    }
 }
 
 /// Completion message sent by a mesh worker.  A request must produce one of
@@ -64,7 +116,7 @@ pub struct MeshLoader {
     result_rx: Receiver<MeshJobResult>,
     /// Set of subchunk keys `(cx, cz, sy)` that have been queued but not yet
     /// collected, used to deduplicate in-flight requests.
-    pending: HashSet<(i32, i32, i32)>,
+    pending: FxHashSet<(i32, i32, i32)>,
 }
 
 impl MeshLoader {
@@ -89,36 +141,38 @@ impl MeshLoader {
             thread::Builder::new()
                 .name(format!("mesh-worker-{}", i))
                 .spawn(move || {
+                    // One snapshot and one light scratch per worker: both are
+                    // refilled for every request, so the region-sized buffers
+                    // are allocated once per thread instead of once per job.
+                    let mut snapshot = SubchunkMeshSnapshot::default();
+                    let mut light_scratch = LightScratch::new();
                     // Block until a request arrives; exit when the sender is dropped.
                     while let Ok(req) = rx.recv() {
-                        let snapshot = {
+                        let filled = {
                             // Hold the read lock only while copying the padded
                             // block cache needed for meshing.
                             let world_read = world.read();
-                            world_read.snapshot_subchunk_mesh(req.cx, req.cz, req.sy)
+                            world_read.fill_mesh_snapshot(req.cx, req.cz, req.sy, &mut snapshot)
                         };
 
-                        let result = match snapshot {
-                            Some(snapshot) => {
-                                let meshes =
-                                    World::build_subchunk_mesh_from_snapshot(&snapshot);
-                                MeshJobResult::Built(MeshResult {
-                                    cx: req.cx,
-                                    cz: req.cz,
-                                    sy: req.sy,
-                                    mesh_version: snapshot.mesh_version,
-                                    terrain: meshes.terrain,
-                                    terrain_far: meshes.terrain_far,
-                                    terrain_lod: meshes.terrain_lod,
-                                    water: meshes.water,
-                                    water_far: meshes.water_far,
-                                })
-                            }
-                            None => MeshJobResult::Cancelled {
+                        let result = if filled {
+                            let meshes = World::build_subchunk_mesh_from_snapshot_with(
+                                &snapshot,
+                                &mut light_scratch,
+                            );
+                            MeshJobResult::Built(MeshResult::from_meshes(
+                                req.cx,
+                                req.cz,
+                                req.sy,
+                                snapshot.mesh_version,
+                                meshes,
+                            ))
+                        } else {
+                            MeshJobResult::Cancelled {
                                 cx: req.cx,
                                 cz: req.cz,
                                 sy: req.sy,
-                            },
+                            }
                         };
 
                         if tx.send(result).is_err() {
@@ -134,7 +188,7 @@ impl MeshLoader {
         Self {
             request_tx,
             result_rx,
-            pending: HashSet::new(),
+            pending: FxHashSet::default(),
         }
     }
 
@@ -215,7 +269,7 @@ mod tests {
         let mut loader = MeshLoader {
             request_tx,
             result_rx,
-            pending: HashSet::new(),
+            pending: FxHashSet::default(),
         };
         for cx in 0..MAX_PENDING_MESHES as i32 {
             assert!(loader.request_mesh(cx, 0, 0));
@@ -234,5 +288,40 @@ mod tests {
         assert!(loader.poll_result().is_none());
         assert_eq!(loader.pending_count(), 0);
         assert!(loader.request_mesh(MAX_PENDING_MESHES as i32, 0, 0));
+    }
+
+    fn quad() -> PackedQuad {
+        PackedQuad::default()
+    }
+
+    #[test]
+    fn from_meshes_prepares_terrain_and_merges_far_water() {
+        let meshes = SubchunkMeshes {
+            terrain: vec![quad(); 2],
+            terrain_far: vec![quad(); 3],
+            terrain_lod: vec![quad(); 1],
+            water: vec![quad(); 4],
+            water_far: vec![quad(); 5],
+        };
+        let result = MeshResult::from_meshes(1, 2, 3, 9, meshes);
+        assert_eq!(result.mesh_version, 9);
+        assert_eq!(result.num_quads, 2);
+        assert_eq!(result.water_detail, 4);
+        // Near water is followed by the merged far set.
+        assert_eq!(result.water.len(), 9);
+        // Every variant contributes to the uploaded buffer.
+        assert_eq!(result.prepared_terrain.len(), 6);
+    }
+
+    #[test]
+    fn from_meshes_ignores_far_water_without_near_water() {
+        let meshes = SubchunkMeshes {
+            water_far: vec![quad(); 5],
+            ..SubchunkMeshes::default()
+        };
+        let result = MeshResult::from_meshes(0, 0, 0, 0, meshes);
+        assert_eq!(result.water_detail, 0);
+        assert!(result.water.is_empty());
+        assert!(result.prepared_terrain.is_empty());
     }
 }

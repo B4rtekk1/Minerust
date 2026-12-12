@@ -18,6 +18,7 @@
 
 use crate::constants::{CHUNK_SIZE, SUBCHUNK_HEIGHT};
 use crate::core::block::BlockType;
+use std::sync::OnceLock;
 
 /// Blocks of context around the subchunk used to solve its light.
 pub const LIGHT_PAD: i32 = 8;
@@ -40,6 +41,22 @@ pub const MEDIUM_FOLIAGE: u8 = 2;
 pub const MEDIUM_WATER: u8 = 3;
 
 pub fn medium(block: BlockType) -> u8 {
+    // The block registry is immutable once initialised, so the per-block
+    // properties can be baked into flat tables. Meshing asks for these for
+    // every cell of a 32³ region, where they dominate the snapshot pass.
+    static MEDIUM_TABLE: OnceLock<[u8; 256]> = OnceLock::new();
+    let table = MEDIUM_TABLE.get_or_init(|| {
+        let mut table = [MEDIUM_AIR; 256];
+        for (id, slot) in table.iter_mut().enumerate() {
+            *slot = medium_uncached(BlockType::from_u8(id as u8));
+        }
+        table
+    });
+    table[block.id() as usize]
+}
+
+/// [`medium`] without the cached table; used to build that table.
+fn medium_uncached(block: BlockType) -> u8 {
     match block {
         BlockType::Leaves | BlockType::CherryLeaves | BlockType::Ice => MEDIUM_FOLIAGE,
         b if b.is_water() => MEDIUM_WATER,
@@ -54,134 +71,200 @@ pub fn light_index(x: usize, y: usize, z: usize) -> usize {
     (x * LIGHT_HEIGHT + y) * LIGHT_SIZE + z
 }
 
-/// Solves sky light for one region.
+/// Reusable buffers for [`solve`] and [`solve_block`].
 ///
-/// - `media`: [`medium`] of every cell, indexed by [`light_index`].
-/// - `sky_height`: per column (`x * LIGHT_SIZE + z`), the highest opaque
-///   block in the whole world column (world Y), or `-1` if none.
-/// - `region_bottom`: world Y of region row `y = 0`.
-pub fn solve(media: &[u8], sky_height: &[i16], region_bottom: i32) -> Vec<u8> {
-    debug_assert_eq!(media.len(), LIGHT_LEN);
-    let mut light = vec![0u8; LIGHT_LEN];
-    let top = LIGHT_HEIGHT as i32 - 1;
+/// Both solvers fill region-sized arrays plus a work queue. Mesh workers own
+/// one of these and reuse it across subchunks, which removes several
+/// allocations (and their zeroing) from every mesh job.
+#[derive(Debug)]
+pub struct LightScratch {
+    /// Sky light result, one entry per region cell (see [`light_index`]).
+    pub sky: Vec<u8>,
+    /// Block light result, one entry per region cell.
+    pub block: Vec<u8>,
+    queue: Vec<u32>,
+    /// Per-source-face light field, reset through `face_touched`.
+    face_light: Vec<u8>,
+    face_queue: Vec<(usize, u8)>,
+    face_touched: Vec<(usize, usize)>,
+}
 
-    // 1. Sky columns.
-    for x in 0..LIGHT_SIZE {
-        for z in 0..LIGHT_SIZE {
-            let highest = sky_height[x * LIGHT_SIZE + z] as i32;
-            let mut level = if region_bottom + top > highest {
-                MAX_SKY_LIGHT
-            } else {
-                0
-            };
-            let mut water_depth = 0u8;
-            for y in (0..LIGHT_HEIGHT).rev() {
-                if level == 0 {
-                    break;
-                }
-                let i = light_index(x, y, z);
-                match media[i] {
-                    MEDIUM_OPAQUE => break,
-                    MEDIUM_FOLIAGE => level = level.saturating_sub(2),
-                    MEDIUM_WATER => {
-                        water_depth += 1;
-                        if water_depth % 2 == 0 {
-                            level = level.saturating_sub(1);
-                        }
-                    }
-                    _ => {}
-                }
-                light[i] = level;
-            }
+impl Default for LightScratch {
+    fn default() -> Self {
+        Self {
+            sky: vec![0; LIGHT_LEN],
+            block: vec![0; LIGHT_LEN],
+            queue: Vec::new(),
+            face_light: vec![0; BLOCK_LOCAL_LEN],
+            face_queue: Vec::new(),
+            face_touched: Vec::new(),
         }
     }
+}
 
-    // 2. Spread. Only cells that can still brighten a neighbour start in the
-    // queue, so open terrain (all cells already at full light) is cheap.
-    let mut queue: Vec<u32> = Vec::new();
-    for x in 0..LIGHT_SIZE {
-        for y in 0..LIGHT_HEIGHT {
+impl LightScratch {
+    /// Creates scratch buffers sized for one light region.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Solves sky light into [`Self::sky`].
+    ///
+    /// - `media`: [`medium`] of every cell, indexed by [`light_index`].
+    /// - `sky_height`: per column (`x * LIGHT_SIZE + z`), the highest opaque
+    ///   block in the whole world column (world Y), or `-1` if none.
+    /// - `region_bottom`: world Y of region row `y = 0`.
+    pub fn solve_sky(&mut self, media: &[u8], sky_height: &[i16], region_bottom: i32) {
+        debug_assert_eq!(media.len(), LIGHT_LEN);
+        self.sky.fill(0);
+        self.queue.clear();
+        let top = LIGHT_HEIGHT as i32 - 1;
+
+        // 1. Sky columns.
+        for x in 0..LIGHT_SIZE {
             for z in 0..LIGHT_SIZE {
-                let i = light_index(x, y, z);
-                let level = light[i];
-                if level <= SPREAD_COST {
+                let highest = sky_height[x * LIGHT_SIZE + z] as i32;
+                let mut level = if region_bottom + top > highest {
+                    MAX_SKY_LIGHT
+                } else {
+                    0
+                };
+                let mut water_depth = 0u8;
+                for y in (0..LIGHT_HEIGHT).rev() {
+                    if level == 0 {
+                        break;
+                    }
+                    let i = light_index(x, y, z);
+                    match media[i] {
+                        MEDIUM_OPAQUE => break,
+                        MEDIUM_FOLIAGE => level = level.saturating_sub(2),
+                        MEDIUM_WATER => {
+                            water_depth += 1;
+                            if water_depth % 2 == 0 {
+                                level = level.saturating_sub(1);
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.sky[i] = level;
+                }
+            }
+        }
+
+        // 2. Spread. Only cells that can still brighten a neighbour start in
+        // the queue, so open terrain (all cells already at full light) is
+        // cheap.
+        for x in 0..LIGHT_SIZE {
+            for y in 0..LIGHT_HEIGHT {
+                for z in 0..LIGHT_SIZE {
+                    let i = light_index(x, y, z);
+                    let level = self.sky[i];
+                    if level <= SPREAD_COST {
+                        continue;
+                    }
+                    let can_spread = neighbours(x, y, z)
+                        .any(|n| media[n] != MEDIUM_OPAQUE && self.sky[n] + cost(media[n]) < level);
+                    if can_spread {
+                        self.queue.push(i as u32);
+                    }
+                }
+            }
+        }
+        let mut head = 0;
+        while head < self.queue.len() {
+            let i = self.queue[head] as usize;
+            head += 1;
+            let level = self.sky[i];
+            let (x, y, z) = position(i);
+            for n in neighbours(x, y, z) {
+                let medium = media[n];
+                if medium == MEDIUM_OPAQUE {
                     continue;
                 }
-                let can_spread = neighbours(x, y, z)
-                    .any(|n| media[n] != MEDIUM_OPAQUE && light[n] + cost(media[n]) < level);
-                if can_spread {
-                    queue.push(i as u32);
+                let next = level.saturating_sub(cost(medium));
+                if next > self.sky[n] {
+                    self.sky[n] = next;
+                    if next > SPREAD_COST {
+                        self.queue.push(n as u32);
+                    }
                 }
             }
         }
     }
-    let mut head = 0;
-    while head < queue.len() {
-        let i = queue[head] as usize;
-        head += 1;
-        let level = light[i];
-        let (x, y, z) = position(i);
-        for n in neighbours(x, y, z) {
-            let medium = media[n];
-            if medium == MEDIUM_OPAQUE {
+
+    /// Solves block light into [`Self::block`].
+    ///
+    /// Opaque source cells emit through each exposed face, and each emission
+    /// is restricted to the half-space in front of that face. Light cannot
+    /// enter or pass through other opaque cells.
+    pub fn solve_block_light(&mut self, media: &[u8], sources: &[u8]) {
+        debug_assert_eq!(media.len(), LIGHT_LEN);
+        debug_assert_eq!(sources.len(), LIGHT_LEN);
+        self.block.fill(0);
+        for (index, &source) in sources.iter().enumerate() {
+            if source > 0 {
+                let level = source.min(MAX_SKY_LIGHT);
+                self.block[index] = self.block[index].max(level);
+            }
+        }
+
+        let directions = [
+            (-1, 0, 0),
+            (1, 0, 0),
+            (0, -1, 0),
+            (0, 1, 0),
+            (0, 0, -1),
+            (0, 0, 1),
+        ];
+        for (index, &source) in sources.iter().enumerate() {
+            if source == 0 {
                 continue;
             }
-            let next = level.saturating_sub(cost(medium));
-            if next > light[n] {
-                light[n] = next;
-                if next > SPREAD_COST {
-                    queue.push(n as u32);
-                }
+            let source_position = position(index);
+            for direction in directions {
+                spread_block_face(
+                    media,
+                    &mut self.block,
+                    &mut self.face_light,
+                    &mut self.face_queue,
+                    &mut self.face_touched,
+                    source_position,
+                    direction,
+                    source.min(MAX_SKY_LIGHT),
+                );
             }
         }
     }
-    light
+}
+
+/// Solves sky light for one region.
+///
+/// Convenience wrapper around [`LightScratch::solve_sky`] for callers that do
+/// not keep reusable scratch buffers.
+pub fn solve(media: &[u8], sky_height: &[i16], region_bottom: i32) -> Vec<u8> {
+    let mut scratch = LightScratch::new();
+    scratch.solve_sky(media, sky_height, region_bottom);
+    scratch.sky
 }
 
 /// Solves block light from emitted levels over one padded region.
 ///
-/// Opaque source cells emit through each exposed face, and each emission is
-/// restricted to the half-space in front of that face. Light cannot enter or
-/// pass through other opaque cells.
+/// Convenience wrapper around [`LightScratch::solve_block_light`].
 pub fn solve_block(media: &[u8], sources: &[u8]) -> Vec<u8> {
-    debug_assert_eq!(media.len(), LIGHT_LEN);
-    debug_assert_eq!(sources.len(), LIGHT_LEN);
-    let mut light = vec![0u8; LIGHT_LEN];
-    for (index, &source) in sources.iter().enumerate() {
-        if source > 0 {
-            light[index] = light[index].max(source.min(MAX_SKY_LIGHT));
-        }
-    }
-
-    let directions = [
-        (-1, 0, 0),
-        (1, 0, 0),
-        (0, -1, 0),
-        (0, 1, 0),
-        (0, 0, -1),
-        (0, 0, 1),
-    ];
-    for (index, &source) in sources.iter().enumerate() {
-        if source == 0 {
-            continue;
-        }
-        let source_position = position(index);
-        for direction in directions {
-            spread_block_face(
-                media,
-                &mut light,
-                source_position,
-                direction,
-                source.min(MAX_SKY_LIGHT),
-            );
-        }
-    }
-    light
+    let mut scratch = LightScratch::new();
+    scratch.solve_block_light(media, sources);
+    scratch.block
 }
+
+const BLOCK_LOCAL_SIDE: usize = BLOCK_LIGHT_RADIUS * 2 + 1;
+const BLOCK_LOCAL_LEN: usize = BLOCK_LOCAL_SIDE * BLOCK_LOCAL_SIDE * BLOCK_LOCAL_SIDE;
 
 fn spread_block_face(
     media: &[u8],
     light: &mut [u8],
+    face_light: &mut [u8],
+    queue: &mut Vec<(usize, u8)>,
+    touched: &mut Vec<(usize, usize)>,
     source: (usize, usize, usize),
     direction: (i32, i32, i32),
     source_level: u8,
@@ -199,14 +282,10 @@ fn spread_block_face(
         return;
     }
 
-    let local_side = BLOCK_LIGHT_RADIUS * 2 + 1;
-    const LOCAL_SIDE: usize = BLOCK_LIGHT_RADIUS * 2 + 1;
-    const LOCAL_LEN: usize = LOCAL_SIDE * LOCAL_SIDE * LOCAL_SIDE;
-    let mut local_light = [0u8; LOCAL_LEN];
-    let mut queue = Vec::with_capacity(64);
-    let mut touched = Vec::with_capacity(64);
-    let start_local = block_local_index((start_x, start_y, start_z), source, local_side);
-    local_light[start_local] = first_level;
+    // `face_light` is left zeroed by every call (see the reset below), so no
+    // per-face clearing is needed.
+    let start_local = block_local_index((start_x, start_y, start_z), source, BLOCK_LOCAL_SIDE);
+    face_light[start_local] = first_level;
     touched.push((start, start_local));
     if first_level > BLOCK_SPREAD_COST {
         queue.push((start, first_level));
@@ -230,12 +309,12 @@ fn spread_block_face(
                 continue;
             }
 
-            let local = block_local_index(neighbour_position, source, local_side);
-            if next > local_light[local] {
-                if local_light[local] == 0 {
+            let local = block_local_index(neighbour_position, source, BLOCK_LOCAL_SIDE);
+            if next > face_light[local] {
+                if face_light[local] == 0 {
                     touched.push((neighbour, local));
                 }
-                local_light[local] = next;
+                face_light[local] = next;
                 if next > BLOCK_SPREAD_COST {
                     queue.push((neighbour, next));
                 }
@@ -243,9 +322,12 @@ fn spread_block_face(
         }
     }
 
-    for (index, local) in touched {
-        light[index] = light[index].max(local_light[local]);
+    for &(index, local) in touched.iter() {
+        light[index] = light[index].max(face_light[local]);
+        face_light[local] = 0;
     }
+    touched.clear();
+    queue.clear();
 }
 
 #[inline]

@@ -753,8 +753,20 @@ impl BlockType {
     }
 
     /// Returns this block's light emission level (`0..=15`).
+    #[inline]
     pub fn light_emission(&self) -> u8 {
-        self.def().light
+        // Emission is queried for every cell of the mesher's padded region;
+        // cache the registry lookup in a flat id-indexed table. The registry
+        // is immutable after initialisation, so the table never goes stale.
+        static EMISSION_TABLE: OnceLock<[u8; MAX_BLOCK_TYPES]> = OnceLock::new();
+        let table = EMISSION_TABLE.get_or_init(|| {
+            let mut table = [0u8; MAX_BLOCK_TYPES];
+            for block in BlockType::all() {
+                table[block.0 as usize] = block.def().light;
+            }
+            table
+        });
+        table[self.0 as usize]
     }
 
     /// Returns `true` if this block emits block light.

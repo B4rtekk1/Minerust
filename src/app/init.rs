@@ -2005,6 +2005,7 @@ impl State {
             mesh_loader,
             dirty_mesh_queue: std::collections::VecDeque::new(),
             dirty_mesh_queued: rustc_hash::FxHashSet::default(),
+            chunk_commit_allowance: minerust::MAX_CHUNK_COMMITS_PER_FRAME,
             camera,
             highlighted_block: None,
             input: InputState::default(),

@@ -400,43 +400,36 @@ impl State {
         // cheap, so they get their own, larger budget and do not use up the
         // per-frame request budget.
         let mut requested = 0;
-        for _ in 0..MAX_MESH_BUILDS_PER_FRAME * 16 {
+        for _ in 0..MAX_MESH_BUILDS_PER_FRAME * 8 {
             if requested >= MAX_MESH_BUILDS_PER_FRAME {
                 break;
             }
             let Some(key) = self.pop_dirty_mesh() else {
                 break;
             };
-            // A synchronous player-edit rebuild may have cleaned this entry
-            // after it was queued.  Inspect only this dequeued key, never the
-            // whole visible world.
-            let still_dirty = self
-                .world
-                .read()
-                .chunks
-                .get(&(key.chunk_x, key.chunk_z))
-                .and_then(|chunk| chunk.subchunks.get(key.subchunk_y as usize))
-                .is_some_and(|subchunk| subchunk.mesh_dirty && !subchunk.is_empty);
-            if !still_dirty {
-                continue;
-            }
-            // Meshing against a missing neighbour bakes in fake boundary
-            // faces and wrong sky light (the light snapshot spans all eight
-            // neighbours, diagonals included). Skip it: inserting the
-            // neighbour dirties this subchunk again, so it is meshed once,
-            // when its surroundings are complete, instead of once per
-            // arriving neighbour.
-            let neighbours_loaded = {
+            // One read lock covers both checks: the entry may have been
+            // rebuilt synchronously after it was queued, and meshing against a
+            // missing neighbour would bake in fake boundary faces and wrong
+            // sky light (the light snapshot spans all eight neighbours,
+            // diagonals included). Skipping it is safe because inserting the
+            // neighbour dirties this subchunk again.
+            let ready = {
                 let world = self.world.read();
-                (-1..=1).all(|dx| {
-                    (-1..=1).all(|dz| {
-                        world
-                            .chunks
-                            .contains_key(&(key.chunk_x + dx, key.chunk_z + dz))
+                let still_dirty = world
+                    .chunks
+                    .get(&(key.chunk_x, key.chunk_z))
+                    .and_then(|chunk| chunk.subchunks.get(key.subchunk_y as usize))
+                    .is_some_and(|subchunk| subchunk.mesh_dirty && !subchunk.is_empty);
+                still_dirty
+                    && (-1..=1).all(|dx| {
+                        (-1..=1).all(|dz| {
+                            world
+                                .chunks
+                                .contains_key(&(key.chunk_x + dx, key.chunk_z + dz))
+                        })
                     })
-                })
             };
-            if !neighbours_loaded {
+            if !ready {
                 continue;
             }
             if !self

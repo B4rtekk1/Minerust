@@ -402,6 +402,19 @@ impl ChunkLoader {
 
     // ── Result collection ─────────────────────────────────────────────────── //
 
+    /// Pops at most one completed chunk column without blocking.
+    ///
+    /// Returns `None` when no result is ready (or all workers have exited).
+    pub fn poll_result(&mut self) -> Option<ChunkGenResult> {
+        match self.result_rx.try_recv() {
+            Ok(result) => {
+                self.pending.remove(&(result.cx, result.cz));
+                Some(result)
+            }
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
+        }
+    }
+
     /// Drains up to `max_results` completed chunks from the result channel
     /// without blocking.
     ///
@@ -416,18 +429,12 @@ impl ChunkLoader {
     /// order if workers process chunks at different speeds).
     pub fn poll_results(&mut self, max_results: usize) -> Vec<ChunkGenResult> {
         let mut results = Vec::with_capacity(max_results);
-
-        for _ in 0..max_results {
-            match self.result_rx.try_recv() {
-                Ok(result) => {
-                    self.pending.remove(&(result.cx, result.cz));
-                    results.push(result);
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => break,
-            }
+        while results.len() < max_results {
+            let Some(result) = self.poll_result() else {
+                break;
+            };
+            results.push(result);
         }
-
         results
     }
 

@@ -2,8 +2,10 @@ use glam::Vec3;
 use std::time::Instant;
 
 use minerust::{
-    BlockType, CHUNK_SIZE, MAX_CHUNK_COMMITS_PER_FRAME, MAX_CHUNKS_PER_FRAME,
-    MAX_MESH_COMMITS_PER_FRAME, NUM_SUBCHUNKS, SUBCHUNK_HEIGHT, SubchunkKey,
+    BlockType, CHUNK_COMMIT_TARGET_MS, CHUNK_SIZE, MAX_CHUNK_COMMITS_PER_FRAME,
+    MAX_CHUNK_COMMITS_PER_FRAME_CEILING, MAX_CHUNKS_PER_FRAME, MAX_MESH_COMMITS_PER_FRAME,
+    MAX_MESH_COMMITS_PER_FRAME_CEILING, MESH_COMMIT_BUDGET, NUM_SUBCHUNKS, SUBCHUNK_HEIGHT,
+    SubchunkKey,
 };
 use rustc_hash::FxHashSet;
 
@@ -143,6 +145,56 @@ impl State {
         }
     }
 
+    /// Drains finished chunk columns, nearest first, under an adaptive budget.
+    ///
+    /// The floor guarantees that streaming always progresses; the ceiling lets
+    /// a spare frame catch up quickly instead of stretching the initial load
+    /// over hundreds of frames. The allowance for the *next* frame reacts to
+    /// the measured commit window: it grows only while there is a backlog and
+    /// the window stays under [`CHUNK_COMMIT_TARGET_MS`], and shrinks once the
+    /// window gets expensive. Growing only with a backlog (rather than on idle
+    /// frames) avoids committing a large burst after a long quiet period.
+    fn poll_completed_chunks(
+        &mut self,
+        center_cx: i32,
+        center_cz: i32,
+    ) -> Vec<minerust::ChunkGenResult> {
+        let ceiling = MAX_CHUNK_COMMITS_PER_FRAME_CEILING.max(MAX_CHUNK_COMMITS_PER_FRAME);
+        let allowance = self
+            .chunk_commit_allowance
+            .clamp(MAX_CHUNK_COMMITS_PER_FRAME, ceiling);
+        let mut results = Vec::with_capacity(allowance);
+        while results.len() < allowance {
+            let Some(result) = self.chunk_loader.poll_result() else {
+                break;
+            };
+            results.push(result);
+        }
+
+        let had_backlog = results.len() == allowance;
+        let last_ms = self.frame_profile.chunk_commit_ms;
+        self.chunk_commit_allowance = if last_ms > CHUNK_COMMIT_TARGET_MS * 2.0 {
+            (allowance * 3 / 4).max(MAX_CHUNK_COMMITS_PER_FRAME)
+        } else if had_backlog && last_ms < CHUNK_COMMIT_TARGET_MS {
+            (allowance + (allowance / 2).max(1)).min(ceiling)
+        } else if !had_backlog {
+            // The supply, not the budget, is now the limit. Ease back towards
+            // the floor so resuming movement after a quiet period ramps up
+            // instead of committing a stale burst in one frame.
+            (allowance * 3 / 4).max(MAX_CHUNK_COMMITS_PER_FRAME)
+        } else {
+            allowance
+        };
+
+        // Committing nearest-first keeps the visible horizon ahead of distant
+        // terrain when only part of the backlog fits in this frame.
+        if results.len() > 1 {
+            results
+                .sort_unstable_by_key(|r| (r.cx - center_cx).abs().max((r.cz - center_cz).abs()));
+        }
+        results
+    }
+
     /// Applies a completed mesh result to the GPU indirect draw buffers.
     ///
     /// Called after a background mesh worker finishes building a subchunk.
@@ -181,8 +233,8 @@ impl State {
             }
             let aabb = subchunk.aabb;
             let was_rendered = subchunk.num_quads > 0 || subchunk.num_water_quads > 0;
-            subchunk.num_quads = result.terrain.len() as u32;
-            subchunk.num_water_quads = result.water.len() as u32;
+            subchunk.num_quads = result.num_quads;
+            subchunk.num_water_quads = result.water_detail;
             subchunk.mesh_dirty = false;
             let is_rendered = subchunk.num_quads > 0 || subchunk.num_water_quads > 0;
             (aabb, was_rendered, is_rendered)
@@ -227,38 +279,23 @@ impl State {
             subchunk_y: sy,
         };
 
-        // Exact extents of what this subchunk draws, for culling.
-        let cull_bounds = minerust::render::indirect::CullBounds::from_mesh(
-            &result.terrain,
-            &result.terrain_far,
-            &result.terrain_lod,
-            &result.water,
-            &result.water_far,
-        );
-
-        let terrain_uploaded = self.indirect_manager.upload_terrain_variants(
+        // Terrain variants were grouped by the mesh worker; this is a pure
+        // buffer write.
+        let terrain_uploaded = self.indirect_manager.upload_prepared_terrain(
             &self.device,
             &self.queue,
             key,
-            &result.terrain,
-            &result.terrain_far,
-            &result.terrain_lod,
-            &aabb_copy,
+            &result.prepared_terrain,
         );
 
-        // Near water quads followed by the merged far set; the cull pass
-        // draws one range or the other by distance.
-        let water_detail = result.water.len() as u32;
-        let mut water = result.water;
-        if water_detail > 0 {
-            water.extend_from_slice(&result.water_far);
-        }
+        // Near water quads followed by the merged far set (already merged by
+        // the worker); the cull pass draws one range or the other by distance.
         let water_uploaded = self.water_indirect_manager.upload_subchunk_with_detail(
             &self.device,
             &self.queue,
             key,
-            &water,
-            water_detail,
+            &result.water,
+            result.water_detail,
         );
 
         // Compaction relocates every live allocation in an arena. Rebuild the
@@ -274,7 +311,7 @@ impl State {
             &self.queue,
             key,
             &aabb_copy,
-            cull_bounds,
+            result.cull_bounds,
             &self.water_indirect_manager,
         );
 
@@ -350,8 +387,9 @@ impl State {
     ///
     /// 1. **Network** – flush incoming packets and send position updates.
     /// 2. **Delta time** – compute `dt`, clamped to 100 ms to survive hitches.
-    /// 3. **Chunk streaming** – poll completed chunk generation results and
-    ///    determine which chunks are still missing within `GENERATION_DISTANCE`.
+    /// 3. **Chunk streaming** – poll completed chunk generation results,
+    ///    nearest-first, under an adaptive commit allowance that keeps the
+    ///    commit window near `CHUNK_COMMIT_TARGET_MS`.
     /// 4. **Read-locked snapshot** – run camera physics and collect all
     ///    read-only world queries (raycast, eye-block check) in one pass to
     ///    avoid repeated lock acquisitions.
@@ -360,8 +398,9 @@ impl State {
     /// 6. **Digging** – accumulate break progress for the targeted block.
     /// 7. **World write** – insert newly generated chunks, break blocks, and
     ///    evict out-of-range chunks (all in a single write-lock window).
-    /// 8. **Mesh uploads** – drain up to `MAX_MESH_COMMITS_PER_FRAME` completed
-    ///    mesh results from the background workers.
+    /// 8. **Mesh uploads** – drain completed mesh results, at least
+    ///    `MAX_MESH_COMMITS_PER_FRAME` and up to
+    ///    `MAX_MESH_COMMITS_PER_FRAME_CEILING` while the frame has spare time.
     pub fn update(&mut self) {
         let update_start = Instant::now();
 
@@ -396,13 +435,13 @@ impl State {
             return;
         }
 
-        // --- 3. Chunk streaming ---
-        let section_start = Instant::now();
-        let completed_chunks = self.chunk_loader.poll_results(MAX_CHUNK_COMMITS_PER_FRAME);
-        self.frame_profile.chunk_poll_ms = section_start.elapsed().as_secs_f32() * 1000.0;
-
         let player_cx = (self.camera.position.x / CHUNK_SIZE as f32).floor() as i32;
         let player_cz = (self.camera.position.z / CHUNK_SIZE as f32).floor() as i32;
+
+        // --- 3. Chunk streaming ---
+        let section_start = Instant::now();
+        let completed_chunks = self.poll_completed_chunks(player_cx, player_cz);
+        self.frame_profile.chunk_poll_ms = section_start.elapsed().as_secs_f32() * 1000.0;
 
         // --- 4. Read-locked snapshot ---
         // Acquire the read lock once and do all read-only queries inside a
@@ -489,13 +528,15 @@ impl State {
         let section_start = Instant::now();
         {
             let world = self.world.read();
+            // A set keeps the per-candidate test O(1): the scan can visit
+            // thousands of positions per frame and the commit budget now
+            // allows a correspondingly large batch.
+            let completed_keys: FxHashSet<(i32, i32)> =
+                completed_chunks.iter().map(|r| (r.cx, r.cz)).collect();
             self.chunk_loader.request_missing_chunks(
                 (player_cx, player_cz),
                 MAX_CHUNKS_PER_FRAME,
-                |cx, cz| {
-                    world.chunks.contains_key(&(cx, cz))
-                        || completed_chunks.iter().any(|r| r.cx == cx && r.cz == cz)
-                },
+                |cx, cz| world.chunks.contains_key(&(cx, cz)) || completed_keys.contains(&(cx, cz)),
             );
         }
         self.frame_profile.chunk_requests_ms = section_start.elapsed().as_secs_f32() * 1000.0;
@@ -579,7 +620,7 @@ impl State {
 
             let mut newly_inserted_chunks = Vec::new();
             for (cx, cz, chunk) in write_ops.completed_chunks {
-                world.chunks.insert((cx, cz), chunk);
+                world.insert_chunk(cx, cz, chunk);
                 newly_inserted_chunks.push((cx, cz));
             }
 
@@ -687,6 +728,9 @@ impl State {
                 self.enqueue_dirty_mesh(key);
             }
         }
+        // Cost of the batch commit window: this is what the adaptive chunk
+        // commit allowance reacts to on the next frame.
+        self.frame_profile.chunk_commit_ms = section_start.elapsed().as_secs_f32() * 1000.0;
         // Placement is committed above before touching the selected stack.
         // `update_held_block_placement` only yields a block backed by it.
         if placed_from_inventory {
@@ -723,18 +767,16 @@ impl State {
         self.sky_visibility += (snapshot.sky_visibility - self.sky_visibility) * sky_blend;
 
         self.update_coords_ui();
-        self.frame_profile.chunk_commit_ms = section_start.elapsed().as_secs_f32() * 1000.0;
 
         // --- 8. Mesh uploads ---
-        // Drain completed mesh results up to the per-frame cap so a burst of
-        // ready meshes doesn't cause a single-frame GPU upload spike.
+        // Workers deliver fully prepared geometry, so a commit is little more
+        // than a buffer write. Keep a per-frame floor so streaming always
+        // progresses, but let spare time drain a large backlog.
         let section_start = Instant::now();
-        // The count is a floor so streaming always progresses; the time
-        // budget lets idle frames drain the backlog faster.
-        let mesh_budget = std::time::Duration::from_micros(1500);
         let mut committed = 0;
-        while committed < MAX_MESH_COMMITS_PER_FRAME * 4
-            && (committed < MAX_MESH_COMMITS_PER_FRAME || section_start.elapsed() < mesh_budget)
+        while committed < MAX_MESH_COMMITS_PER_FRAME_CEILING
+            && (committed < MAX_MESH_COMMITS_PER_FRAME
+                || section_start.elapsed() < MESH_COMMIT_BUDGET)
         {
             let Some(result) = self.mesh_loader.poll_result() else {
                 break;
@@ -944,17 +986,13 @@ impl State {
             };
 
             let meshes = minerust::World::build_subchunk_mesh_from_snapshot(&snapshot);
-            self.update_subchunk_mesh(minerust::mesh_loader::MeshResult {
+            self.update_subchunk_mesh(minerust::mesh_loader::MeshResult::from_meshes(
                 cx,
                 cz,
                 sy,
-                mesh_version: snapshot.mesh_version,
-                terrain: meshes.terrain,
-                terrain_far: meshes.terrain_far,
-                terrain_lod: meshes.terrain_lod,
-                water: meshes.water,
-                water_far: meshes.water_far,
-            });
+                snapshot.mesh_version,
+                meshes,
+            ));
         }
     }
 

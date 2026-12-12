@@ -294,7 +294,7 @@ struct SubchunkAlloc {
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-struct TerrainDrawRange {
+pub(crate) struct TerrainDrawRange {
     quad_offset: u32,
     quad_count: u32,
     groups: [u32; TERRAIN_GROUPS],
@@ -329,7 +329,7 @@ impl TerrainDrawRange {
 }
 
 #[derive(Copy, Clone, Debug, Default)]
-struct TerrainVariantRanges {
+pub(crate) struct TerrainVariantRanges {
     near: TerrainDrawRange,
     far: TerrainDrawRange,
     lod: TerrainDrawRange,
@@ -404,6 +404,39 @@ fn group_terrain_variants(
             lod: lod_range,
         },
     )
+}
+
+/// Terrain geometry prepared off the main thread.
+///
+/// Mesh workers already own the near, merged-far and 2×2×2 LOD quad sets, so
+/// they perform the variant grouping there. The main thread then only writes
+/// the finished bytes to the GPU arena, which keeps mesh commits short enough
+/// to drain large streaming backlogs without stalling the frame.
+pub struct PreparedTerrain {
+    /// Near, far and LOD quads concatenated in that order, each reordered into
+    /// contiguous draw groups.
+    pub quads: Vec<PackedQuad>,
+    /// Quad ranges of each variant inside [`Self::quads`], relative to its
+    /// start.
+    pub(crate) ranges: TerrainVariantRanges,
+}
+
+impl PreparedTerrain {
+    /// Groups `near`, `far` and `lod` into one allocation-ready buffer.
+    pub fn new(near: &[PackedQuad], far: &[PackedQuad], lod: &[PackedQuad]) -> Self {
+        let (quads, ranges) = group_terrain_variants(near, far, lod);
+        Self { quads, ranges }
+    }
+
+    /// Number of quads that will be uploaded (all variants combined).
+    pub fn len(&self) -> usize {
+        self.quads.len()
+    }
+
+    /// Whether the subchunk produced no terrain geometry at all.
+    pub fn is_empty(&self) -> bool {
+        self.quads.is_empty()
+    }
 }
 
 /// A contiguous run of free elements inside a unified buffer.
@@ -1079,6 +1112,28 @@ impl IndirectManager {
             &grouped,
             grouped.len() as u32,
             Some(ranges),
+        )
+    }
+
+    /// Uploads terrain geometry whose variants were already grouped by a mesh
+    /// worker (see [`PreparedTerrain`]).
+    pub fn upload_prepared_terrain(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        key: SubchunkKey,
+        prepared: &PreparedTerrain,
+    ) -> bool {
+        if self.label != IndirectBufferBudget::TERRAIN.label() {
+            return false;
+        }
+        self.upload_subchunk_internal(
+            device,
+            queue,
+            key,
+            &prepared.quads,
+            prepared.quads.len() as u32,
+            Some(prepared.ranges),
         )
     }
 

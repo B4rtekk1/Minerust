@@ -141,21 +141,33 @@ pub const TEXTURE_LAYERS: u32 = 56;
 pub const DEFAULT_PRESENT_MODE: wgpu::PresentMode = wgpu::PresentMode::AutoNoVsync;
 
 /// Maximum number of chunk-generation requests submitted to workers per frame.
-pub const MAX_CHUNKS_PER_FRAME: usize = 8;
+pub const MAX_CHUNKS_PER_FRAME: usize = 16;
 /// Maximum number of subchunk mesh-build requests submitted to workers per frame.
-pub const MAX_MESH_BUILDS_PER_FRAME: usize = 8;
-/// Maximum number of finished chunk columns committed to `World` in one
-/// frame. Generation remains asynchronous; this only spreads the expensive
-/// main-thread insertion, neighbour invalidation and visibility-cache rebuild
-/// over consecutive frames.
+pub const MAX_MESH_BUILDS_PER_FRAME: usize = 32;
+/// Minimum number of finished chunk columns committed to `World` in one frame.
+/// This floor guarantees that streaming always progresses, even on a frame
+/// that is already at its budget. Generation remains asynchronous; the commit
+/// only spreads the main-thread insertion, neighbour invalidation and
+/// visibility-cache rebuild.
 pub const MAX_CHUNK_COMMITS_PER_FRAME: usize = 2;
-/// Maximum number of completed mesh results committed/uploaded per frame.
-/// Limits main-thread mesh processing and GPU buffer uploads when many workers
-/// finish together, keeping completed-worker bursts spread over several frames.
+/// Upper bound on chunk commits per frame once the commit window is cheap. The
+/// allowance adapts between this ceiling and the floor above so the horizon
+/// fills in seconds instead of tens of seconds.
+pub const MAX_CHUNK_COMMITS_PER_FRAME_CEILING: usize = 32;
+/// Target cost of the chunk-commit window used by the adaptive allowance.
+pub const CHUNK_COMMIT_TARGET_MS: f32 = 1.5;
+/// Minimum number of completed mesh results committed/uploaded per frame. Keeps
+/// the visible edge growing while the frame is busy.
 pub const MAX_MESH_COMMITS_PER_FRAME: usize = 2;
+/// Upper bound on mesh commits per frame while the frame has spare time. Workers
+/// prepare everything except the GPU write, so this can be much larger than the
+/// floor without producing hitches.
+pub const MAX_MESH_COMMITS_PER_FRAME_CEILING: usize = 24;
+/// Time budget for draining completed mesh results in one frame.
+pub const MESH_COMMIT_BUDGET: std::time::Duration = std::time::Duration::from_micros(1500);
 /// Maximum outstanding requests in each background pipeline.
-pub const MAX_PENDING_CHUNKS: usize = 256;
-pub const MAX_PENDING_MESHES: usize = 256;
+pub const MAX_PENDING_CHUNKS: usize = 512;
+pub const MAX_PENDING_MESHES: usize = 512;
 /// CPU threads reserved for rendering, input and other foreground work.
 pub const RESERVED_CPU_THREADS: usize = 2;
 pub const MAX_CHUNK_WORKERS: usize = 8;

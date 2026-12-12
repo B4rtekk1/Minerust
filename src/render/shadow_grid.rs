@@ -62,6 +62,7 @@ use crate::constants::{CHUNK_SIZE, SUBCHUNK_HEIGHT, WORLD_HEIGHT};
 use crate::core::block::BlockType;
 use crate::core::chunk::{Chunk, SubChunkStorage};
 use crate::world::World;
+use rustc_hash::FxHashSet;
 
 /// Chunk columns along each horizontal side of the grid.
 pub const SHADOW_GRID_CHUNKS: i32 = 16;
@@ -480,13 +481,19 @@ fn far_column_materials(
     materials
 }
 
-/// Sum of the subchunk block-edit counters: changes only when a block of
+/// Signature of a column's block-edit counters: changes only when a block of
 /// the column changes (not when a neighbour's lighting re-meshes it).
+///
+/// The mix spreads edits across the 64-bit range; a plain sum of per-subchunk
+/// counters can cancel two edits in different subchunks and hide a change.
 fn column_version(chunk: &Chunk) -> u64 {
-    chunk
-        .subchunks
-        .iter()
-        .fold(chunk.subchunks.len() as u64, |acc, s| acc.wrapping_add(s.block_version as u64))
+    const PRIME: u64 = 0x100_0000_01b3;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for subchunk in &chunk.subchunks {
+        hash ^= subchunk.block_version as u64;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
 }
 
 /// GPU layout of the grid header and slot table (`ShadowGrid` in WGSL).
@@ -551,6 +558,10 @@ struct FarGrid {
     slots: Vec<FarSlot>,
     params: [f32; 4],
     params_dirty: bool,
+    /// Columns waiting for an upload, sorted so the nearest is popped last.
+    pending: Vec<(i32, i32, i32, u64)>,
+    /// Window the slots were last reconciled against; `None` forces a scan.
+    last_center: Option<(i32, i32)>,
 }
 
 impl FarGrid {
@@ -571,12 +582,30 @@ impl FarGrid {
             slots: vec![FarSlot { tag: (EMPTY_TAG, EMPTY_TAG), version: 0, max_y: 0, materials_valid: false }; FAR_SLOTS],
             params: [0.0; 4],
             params_dirty: true,
+            pending: Vec::new(),
+            last_center: None,
         }
     }
 
     fn slot_index(cx: i32, cz: i32) -> usize {
         let mask = FAR_GRID_CHUNKS - 1;
         ((cx & mask) + (cz & mask) * FAR_GRID_CHUNKS) as usize
+    }
+
+    /// Whether `(cx, cz)` belongs to the window scanned around `center`.
+    fn in_window(center_cx: i32, center_cz: i32, cx: i32, cz: i32) -> bool {
+        let half = FAR_GRID_CHUNKS / 2;
+        let dx = cx - (center_cx - half);
+        let dz = cz - (center_cz - half);
+        (0..FAR_GRID_CHUNKS).contains(&dx) && (0..FAR_GRID_CHUNKS).contains(&dz)
+    }
+
+    /// Queues a column for upload, replacing an older entry for the same
+    /// column so a stale version can never overwrite a newer one.
+    fn queue_upload(&mut self, center_cx: i32, center_cz: i32, cx: i32, cz: i32, version: u64) {
+        self.pending.retain(|&(_, px, pz, _)| px != cx || pz != cz);
+        let d = (cx - center_cx).abs().max((cz - center_cz).abs());
+        self.pending.push((d, cx, cz, version));
     }
 
     fn write_tag(&self, queue: &wgpu::Queue, index: usize, tag: [i32; 4]) {
@@ -591,12 +620,18 @@ impl FarGrid {
                 self.write_tag(queue, index, [EMPTY_TAG, EMPTY_TAG, 0, 0]);
             }
         }
+        self.pending.clear();
+        self.last_center = None;
         self.params_dirty = true;
     }
 
     /// Streams changed chunks of the window around `(center_cx, center_cz)`,
     /// nearest first. Shadow and reflection enable bits are independent so
     /// `MINERUST_FAR_SHADOWS=off` does not remove water's world-space data.
+    ///
+    /// The full window is only scanned when it moves (or after a clear); on
+    /// other frames only columns reported in `dirty` are looked at, and the
+    /// persistent queue keeps draining across frames.
     fn update(
         &mut self,
         queue: &wgpu::Queue,
@@ -605,16 +640,23 @@ impl FarGrid {
         center_cz: i32,
         shadows: bool,
         reflections: bool,
+        dirty: &FxHashSet<(i32, i32)>,
     ) {
         let flags = [f32::from(u8::from(reflections)), f32::from(u8::from(shadows))];
         if self.params[1] != flags[0] || self.params[2] != flags[1] {
             self.params[1] = flags[0];
             self.params[2] = flags[1];
             self.params_dirty = true;
+            // Materials may need to be filled after re-enabling reflections.
+            self.last_center = None;
         }
-        if shadows || reflections {
+        if !(shadows || reflections) {
+            // Changes while disabled were not applied; rescan on re-enable.
+            self.last_center = None;
+        } else if self.last_center != Some((center_cx, center_cz)) {
+            self.last_center = Some((center_cx, center_cz));
+            self.pending.clear();
             let half = FAR_GRID_CHUNKS / 2;
-            let mut pending: Vec<(i32, i32, i32, u64)> = Vec::new();
             for cx in center_cx - half..center_cx + half {
                 for cz in center_cz - half..center_cz + half {
                     let index = Self::slot_index(cx, cz);
@@ -626,8 +668,7 @@ impl FarGrid {
                                 || slot.version != version
                                 || (reflections && !slot.materials_valid)
                             {
-                                let d = (cx - center_cx).abs().max((cz - center_cz).abs());
-                                pending.push((d, cx, cz, version));
+                                self.queue_upload(center_cx, center_cz, cx, cz, version);
                             }
                         }
                         None if self.slots[index].tag != (EMPTY_TAG, EMPTY_TAG) => {
@@ -640,10 +681,63 @@ impl FarGrid {
                     }
                 }
             }
-            pending.sort_unstable_by_key(|&(d, ..)| d);
-            for &(_, cx, cz, version) in pending.iter().take(FAR_UPLOADS_PER_FRAME) {
+        } else {
+            for &(cx, cz) in dirty {
+                if !Self::in_window(center_cx, center_cz, cx, cz) {
+                    continue;
+                }
                 let index = Self::slot_index(cx, cz);
-                let heights = far_column_heights(&world.chunks[&(cx, cz)]);
+                match world.chunks.get(&(cx, cz)) {
+                    Some(chunk) => {
+                        let version = column_version(chunk);
+                        let slot = self.slots[index];
+                        if slot.tag != (cx, cz)
+                            || slot.version != version
+                            || (reflections && !slot.materials_valid)
+                        {
+                            self.queue_upload(center_cx, center_cz, cx, cz, version);
+                        }
+                    }
+                    None if self.slots[index].tag == (cx, cz) => {
+                        self.slots[index] =
+                            FarSlot { tag: (EMPTY_TAG, EMPTY_TAG), version: 0, max_y: 0, materials_valid: false };
+                        self.write_tag(queue, index, [EMPTY_TAG, EMPTY_TAG, 0, 0]);
+                        self.params_dirty = true;
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        if shadows || reflections {
+            // Nearest last, so uploads pop from the end in O(1).
+            self.pending.sort_unstable_by_key(|&(d, ..)| std::cmp::Reverse(d));
+            let mut uploaded = 0;
+            while uploaded < FAR_UPLOADS_PER_FRAME {
+                let Some((_, cx, cz, _)) = self.pending.pop() else {
+                    break;
+                };
+                uploaded += 1;
+                let index = Self::slot_index(cx, cz);
+                // The column may have been evicted while it waited in the
+                // queue. Clear its slot only if the slot still belongs to it.
+                let Some(chunk) = world.chunks.get(&(cx, cz)) else {
+                    if self.slots[index].tag == (cx, cz) {
+                        self.slots[index] = FarSlot {
+                            tag: (EMPTY_TAG, EMPTY_TAG),
+                            version: 0,
+                            max_y: 0,
+                            materials_valid: false,
+                        };
+                        self.write_tag(queue, index, [EMPTY_TAG, EMPTY_TAG, 0, 0]);
+                        self.params_dirty = true;
+                    }
+                    continue;
+                };
+                // Use the current revision rather than the one captured when
+                // queued: edits may have landed in an earlier frame.
+                let version = column_version(chunk);
+                let heights = far_column_heights(chunk);
                 let max_y = heights[..16].iter().copied().max().unwrap_or(0);
                 queue.write_buffer(
                     &self.buffer,
@@ -651,7 +745,7 @@ impl FarGrid {
                     bytemuck::cast_slice(&heights),
                 );
                 if reflections {
-                    let materials = far_column_materials(&world.chunks[&(cx, cz)], &heights);
+                    let materials = far_column_materials(chunk, &heights);
                     queue.write_buffer(
                         &self.materials,
                         (index * FAR_MATERIALS_PER_SLOT * 4) as u64,
@@ -698,6 +792,10 @@ pub struct ShadowGrid {
     far_clear_pending: bool,
     /// `MINERUST_FAR_SHADOWS=off` keeps the far field disabled (A/B tests).
     far_disabled: bool,
+    /// Near-window uploads waiting for their per-frame budget, nearest last.
+    pending: Vec<(i32, i32, i32, u64)>,
+    /// Center the near window was last scanned for; `None` forces a scan.
+    last_center: Option<(i32, i32)>,
 }
 
 impl ShadowGrid {
@@ -811,6 +909,8 @@ impl ShadowGrid {
             far: FarGrid::new(device),
             far_clear_pending: false,
             far_disabled: std::env::var("MINERUST_FAR_SHADOWS").is_ok_and(|v| v == "off"),
+            pending: Vec::new(),
+            last_center: None,
         }
     }
 
@@ -840,6 +940,8 @@ impl ShadowGrid {
         }
         self.header_dirty = true;
         self.far_clear_pending = true;
+        self.pending.clear();
+        self.last_center = None;
         self.mark_sdf_dirty_urgent();
     }
 
@@ -847,6 +949,22 @@ impl ShadowGrid {
     pub fn slot_index(cx: i32, cz: i32) -> usize {
         let mask = SHADOW_GRID_CHUNKS - 1;
         ((cx & mask) + (cz & mask) * SHADOW_GRID_CHUNKS) as usize
+    }
+
+    /// Whether `(cx, cz)` belongs to the window scanned around `center`.
+    fn in_window(center_cx: i32, center_cz: i32, cx: i32, cz: i32) -> bool {
+        let half = SHADOW_GRID_CHUNKS / 2;
+        let dx = cx - (center_cx - half);
+        let dz = cz - (center_cz - half);
+        (0..SHADOW_GRID_CHUNKS).contains(&dx) && (0..SHADOW_GRID_CHUNKS).contains(&dz)
+    }
+
+    /// Queues a column for upload, replacing an older entry for the same
+    /// column so a stale version can never overwrite a newer one.
+    fn queue_upload(&mut self, center_cx: i32, center_cz: i32, cx: i32, cz: i32, version: u64) {
+        self.pending.retain(|&(_, px, pz, _)| px != cx || pz != cz);
+        let d = (cx - center_cx).abs().max((cz - center_cz).abs());
+        self.pending.push((d, cx, cz, version));
     }
 
     /// Streams changed columns around `(center_cx, center_cz)` to the GPU
@@ -879,6 +997,9 @@ impl ShadowGrid {
                 self.mark_sdf_dirty_urgent();
             }
         }
+        // Drain even while disabled: the set must not accumulate edits that
+        // happened while no consumer was active.
+        let dirty = world.take_dirty_columns();
         if enabled {
             let half = SHADOW_GRID_CHUNKS / 2;
             let origin_brick_xz = [(center_cx - half) * 4, (center_cz - half) * 4];
@@ -886,24 +1007,49 @@ impl ShadowGrid {
                 self.sdf_origin_brick_xz = origin_brick_xz;
                 self.mark_sdf_dirty_deferred();
             }
-            let mut pending: Vec<(i32, i32, i32, u64)> = Vec::new();
-            for cx in center_cx - half..center_cx + half {
-                for cz in center_cz - half..center_cz + half {
+            if self.last_center != Some((center_cx, center_cz)) {
+                // The window moved: reconcile every slot once. On all other
+                // frames only the columns reported dirty are inspected.
+                self.last_center = Some((center_cx, center_cz));
+                self.pending.clear();
+                for cx in center_cx - half..center_cx + half {
+                    for cz in center_cz - half..center_cz + half {
+                        let index = Self::slot_index(cx, cz);
+                        match world.chunks.get(&(cx, cz)) {
+                            Some(chunk) => {
+                                let version = column_version(chunk);
+                                let slot = self.slots[index];
+                                if slot.tag != (cx, cz) || slot.version != version {
+                                    self.queue_upload(center_cx, center_cz, cx, cz, version);
+                                }
+                            }
+                            None if self.slots[index].tag != (EMPTY_TAG, EMPTY_TAG) => {
+                                self.slots[index].tag = (EMPTY_TAG, EMPTY_TAG);
+                                self.header.slots[index] = [EMPTY_TAG, EMPTY_TAG, 0, 0];
+                                self.header_dirty = true;
+                                self.mark_sdf_dirty_deferred();
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            } else {
+                for &(cx, cz) in &dirty {
+                    if !Self::in_window(center_cx, center_cz, cx, cz) {
+                        continue;
+                    }
                     let index = Self::slot_index(cx, cz);
                     match world.chunks.get(&(cx, cz)) {
                         Some(chunk) => {
                             let version = column_version(chunk);
                             let slot = self.slots[index];
                             if slot.tag != (cx, cz) || slot.version != version {
-                                if slot.tag == (cx, cz) {
-                                    self.mark_sdf_dirty_urgent();
-                                }
-                                let d = (cx - center_cx).abs().max((cz - center_cz).abs());
-                                pending.push((d, cx, cz, version));
+                                self.queue_upload(center_cx, center_cz, cx, cz, version);
                             }
                         }
-                        None if self.slots[index].tag != (EMPTY_TAG, EMPTY_TAG) => {
-                            self.slots[index].tag = (EMPTY_TAG, EMPTY_TAG);
+                        None if self.slots[index].tag == (cx, cz) => {
+                            self.slots[index] =
+                                Slot { tag: (EMPTY_TAG, EMPTY_TAG), version: 0, has_glass: false };
                             self.header.slots[index] = [EMPTY_TAG, EMPTY_TAG, 0, 0];
                             self.header_dirty = true;
                             self.mark_sdf_dirty_deferred();
@@ -912,10 +1058,31 @@ impl ShadowGrid {
                     }
                 }
             }
-            pending.sort_unstable_by_key(|&(d, ..)| d);
-            for &(_, cx, cz, version) in pending.iter().take(UPLOADS_PER_FRAME) {
+            // Nearest last, so uploads pop from the end in O(1).
+            self.pending.sort_unstable_by_key(|&(d, ..)| std::cmp::Reverse(d));
+            let mut uploaded = 0;
+            while uploaded < UPLOADS_PER_FRAME {
+                let Some((_, cx, cz, _)) = self.pending.pop() else {
+                    break;
+                };
+                uploaded += 1;
                 let index = Self::slot_index(cx, cz);
-                let column = column_bits(&world.chunks[&(cx, cz)]);
+                // Evicted while queued: clear the slot only if it still
+                // belongs to that column.
+                let Some(chunk) = world.chunks.get(&(cx, cz)) else {
+                    if self.slots[index].tag == (cx, cz) {
+                        self.slots[index] =
+                            Slot { tag: (EMPTY_TAG, EMPTY_TAG), version: 0, has_glass: false };
+                        self.header.slots[index] = [EMPTY_TAG, EMPTY_TAG, 0, 0];
+                        self.header_dirty = true;
+                        self.mark_sdf_dirty_deferred();
+                    }
+                    continue;
+                };
+                // Use the current revision: an edit may have landed after the
+                // column was queued.
+                let version = column_version(chunk);
+                let column = column_bits(chunk);
                 queue.write_buffer(
                     &self.bits,
                     (index * WORDS_PER_SLOT * 4) as u64,
@@ -930,7 +1097,6 @@ impl ShadowGrid {
                 }
                 // Stained glass: upload its planes, or wipe the planes of a
                 // slot that held glass (this column or the one it replaced).
-                let chunk = &world.chunks[&(cx, cz)];
                 let glass = glass_planes(chunk);
                 let had_glass = self.slots[index].has_glass;
                 let glass_offset = ((GLASS_OFFSET + index * GLASS_WORDS_PER_SLOT) * 4) as u64;
@@ -954,6 +1120,9 @@ impl ShadowGrid {
                 self.header.slots[index] = [cx, cz, column.max_y, glass_top as i32];
                 self.header_dirty = true;
             }
+        } else {
+            // No consumer right now: rescan the whole window when re-enabled.
+            self.last_center = None;
         }
         if self.header_dirty {
             let max_y = self
@@ -986,6 +1155,7 @@ impl ShadowGrid {
             center_cz,
             shadows && !self.far_disabled,
             reflections,
+            &dirty,
         );
     }
 
@@ -1110,6 +1280,25 @@ mod tests {
         assert_eq!(column(1, 1) >> COLUMN_TOP_SHIFT & 0xff, crate::constants::TEX_LEAVES as u32);
         assert_eq!(bits.words[BIT_WORDS + COLUMNS + tile_index(3, 5)], 71);
         assert_eq!(bits.words[BIT_WORDS + COLUMNS + tile_index(1, 1)], 3);
+    }
+
+    #[test]
+    fn column_version_changes_for_edits_in_any_subchunk() {
+        let mut chunk = Chunk::new(0, 0);
+        let base = column_version(&chunk);
+        chunk.set_block_raw(3, 5, 5, BlockType::Stone);
+        chunk.rebuild_metadata();
+        let lower = column_version(&chunk);
+        assert_ne!(base, lower);
+        chunk.set_block_raw(3, 200, 5, BlockType::Stone);
+        chunk.rebuild_metadata();
+        let upper = column_version(&chunk);
+        assert_ne!(lower, upper);
+        // A later edit right next to the first one: the per-subchunk counters
+        // keep moving, so the signature must move again as well.
+        chunk.set_block_raw(3, 6, 5, BlockType::Stone);
+        chunk.rebuild_metadata();
+        assert_ne!(upper, column_version(&chunk));
     }
 
     #[test]
