@@ -101,6 +101,7 @@ in the texture array) and a `blocks` list:
       "name": "Ruby Block",
       "break_time": 3.0,
       "light": 7,
+      "light_color": [0.8, 0.15, 0.9],
       "textures": { "all": "amethyst" },
       "color": [0.75, 0.12, 0.18],
       "roughness": 0.3,
@@ -119,6 +120,7 @@ in the texture array) and a `blocks` list:
 | `break_time` | `1.0` | Seconds to mine by hand; `0` is instant |
 | `unbreakable` | `false` | Cannot be mined (like bedrock) |
 | `light` | `0` | Block light emitted, `0`–`15` |
+| `light_color` | `[1.0, 0.72, 0.42]` | RGB tint of emitted block light; each channel is clamped to `0`–`1` |
 | `textures` | layer 0 | See below |
 | `axis` | `"y"` | `"y"`, `"x"` or `"z"`: the axis a slab is cut along, or the direction of horizontal blocks such as fallen logs |
 | `shape` | `"cube"` | `"cube"`, `"stairs"` or `"slab"`; non-cube shapes are partial blocks |

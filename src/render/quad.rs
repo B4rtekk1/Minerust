@@ -12,8 +12,10 @@ pub struct PackedQuad {
     /// width(6), height(6), material(8), four 2-bit AO values(8),
     /// climate tint palette index(4).
     pub size_material_ao: u32,
-    /// Four 4-bit sky and block light levels, one per corner per channel.
+    /// Four 4-bit sky levels and four red block-light levels.
     pub light: u32,
+    /// Four green levels in the low word and four blue levels in the high word.
+    pub light_rgb: u32,
 }
 
 impl PackedQuad {
@@ -30,19 +32,21 @@ impl PackedQuad {
         color: [u8; 3],
         ao: [u8; 4],
         light: [u8; 4],
-        block_light: [u8; 4],
+        block_light: [[u8; 3]; 4],
         tint: u8,
     ) -> Self {
         // Split the quad along the diagonal whose corners are darker, so the
         // interpolated shading follows the occlusion instead of streaking.
         let shade = |i: usize| u16::from(ao[i]) * 5 + u16::from(light[i].min(15));
         let diagonal = u32::from(shade(0) + shade(2) > shade(1) + shade(3));
-        let packed_light = light.iter().enumerate().fold(0u32, |bits, (i, &l)| {
-            bits | (u32::from(l.min(15)) << (i * 4))
-        });
-        let packed_block_light = block_light.iter().enumerate().fold(0u32, |bits, (i, &l)| {
-            bits | (u32::from(l.min(15)) << (16 + i * 4))
-        });
+        let mut packed_light = 0u32;
+        let mut packed_light_rgb = 0u32;
+        for corner in 0..4 {
+            packed_light |= u32::from(light[corner].min(15)) << (corner * 4);
+            packed_light |= u32::from(block_light[corner][0].min(15)) << (16 + corner * 4);
+            packed_light_rgb |= u32::from(block_light[corner][1].min(15)) << (corner * 4);
+            packed_light_rgb |= u32::from(block_light[corner][2].min(15)) << (16 + corner * 4);
+        }
         let ao = ao.iter().enumerate().fold(0u32, |bits, (i, value)| {
             bits | (u32::from((*value).min(3)) << (i * 2))
         });
@@ -62,7 +66,8 @@ impl PackedQuad {
                 | (u32::from(material) << 12)
                 | (ao << 20)
                 | (u32::from(tint & 0xf) << 28),
-            light: packed_light | packed_block_light,
+            light: packed_light,
+            light_rgb: packed_light_rgb,
         }
     }
 
@@ -108,6 +113,7 @@ impl PackedQuad {
                 | (diagonal << 30),
             size_material_ao: width | (height << 6) | (material << 12) | (ao << 20),
             light: 0xffff,
+            light_rgb: 0,
         }
     }
 }
@@ -184,7 +190,7 @@ pub fn emit_packed_quad(
     color: [u8; 3],
     ao: [u8; 4],
     light: [u8; 4],
-    block_light: [u8; 4],
+    block_light: [[u8; 3]; 4],
     tint: u8,
 ) {
     let half = |value: f32, axis: usize| {
@@ -228,8 +234,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn descriptor_is_twelve_bytes_and_preserves_half_block_geometry() {
-        assert_eq!(std::mem::size_of::<PackedQuad>(), 12);
+    fn descriptor_is_sixteen_bytes_and_preserves_half_block_geometry() {
+        assert_eq!(std::mem::size_of::<PackedQuad>(), 16);
         let packed = Vertex::pack_with_ao(3, [1.0, 0.5, 0.0], 42, 1, 1, 1, 0);
         let vertices = [
             Vertex {
@@ -260,7 +266,7 @@ mod tests {
             [7, 3, 0],
             [0, 1, 2, 3],
             [15; 4],
-            [0; 4],
+            [[0; 3]; 4],
             0,
         );
         assert_eq!(legacy_default.origin_and_face, direct.origin_and_face);
@@ -282,7 +288,7 @@ mod tests {
     fn packed_quad_preserves_per_corner_ao_and_light() {
         let ao = [0, 1, 2, 3];
         let light = [1, 5, 10, 15];
-        let block_light = [15, 11, 7, 3];
+        let block_light = [[15, 14, 13], [11, 10, 9], [7, 6, 5], [3, 2, 1]];
         let quad = PackedQuad::terrain([0; 3], 3, 2, 2, 0, [7; 3], ao, light, block_light, 0);
 
         let unpacked_ao = std::array::from_fn(|corner| {
@@ -290,8 +296,13 @@ mod tests {
         });
         let unpacked_light =
             std::array::from_fn(|corner| ((quad.light >> (corner * 4)) & 0xf) as u8);
-        let unpacked_block_light =
-            std::array::from_fn(|corner| ((quad.light >> (16 + corner * 4)) & 0xf) as u8);
+        let unpacked_block_light = std::array::from_fn(|corner| {
+            [
+                ((quad.light >> (16 + corner * 4)) & 0xf) as u8,
+                ((quad.light_rgb >> (corner * 4)) & 0xf) as u8,
+                ((quad.light_rgb >> (16 + corner * 4)) & 0xf) as u8,
+            ]
+        });
 
         assert_eq!(unpacked_ao, ao);
         assert_eq!(unpacked_light, light);
@@ -310,7 +321,7 @@ mod tests {
                 [7; 3],
                 [3; 4],
                 [15; 4],
-                [0; 4],
+                [[0; 3]; 4],
                 0,
             )
         };

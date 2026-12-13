@@ -5,8 +5,8 @@ use crate::constants::{ATLAS_COLUMNS, TEXTURE_LAYERS, TEXTURE_SIZE};
 
 /// Minecraft block texture names for the engine texture layers, in the same
 /// order as `TEX_*` and `assets/atlas_map_structure.json`. A matching `_n.png`
-/// or `_s.png` file supplies the PBR data; absent maps keep the albedo-derived
-/// material data.
+/// or `_s.png` file supplies LabPBR data; absent maps keep albedo-derived
+/// material data and block-defined emission.
 const MINECRAFT_TEXTURE_NAMES: [Option<&str>; TEXTURE_LAYERS as usize] = [
     Some("grass_block_top"),      // grass_top (0)
     Some("grass_block_side"),     // grass_side (1)
@@ -134,11 +134,13 @@ pub fn load_texture_atlas_from_file<P: AsRef<Path>>(
     Ok((layers, tile_w, tile_h))
 }
 
-/// Merges matching Minecraft albedo and PBR maps into the engine's layer order.
+/// Merges matching Minecraft albedo and LabPBR maps into the engine's layer order.
 ///
 /// Albedo, normal, and specular maps are loaded as a set so their pixel
-/// patterns stay aligned. Layers without a matching pack albedo retain the
-/// supplied albedo and its generated material data.
+/// patterns stay aligned. LabPBR `_s` maps provide smoothness, metal
+/// classification, porosity/subsurface, and emissive strength. `_n` supplies
+/// tangent-space normals; its AO and height channels are not currently used.
+/// Layers without a matching pack albedo retain generated material data.
 pub fn merge_minecraft_pbr_maps<P: AsRef<Path>>(
     albedo: &[u8],
     block_dir: P,
@@ -201,6 +203,8 @@ pub fn merge_minecraft_pbr_maps<P: AsRef<Path>>(
 
     let mut out = build_pbr_layers(&merged_albedo, size);
     let pbr_offset = fallback_layer_bytes * TEXTURE_LAYERS as usize;
+    let auxiliary_offset = pbr_offset * 2;
+    let subsurface_offset = pbr_offset * 3;
 
     for (layer, has_albedo) in has_pack_albedo.into_iter().enumerate() {
         if !has_albedo {
@@ -232,19 +236,68 @@ pub fn merge_minecraft_pbr_maps<P: AsRef<Path>>(
                 let src = specular.as_raw()[pixel * 4..pixel * 4 + 4]
                     .try_into()
                     .unwrap();
-                let [smoothness, metallic, _emission, _porosity] = src;
-                // LabPBR/_s convention: red is perceptual smoothness (1 - roughness),
-                // green is metallic. This is the convention used by most modern
-                // Minecraft PBR packs.
-                let roughness = 1.0 - smoothness as f32 / 255.0;
-                let metallic = metallic as f32 / 255.0;
-                out[dst + 2] = srgb_encode(roughness.clamp(0.0, 1.0));
-                out[dst + 3] = (metallic.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                let [smoothness, metal_f0, porosity_subsurface, emission] = src;
+                let roughness = labpbr_roughness(smoothness);
+                out[dst + 2] = srgb_encode(roughness);
+                out[dst + 3] = labpbr_metallic(metal_f0);
+                let auxiliary_dst = auxiliary_offset + layer * fallback_layer_bytes + pixel * 4;
+                let detail_dst = subsurface_offset + layer * fallback_layer_bytes + pixel * 4;
+                out[detail_dst] = srgb_encode(labpbr_porosity(porosity_subsurface));
+                out[detail_dst + 1] = srgb_encode(labpbr_subsurface(porosity_subsurface));
+                if emission == 255 {
+                    continue;
+                }
+                let emission_dst = layer * fallback_layer_bytes + pixel * 4;
+                for channel in 0..3 {
+                    out[auxiliary_dst + channel] = if emission > 0 {
+                        merged_albedo[emission_dst + channel]
+                    } else {
+                        srgb_encode(0.0)
+                    };
+                }
+                out[auxiliary_dst + 3] = (labpbr_emissive_strength(emission) * 255.0 + 0.5) as u8;
             }
         }
     }
 
     Ok(out)
+}
+
+fn labpbr_roughness(smoothness: u8) -> f32 {
+    let roughness = 1.0 - f32::from(smoothness) / 255.0;
+    roughness * roughness
+}
+
+fn labpbr_metallic(f0: u8) -> u8 {
+    if f0 >= 230 {
+        255
+    } else {
+        0
+    }
+}
+
+fn labpbr_porosity(value: u8) -> f32 {
+    if value <= 64 {
+        f32::from(value) / 64.0
+    } else {
+        0.0
+    }
+}
+
+fn labpbr_subsurface(value: u8) -> f32 {
+    if value > 64 {
+        f32::from(value - 65) / 190.0
+    } else {
+        0.0
+    }
+}
+
+fn labpbr_emissive_strength(alpha: u8) -> f32 {
+    if alpha == 255 {
+        0.0
+    } else {
+        f32::from(alpha) / 254.0
+    }
 }
 
 /// Procedurally generates a [`TEXTURE_LAYERS`]-layer RGBA8 texture array at runtime.
@@ -560,15 +613,23 @@ fn fallback_layer_color(layer: u32) -> [u8; 3] {
 // PBR material layers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The material layer of albedo layer `i` is `i + PBR_LAYER_OFFSET` in the
-/// block texture array (mirrors `PBR_LAYER_OFFSET` in `terrain.wgsl`).
+/// Material array offsets mirror the constants in `terrain.wgsl`.
 pub const PBR_LAYER_OFFSET: u32 = TEXTURE_LAYERS;
+pub const EMISSIVE_LAYER_OFFSET: u32 = TEXTURE_LAYERS * 2;
+pub const SUBSURFACE_LAYER_OFFSET: u32 = TEXTURE_LAYERS * 3;
+pub const MATERIAL_LAYER_COUNT: u32 = TEXTURE_LAYERS * 4;
+const _: () = assert!(
+    MATERIAL_LAYER_COUNT <= 256,
+    "texture array exceeds WebGPU's guaranteed layer count"
+);
 
 /// Surface parameters of one albedo layer.
 #[derive(Clone, Copy, Debug)]
 struct LayerMaterial {
     roughness: f32,
     metallic: f32,
+    emissive: [f32; 3],
+    subsurface: f32,
     /// Strength of the normal map derived from the albedo's brightness.
     bump: f32,
     /// Texels of this layer that are saturated or bright are metal (ores).
@@ -578,6 +639,8 @@ struct LayerMaterial {
 const DEFAULT_MATERIAL: LayerMaterial = LayerMaterial {
     roughness: 0.8,
     metallic: 0.0,
+    emissive: [0.0; 3],
+    subsurface: 0.0,
     bump: 1.6,
     metal_flecks: false,
 };
@@ -592,7 +655,16 @@ fn layer_materials() -> Vec<LayerMaterial> {
         }
         for face in 0..6 {
             let layer = block.tex_for_face(face) as usize;
-            if layer >= table.len() || table[layer].is_some() {
+            if layer >= table.len() {
+                continue;
+            }
+            let emissive = block
+                .light_emission_color()
+                .map(|channel| f32::from(channel) / 15.0);
+            if let Some(material) = &mut table[layer] {
+                for (dst, src) in material.emissive.iter_mut().zip(emissive) {
+                    *dst = dst.max(src);
+                }
                 continue;
             }
             let roughness = block.roughness();
@@ -600,6 +672,8 @@ fn layer_materials() -> Vec<LayerMaterial> {
             table[layer] = Some(LayerMaterial {
                 roughness,
                 metallic: block.metallic(),
+                emissive,
+                subsurface: 0.0,
                 bump: if smooth {
                     0.25
                 } else if matches!(
@@ -638,27 +712,25 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Builds the material layers that follow the albedo layers in the texture
-/// array: for every `size`×`size` albedo tile an RGBA8 tile holding the
-/// tangent-space normal (xy, from the albedo's brightness), roughness and
-/// metallic. The array is sampled as sRGB, so rgb are stored sRGB-encoded
-/// (they decode to the intended linear values); metallic is in alpha, which
-/// is never encoded.
+/// Builds PBR, emissive/porosity, and subsurface layers after the albedo layers.
+/// The array is sampled as sRGB, so encoded RGB values decode to their intended
+/// linear values; alpha remains linear.
 ///
-/// Returns `albedo` followed by [`TEXTURE_LAYERS`] material layers.
+/// Returns albedo, PBR, emissive/porosity, and subsurface layers in that order.
 pub fn build_pbr_layers(albedo: &[u8], size: u32) -> Vec<u8> {
     let layer_bytes = (size * size * 4) as usize;
     assert_eq!(albedo.len(), layer_bytes * TEXTURE_LAYERS as usize);
     let materials = layer_materials();
-    let mut out = Vec::with_capacity(albedo.len() * 2);
+    let mut out = Vec::with_capacity(albedo.len() * 4);
     out.extend_from_slice(albedo);
-    out.resize(albedo.len() * 2, 0);
+    out.resize(albedo.len() * 4, 0);
 
     let threads = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
         .min(8);
     let per_thread = (TEXTURE_LAYERS as usize).div_ceil(threads);
-    let (_, pbr) = out.split_at_mut(albedo.len());
+    let (_, material_layers) = out.split_at_mut(albedo.len());
+    let (pbr, auxiliary) = material_layers.split_at_mut(albedo.len());
     std::thread::scope(|scope| {
         for (chunk_index, chunk) in pbr.chunks_mut(per_thread * layer_bytes).enumerate() {
             let materials = &materials;
@@ -671,7 +743,37 @@ pub fn build_pbr_layers(albedo: &[u8], size: u32) -> Vec<u8> {
             });
         }
     });
+    for (layer, material) in materials.iter().enumerate() {
+        let layer_start = layer * layer_bytes;
+        for pixel in 0..(size * size) as usize {
+            let offset = layer_start + pixel * 4;
+            let emissive = &mut auxiliary[offset..offset + 4];
+            let block_strength = material.emissive[0]
+                .max(material.emissive[1])
+                .max(material.emissive[2]);
+            let rgb = &albedo[offset..offset + 3];
+            let luminance = (0.2126 * f32::from(rgb[0])
+                + 0.7152 * f32::from(rgb[1])
+                + 0.0722 * f32::from(rgb[2]))
+                / 255.0;
+            let strength = block_strength * emissive_texel_mask(luminance);
+            for (dst, channel) in emissive[..3].iter_mut().zip(material.emissive) {
+                *dst = srgb_encode(if strength > 0.0 {
+                    channel / strength
+                } else {
+                    0.0
+                });
+            }
+            emissive[3] = (strength.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let subsurface = &mut auxiliary[albedo.len() + offset..albedo.len() + offset + 4];
+            subsurface[1] = srgb_encode(material.subsurface);
+        }
+    }
     out
+}
+
+fn emissive_texel_mask(luminance: f32) -> f32 {
+    smoothstep(0.68, 0.88, luminance)
 }
 
 fn material_tile(src: &[u8], dst: &mut [u8], size: usize, material: LayerMaterial) {
@@ -788,7 +890,7 @@ mod pbr_tests {
         let block_dir = "assets/textures-mc/assets/minecraft/textures/block";
         let data = merge_minecraft_pbr_maps(&albedo, block_dir, size)
             .expect("bundled Minecraft PBR maps should load");
-        assert_eq!(data.len(), albedo.len() * 2);
+        assert_eq!(data.len(), albedo.len() * 4);
 
         for (layer, name) in [(0, "grass_block_top"), (1, "grass_block_side")] {
             assert_eq!(MINECRAFT_TEXTURE_NAMES[layer], Some(name));
@@ -841,9 +943,64 @@ mod pbr_tests {
         let stone_material = albedo.len() + 3 * (size * size * 4) as usize;
         assert_eq!(
             data[stone_material + 2],
-            srgb_encode(1.0 - source[0] as f32 / 255.0)
+            srgb_encode(labpbr_roughness(source[0]))
         );
-        assert_eq!(data[stone_material + 3], source[1]);
+        assert_eq!(data[stone_material + 3], labpbr_metallic(source[1]));
+        let stone_emission = albedo.len() * 2 + 3 * (size * size * 4) as usize;
+        assert_eq!(
+            data[stone_emission + 3],
+            (labpbr_emissive_strength(source[3]) * 255.0 + 0.5) as u8
+        );
+        let stone_porosity = albedo.len() * 3 + 3 * (size * size * 4) as usize;
+        assert_eq!(
+            data[stone_porosity],
+            srgb_encode(labpbr_porosity(source[2]))
+        );
+        assert_eq!(
+            data[stone_porosity + 1],
+            srgb_encode(labpbr_subsurface(source[2]))
+        );
+
+        assert!(specular
+            .as_raw()
+            .chunks_exact(4)
+            .all(|pixel| pixel[3] == 255));
+        assert_eq!(data[stone_emission + 3], 0);
+    }
+
+    #[test]
+    fn labpbr_default_alpha_does_not_make_materials_emissive() {
+        assert_eq!(labpbr_emissive_strength(255), 0.0);
+        assert_eq!(labpbr_emissive_strength(0), 0.0);
+        assert_eq!(labpbr_emissive_strength(254), 1.0);
+    }
+
+    #[test]
+    fn labpbr_blue_channel_separates_porosity_and_subsurface() {
+        assert_eq!(labpbr_porosity(64), 1.0);
+        assert_eq!(labpbr_subsurface(64), 0.0);
+        assert_eq!(labpbr_porosity(65), 0.0);
+        assert_eq!(labpbr_subsurface(65), 0.0);
+        assert_eq!(labpbr_subsurface(255), 1.0);
+    }
+
+    #[test]
+    fn block_emission_is_limited_to_bright_texture_texels() {
+        let size = 16u32;
+        let layer_bytes = (size * size * 4) as usize;
+        let mut albedo = vec![0u8; layer_bytes * TEXTURE_LAYERS as usize];
+        let lamp_start = 42 * layer_bytes;
+        for (pixel, value) in [(0, 60), (1, 150), (2, 235)] {
+            albedo[lamp_start + pixel * 4..lamp_start + pixel * 4 + 4]
+                .copy_from_slice(&[value, value, value, 255]);
+        }
+
+        let layers = build_pbr_layers(&albedo, size);
+        let lamp_emission = layer_bytes * TEXTURE_LAYERS as usize * 2 + lamp_start;
+        assert_eq!(layers[lamp_emission + 3], 0);
+        assert_eq!(layers[lamp_emission + 4 + 3], 0);
+        assert!(layers[lamp_emission + 2 * 4 + 3] > 0);
+        assert_eq!(layers[lamp_emission + 2 * 4 + 3], 255);
     }
 
     #[test]
@@ -853,7 +1010,7 @@ mod pbr_tests {
             .map(|i| ((i * 31) % 251) as u8)
             .collect();
         let out = build_pbr_layers(&albedo, size);
-        assert_eq!(out.len(), albedo.len() * 2);
+        assert_eq!(out.len(), albedo.len() * 4);
         assert_eq!(&out[..albedo.len()], &albedo[..]);
         // Flat albedo gives a flat normal pointing straight out.
         let flat = vec![128u8; albedo.len()];
@@ -869,5 +1026,12 @@ mod pbr_tests {
         assert!(shader.contains(&format!(
             "const PBR_LAYER_OFFSET: u32 = {PBR_LAYER_OFFSET}u;"
         )));
+        assert!(shader.contains(&format!(
+            "const EMISSIVE_LAYER_OFFSET: u32 = {EMISSIVE_LAYER_OFFSET}u;"
+        )));
+        assert!(shader.contains(&format!(
+            "const MATERIAL_DETAIL_LAYER_OFFSET: u32 = {SUBSURFACE_LAYER_OFFSET}u;"
+        )));
+        assert_eq!(MATERIAL_LAYER_COUNT, 224);
     }
 }

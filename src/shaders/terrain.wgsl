@@ -55,11 +55,47 @@ struct ShadowGrid {
 @group(2) @binding(1) var resolved_depth: texture_2d<f32>;
 
 // ── Denoised GI (terrain shading pipelines only) ──────────────────────────── //
-// Half-resolution one-bounce irradiance from gi.wgsl (traced, temporally
-// accumulated and à-trous filtered), plus the face plane each sample lies
-// on: axis normal index + 1 (0 = none) and offset dot(normal, position).
+// Half-resolution irradiance from gi.wgsl (traced, temporally accumulated
+// and variance-guided filtered), its surface metadata, and the dynamic cache.
 @group(3) @binding(0) var gi_irradiance: texture_2d<f32>;
 @group(3) @binding(1) var gi_geometry: texture_2d<f32>;
+@group(3) @binding(2) var gi_cache: texture_3d<f32>;
+struct GiCacheParams {
+    _prev_view_proj: mat4x4<f32>,
+    _prev_camera_pos: vec3<f32>,
+    _frame: u32,
+    cache_origin: vec3<f32>,
+    cache_spacing: f32,
+};
+@group(3) @binding(3) var<uniform> gi_cache_params: GiCacheParams;
+@group(3) @binding(4) var gi_cache_direction: texture_3d<f32>;
+
+fn gi_cache_sample(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
+    let size = vec3<i32>(textureDimensions(gi_cache));
+    let coord = (world_pos - gi_cache_params.cache_origin) / gi_cache_params.cache_spacing;
+    let base = vec3<i32>(floor(coord));
+    let f = fract(coord);
+    var radiance = vec3<f32>(0.0);
+    var total_weight = 0.0;
+    for (var i = 0; i < 8; i++) {
+        let offset = vec3<i32>(i & 1, (i >> 1) & 1, (i >> 2) & 1);
+        let cell = base + offset;
+        if any(cell < vec3<i32>(0)) || any(cell >= size) {
+            continue;
+        }
+        let value = textureLoad(gi_cache, cell, 0);
+        let direction = textureLoad(gi_cache_direction, cell, 0).xyz;
+        let axis_weight = mix(vec3<f32>(1.0) - f, f, vec3<f32>(offset));
+        let directional_weight = smoothstep(-0.2, 0.65, dot(normalize(direction), normal));
+        let weight = axis_weight.x * axis_weight.y * axis_weight.z * value.a * directional_weight;
+        radiance += value.rgb * weight;
+        total_weight += weight;
+    }
+    if total_weight <= 1e-4 {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>(radiance / total_weight, clamp(total_weight, 0.0, 1.0));
+}
 
 /// GI at a fragment: the four nearest half-resolution samples, bilinearly
 /// weighted, keeping only those on the fragment's own block face plane so
@@ -90,7 +126,11 @@ fn gi_sample(frag_xy: vec2<f32>, world_pos: vec3<f32>, normal: vec3<f32>) -> vec
         sum += s.rgb * w;
         weight += w;
     }
-    return select(vec3<f32>(0.0), sum / weight, weight > 0.0);
+    if weight > 0.0 {
+        return sum / weight;
+    }
+    let cached = gi_cache_sample(world_pos, normal);
+    return cached.rgb * cached.a;
 }
 
 // @shadow-trace-begin (shared verbatim with shadow_mask.wgsl and god_rays.wgsl, see shadow_grid.rs)
@@ -441,13 +481,14 @@ fn fast_global_illumination(
 
 
 // ── Physically based shading, ray-marched reflections and GI ──────────────── //
-// The block texture array holds, after the albedo layers, one material layer
-// per albedo layer (built by `build_pbr_layers` in src/render/texture.rs):
-// r,g = tangent-space normal xy, b = roughness, a = metallic.
+// After albedo: PBR (normal xy, roughness, metallic), emissive (RGB + strength),
+// then detail (porosity, subsurface).
 const PBR_LAYER_OFFSET: u32 = 56u;
+const EMISSIVE_LAYER_OFFSET: u32 = 112u;
+const MATERIAL_DETAIL_LAYER_OFFSET: u32 = 168u;
 /// Pixels further than this (blocks) get no traced reflection / bounce.
 const REFLECTION_RANGE: f32 = 80.0;
-const GI_RANGE: f32 = 44.0;
+const GI_RANGE: f32 = 60.0;
 const REFLECTION_STEPS: i32 = 56;
 /// Surfaces at least this rough (most of the terrain) trace only a short
 /// reflection ray: their blurred reflection shows no distant detail, but
@@ -481,9 +522,10 @@ struct VoxelHit {
     layer: u32,
 }
 
-/// First filled cell along a ray of any direction: a plain cell-by-cell 3-D
-/// DDA over the occupancy bits (the brick distance field only serves
-/// climbing rays). Misses when the ray leaves the loaded window.
+/// First filled cell along a ray of any direction. The brick field's empty
+/// flag is direction-independent, but its stored distance is not; use the
+/// flag to skip one empty 4³ brick, then use exact voxel DDA in occupied or
+/// unknown bricks. Misses when the ray leaves the loaded window.
 fn trace_voxel(origin: vec3<f32>, dir: vec3<f32>, max_t: f32, max_steps: i32) -> VoxelHit {
     var hit: VoxelHit;
     hit.found = false;
@@ -503,6 +545,14 @@ fn trace_voxel(origin: vec3<f32>, dir: vec3<f32>, max_t: f32, max_steps: i32) ->
     var normal = vec3<f32>(0.0, 1.0, 0.0);
     var slot_index = -1;
     var slot_valid = false;
+    let sdf_valid = shadow_bits[SDF_OFFSET + 2u] != 0u;
+    let sdf_origin = vec2<i32>(
+        bitcast<i32>(shadow_bits[SDF_OFFSET]),
+        bitcast<i32>(shadow_bits[SDF_OFFSET + 1u]),
+    );
+    var cached_brick = vec3<i32>(0);
+    var brick_word = 0u;
+    var brick_cached = false;
     for (var i = 0; i < max_steps; i++) {
         if t > max_t || cell.y < 0 || (dir.y > 0.0 && f32(cell.y) >= top) {
             return hit;
@@ -516,6 +566,40 @@ fn trace_voxel(origin: vec3<f32>, dir: vec3<f32>, max_t: f32, max_steps: i32) ->
         }
         if !slot_valid {
             return hit;
+        }
+        let brick = vec3<i32>(floor(vec3<f32>(cell) / 4.0));
+        if !brick_cached || any(brick != cached_brick) {
+            cached_brick = brick;
+            brick_word = shadow_cell(brick, sdf_valid, sdf_origin);
+            brick_cached = true;
+        }
+        if (brick_word & SDF_EMPTY_FLAG) != 0u {
+            let t_brick = shadow_brick_bounds(brick, origin, inv_dir, positive, moving);
+            let exit_x = t_brick.x <= t_brick.y && t_brick.x <= t_brick.z;
+            let exit_y = !exit_x && t_brick.y <= t_brick.z;
+            if exit_x {
+                t = t_brick.x;
+                normal = vec3<f32>(-f32(step.x), 0.0, 0.0);
+            } else if exit_y {
+                t = t_brick.y;
+                normal = vec3<f32>(0.0, -f32(step.y), 0.0);
+            } else {
+                t = t_brick.z;
+                normal = vec3<f32>(0.0, 0.0, -f32(step.z));
+            }
+            if t > max_t {
+                return hit;
+            }
+            cell = vec3<i32>(floor(origin + dir * (t + SHADOW_STEP_EPSILON)));
+            let next_cell = vec3<f32>(cell)
+                + select(vec3<f32>(0.0), vec3<f32>(1.0), positive);
+            t_next = select(
+                vec3<f32>(1e30),
+                (next_cell - origin) * inv_dir,
+                moving,
+            );
+            brick_cached = false;
+            continue;
         }
         let local = cell.xz & vec2<i32>(15);
         let column = u32(local.y * 16 + local.x);
@@ -594,7 +678,10 @@ fn hit_radiance(hit: VoxelHit, origin: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
     let sun_dir = uniforms.sun_dir;
     let day_factor = clamp(sun_dir.y, 0.0, 1.0);
     let twilight = smoothstep(-0.1, 0.15, sun_dir.y) * smoothstep(0.4, 0.0, sun_dir.y);
-    let albedo = textureSampleLevel(texture_atlas, texture_sampler, vec2<f32>(0.5), i32(hit.layer), 16.0).rgb;
+    let uv = hit_texture_uv(pos, hit.normal, hit.layer);
+    let tile_size = f32(textureDimensions(texture_atlas, 0).x);
+    let lod = clamp(log2(max(hit.t * tile_size * 2.0 / max(uniforms.screen_size.y, 1.0), 1.0)), 0.0, log2(tile_size));
+    let albedo = textureSampleLevel(texture_atlas, texture_sampler, uv, i32(hit.layer), lod).rgb;
     var sun = 0.0;
     let n_dot_l = dot(hit.normal, sun_dir);
     if n_dot_l > 0.0 && day_factor > 0.0 {
@@ -603,7 +690,47 @@ fn hit_radiance(hit: VoxelHit, origin: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
     // Hits are rarely open to the whole sky; take the ambient down a bit.
     let ambient = fast_global_illumination(hit.normal, sun_dir, day_factor, twilight, 0.75);
     let lit = sun_tint_color(day_factor) * (sun * 0.62 * day_factor) + ambient;
-    return albedo * lit + emissive_glow(hit.layer) * 2.2;
+    let emission = textureSampleLevel(
+        texture_atlas,
+        texture_sampler,
+        uv,
+        i32(hit.layer + EMISSIVE_LAYER_OFFSET),
+        lod,
+    );
+    return albedo * lit + emission.rgb * emission.a * 2.2;
+}
+
+fn hit_face_index(normal: vec3<f32>) -> u32 {
+    if normal.x < -0.5 { return 0u; }
+    if normal.x > 0.5 { return 1u; }
+    if normal.y < -0.5 { return 2u; }
+    if normal.y > 0.5 { return 3u; }
+    if normal.z < -0.5 { return 4u; }
+    return 5u;
+}
+
+/// Reconstruct the hit face UV and apply the terrain's deterministic tile rotation.
+fn hit_texture_uv(pos: vec3<f32>, normal: vec3<f32>, layer: u32) -> vec2<f32> {
+    let face = hit_face_index(normal);
+    var uv = fract(vec2<f32>(dot(pos, TANGENT_U[face]), dot(pos, TANGENT_V[face])));
+    if layer > 2u { return uv; }
+    let cell = vec3<i32>(floor(pos - normal * 0.01));
+    var hash = (bitcast<u32>(cell.x) * 0x8da6b343u)
+        ^ (bitcast<u32>(cell.y) * 0xd8163841u)
+        ^ (bitcast<u32>(cell.z) * 0xcb1ab31fu)
+        ^ (layer * 0x9e3779b9u);
+    hash ^= hash >> 16u;
+    hash *= 0x7feb352du;
+    hash ^= hash >> 15u;
+    hash *= 0x846ca68bu;
+    hash ^= hash >> 16u;
+    switch hash & 3u {
+        case 1u: { uv = vec2<f32>(uv.y, 1.0 - uv.x); }
+        case 2u: { uv = vec2<f32>(1.0 - uv.x, 1.0 - uv.y); }
+        case 3u: { uv = vec2<f32>(1.0 - uv.y, uv.x); }
+        default: {}
+    }
+    return uv;
 }
 
 /// Roughness-aware Schlick Fresnel.
@@ -646,27 +773,9 @@ fn sample_atlas_bilinear(uv: vec2<f32>, layer: i32) -> vec4<f32> {
 
 
 /// Light emitted towards traced rays by light-source textures.
-fn emissive_glow(t_idx: u32) -> vec3<f32> {
-    if t_idx == 42u {
-        return vec3<f32>(1.0, 0.72, 0.42) * 0.8;
-    }
-    if t_idx == 43u {
-        return vec3<f32>(1.0, 0.68, 0.28) * 0.8;
-    }
-    if t_idx == 44u {
-        return vec3<f32>(1.0, 0.52, 0.28) * 0.75;
-    }
-    if t_idx == 45u {
-        return vec3<f32>(0.62, 0.4, 1.0) * 0.75;
-    }
-    if t_idx == 37u {
-        return vec3<f32>(1.0, 0.3, 0.08) * 0.25;
-    }
-    return vec3<f32>(0.0);
-}
 // @gi-trace-end
 
-struct PackedQuad { origin_and_face: u32, size_material_ao: u32, light: u32, }
+struct PackedQuad { origin_and_face: u32, size_material_ao: u32, light: u32, light_rgb: u32, }
 struct SubchunkMeta {
     aabb_min: vec4<f32>,
     aabb_max: vec4<f32>,
@@ -952,15 +1061,19 @@ fn pulled_vertex(vertex_id: u32, draw_instance_id: u32) -> VertexOutput {
     let normal = NORMALS[n_idx % 6u];
     let ambient_occlusion = mix(0.52, 1.0, f32(ao_raw) / 3.0);
     let sky_level = f32((quad.light >> (corner * 4u)) & 0xfu) / 15.0;
-    let block_light_level = f32((quad.light >> (16u + corner * 4u)) & 0xfu) / 15.0;
+    let block_light_level = vec3<f32>(
+        f32((quad.light >> (16u + corner * 4u)) & 0xfu),
+        f32((quad.light_rgb >> (corner * 4u)) & 0xfu),
+        f32((quad.light_rgb >> (16u + corner * 4u)) & 0xfu),
+    ) / 15.0;
     let lighting = vertex_lighting(normal, color, ambient_occlusion, sky_level);
-    let warm_block_light = vec3<f32>(1.0, 0.72, 0.42)
-        * pow(block_light_level, 1.35) * ambient_occlusion * 1.6;
+    let colored_block_light = pow(block_light_level, vec3<f32>(1.35))
+        * ambient_occlusion * 1.6;
     // Sunlight and sky light reaching terrain under the sea are absorbed with
-    // depth, red first. Block light and glow are not.
+    // depth, red first. Colored block light and emissive materials are not.
     let water_depth = max(uniforms.water_level + 1.0 - world_position.y, 0.0);
     let water_absorption = exp2(-water_depth * vec3<f32>(0.145, 0.065, 0.029));
-    out.light = lighting.ambient * water_absorption + warm_block_light + emissive_glow(t_idx);
+    out.light = lighting.ambient * water_absorption + colored_block_light;
     out.sun = vec4<f32>(lighting.sun.rgb * water_absorption, lighting.sun.a);
     out.normal_index = n_idx % 6u;
     out.fog = aerial_fog(world_position);
@@ -1139,7 +1252,7 @@ fn underwater_backdrop(frag_xy: vec2<f32>, world_pos: vec3<f32>) -> vec3<f32> {
 /// Everything after the texture fetch and the shadow lookup: the tint, the
 /// lighting multiply and fog. `traced` is the sun visibility, used only
 /// where `sun_trace_wanted` holds.
-fn shade(in: VertexOutput, texel: vec3<f32>, traced: f32, pbr: vec4<f32>, gi: vec3<f32>) -> vec4<f32> {
+fn shade(in: VertexOutput, texel: vec3<f32>, traced: f32, pbr: vec4<f32>, emission: vec4<f32>, details: vec4<f32>, gi: vec3<f32>) -> vec4<f32> {
     let wants_sun = max(in.sun.r, max(in.sun.g, in.sun.b)) > 0.01 && in.fog.a < 0.98;
     let params = shadow_grid.params;
     let to_camera = uniforms.camera_pos - in.world_pos;
@@ -1151,7 +1264,7 @@ fn shade(in: VertexOutput, texel: vec3<f32>, traced: f32, pbr: vec4<f32>, gi: ve
 
     // ── Material ──────────────────────────────────────────────────────────
     let albedo = apply_climate_tint(texel, in);
-    let roughness = clamp(pbr.b, 0.18, 1.0);
+    let roughness = clamp(pbr.b + details.r * 0.12, 0.18, 1.0);
     let metallic = pbr.a;
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
     let geo_normal = NORMALS[in.normal_index];
@@ -1198,14 +1311,6 @@ fn shade(in: VertexOutput, texel: vec3<f32>, traced: f32, pbr: vec4<f32>, gi: ve
         light += sun_light * map_ratio * (1.0 - metallic);
         sun_radiance = sun_tint_color(day_factor) * SUN_IRRADIANCE * day_factor * sun_glass;
     }
-    // Self-lit materials stay visible in dark caves: magma glows, amethyst
-    // gives off a faint shimmer.
-    if in.tex_index == 37u {
-        light = max(light, vec3<f32>(1.25, 1.1, 1.0));
-    } else if in.tex_index == 39u {
-        light = max(light, vec3<f32>(0.42, 0.36, 0.5));
-    }
-
     // ── Ray-marched global illumination and reflections ───────────────────
     // Both need the voxel grid and are limited to what is near the camera.
     let grid_on = (params.x > 0.5 || params.w > 0.5) && uniforms.is_underwater < 0.5 && in.fog.a < 0.98;
@@ -1269,6 +1374,9 @@ fn shade(in: VertexOutput, texel: vec3<f32>, traced: f32, pbr: vec4<f32>, gi: ve
     // Light reflected off the surface does not also enter it.
     let diffuse_share = 1.0 - max(fresnel_env.r, max(fresnel_env.g, fresnel_env.b)) * gloss;
     var color = albedo * light * diffuse_share + specular;
+    color += albedo * details.g * sun_radiance
+        * max(dot(-normal, sun_dir), 0.0) * sun_visibility * 0.08;
+    color += emission.rgb * emission.a * 2.2;
     color = mix(color, in.fog.rgb, in.fog.a);
 
     if uniforms.is_underwater > 0.5 {
@@ -1306,8 +1414,18 @@ fn fs_opaque(in: VertexOutput) -> @location(0) vec4<f32> {
         textureSampleLevel(texture_atlas, texture_sampler, uv, i32(in.tex_index + PBR_LAYER_OFFSET), pbr_lod),
         pbr_lod > 0.5,
     );
+    let emission = select(
+        sample_atlas_bilinear(uv, i32(in.tex_index + EMISSIVE_LAYER_OFFSET)),
+        textureSampleLevel(texture_atlas, texture_sampler, uv, i32(in.tex_index + EMISSIVE_LAYER_OFFSET), pbr_lod),
+        pbr_lod > 0.5,
+    );
+    let details = select(
+        sample_atlas_bilinear(uv, i32(in.tex_index + MATERIAL_DETAIL_LAYER_OFFSET)),
+        textureSampleLevel(texture_atlas, texture_sampler, uv, i32(in.tex_index + MATERIAL_DETAIL_LAYER_OFFSET), pbr_lod),
+        pbr_lod > 0.5,
+    );
     let gi = gi_sample(in.clip_position.xy, in.world_pos, NORMALS[in.normal_index]);
-    return shade(in, tex.rgb, traced, pbr, gi);
+    return shade(in, tex.rgb, traced, pbr, emission, details, gi);
 }
 
 /// Alpha-tested dynamic models (remote players): no prepass, so they keep
@@ -1319,6 +1437,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let traced = traced_visibility(in);
     if tex.a < 0.5 { discard; }
     let pbr = sample_atlas_bilinear(uv, i32(in.tex_index + PBR_LAYER_OFFSET));
+    let emission = sample_atlas_bilinear(uv, i32(in.tex_index + EMISSIVE_LAYER_OFFSET));
+    let details = sample_atlas_bilinear(uv, i32(in.tex_index + MATERIAL_DETAIL_LAYER_OFFSET));
     // Not in the depth prepass, so the deferred GI has no samples for them.
-    return shade(in, tex.rgb, traced, pbr, vec3<f32>(0.0));
+    return shade(in, tex.rgb, traced, pbr, emission, details, vec3<f32>(0.0));
 }

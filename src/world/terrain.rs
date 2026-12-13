@@ -119,8 +119,8 @@ pub struct SubchunkMeshSnapshot {
     /// Light transport medium of every cell in the padded light region
     /// (see [`crate::world::skylight`]).
     pub light_media: Vec<u8>,
-    /// Emission level of every cell in the padded light region.
-    pub light_emission: Vec<u8>,
+    /// RGB emission levels of every cell in the padded light region.
+    pub light_emission: Vec<[u8; 3]>,
     /// Highest opaque block (world Y) of every light-region column.
     pub light_sky_height: Vec<i16>,
 }
@@ -138,7 +138,7 @@ impl Default for SubchunkMeshSnapshot {
             tint_cache: [0; (CHUNK_SIZE * CHUNK_SIZE) as usize],
             block_cache: [BlockType::Air; MESH_CACHE_LEN],
             light_media: vec![skylight::MEDIUM_AIR; skylight::LIGHT_LEN],
-            light_emission: vec![0; skylight::LIGHT_LEN],
+            light_emission: vec![[0; 3]; skylight::LIGHT_LEN],
             light_sky_height: vec![-1; skylight::LIGHT_SIZE * skylight::LIGHT_SIZE],
         }
     }
@@ -799,8 +799,8 @@ impl World {
         snapshot
             .light_media
             .resize(skylight::LIGHT_LEN, skylight::MEDIUM_AIR);
-        snapshot.light_emission.resize(skylight::LIGHT_LEN, 0);
-        snapshot.light_emission.fill(0);
+        snapshot.light_emission.resize(skylight::LIGHT_LEN, [0; 3]);
+        snapshot.light_emission.fill([0; 3]);
         snapshot
             .light_sky_height
             .resize(skylight::LIGHT_SIZE * skylight::LIGHT_SIZE, -1);
@@ -884,8 +884,8 @@ impl World {
                         snapshot.light_media[light_index] = fallback_medium;
                     } else {
                         snapshot.light_media[light_index] = skylight::medium(block);
-                        let em = block.light_emission();
-                        if em != 0 {
+                        let em = block.light_emission_color();
+                        if em != [0; 3] {
                             snapshot.light_emission[light_index] = em;
                             has_light_emission = true;
                         }
@@ -1014,7 +1014,7 @@ impl World {
             light_scratch.solve_block_light(&snapshot.light_media, &snapshot.light_emission);
         }
         let light: &[u8] = &light_scratch.sky;
-        let block_light: Option<&[u8]> = snapshot
+        let block_light: Option<&[[u8; 3]]> = snapshot
             .has_light_emission
             .then_some(&light_scratch.block[..]);
         let light_at = |wx: i32, wy: i32, wz: i32| -> Option<u8> {
@@ -1030,7 +1030,7 @@ impl World {
             let i = skylight::light_index(rx, ry, rz);
             (snapshot.light_media[i] != skylight::MEDIUM_OPAQUE).then_some(light[i])
         };
-        let block_light_at = |wx: i32, wy: i32, wz: i32| -> Option<u8> {
+        let block_light_at = |wx: i32, wy: i32, wz: i32| -> Option<[u8; 3]> {
             let rx = (wx - base_x + skylight::LIGHT_PAD) as usize;
             let ry = (wy - base_y + skylight::LIGHT_PAD) as usize;
             let rz = (wz - base_z + skylight::LIGHT_PAD) as usize;
@@ -1038,11 +1038,11 @@ impl World {
                 || ry >= skylight::LIGHT_HEIGHT
                 || rz >= skylight::LIGHT_SIZE
             {
-                return Some(0);
+                return Some([0; 3]);
             }
             let i = skylight::light_index(rx, ry, rz);
             (snapshot.light_media[i] != skylight::MEDIUM_OPAQUE)
-                .then_some(block_light.map_or(0, |bl| bl[i]))
+                .then_some(block_light.map_or([0; 3], |bl| bl[i]))
         };
         // Water depth (blocks, capped at 15) below a water surface cell:
         // counted down through the light region, which reaches LIGHT_PAD
@@ -1071,13 +1071,13 @@ impl World {
         // among the four in front of the face that touch the corner. The
         // diagonal cell is ignored when both side cells are opaque, so light
         // does not leak around solid corners.
-        let corner_light = |sample_light: &dyn Fn(i32, i32, i32) -> Option<u8>,
+        let corner_light = |sample_light: &dyn Fn(i32, i32, i32) -> Option<[u8; 3]>,
                             front: (i32, i32, i32),
                             a: (i32, i32, i32),
                             b: (i32, i32, i32)|
-         -> u8 {
+         -> [u8; 3] {
             let (fx, fy, fz) = front;
-            let centre = sample_light(fx, fy, fz).unwrap_or(0);
+            let centre = sample_light(fx, fy, fz).unwrap_or([0; 3]);
             let side_a = sample_light(fx + a.0, fy + a.1, fz + a.2);
             let side_b = sample_light(fx + b.0, fy + b.1, fz + b.2);
             let diagonal = if side_a.is_none() && side_b.is_none() {
@@ -1085,20 +1085,23 @@ impl World {
             } else {
                 sample_light(fx + a.0 + b.0, fy + a.1 + b.1, fz + a.2 + b.2)
             };
-            let (mut sum, mut count) = (u32::from(centre), 1u32);
+            let mut sum = centre.map(u32::from);
+            let mut count = 1u32;
             for value in [side_a, side_b, diagonal].into_iter().flatten() {
-                sum += u32::from(value);
+                for (channel, level) in value.into_iter().enumerate() {
+                    sum[channel] += u32::from(level);
+                }
                 count += 1;
             }
-            ((sum + count / 2) / count) as u8
+            sum.map(|total| ((total + count / 2) / count) as u8)
         };
         // Corner order matches `face_corner_ao` (and therefore the shader).
-        let face_corner_light = |sample_light: &dyn Fn(i32, i32, i32) -> Option<u8>,
+        let face_corner_light = |sample_light: &dyn Fn(i32, i32, i32) -> Option<[u8; 3]>,
                                  face_dir: i32,
                                  wx: i32,
                                  wy: i32,
                                  wz: i32|
-         -> [u8; 4] {
+         -> [[u8; 3]; 4] {
             let (front, axis_a, axis_b, signs): (
                 (i32, i32, i32),
                 (i32, i32, i32),
@@ -1297,7 +1300,7 @@ impl World {
             color: [u8; 3],
             ao: [u8; 4],
             light: [u8; 4],
-            block_light: [u8; 4],
+            block_light: [[u8; 3]; 4],
             tex_index: u8,
             tint: u8,
             is_active: bool,
@@ -1310,7 +1313,7 @@ impl World {
                     color: [0, 0, 0],
                     ao: [3; 4],
                     light: [skylight::MAX_SKY_LIGHT; 4],
-                    block_light: [0; 4],
+                    block_light: [[0; 3]; 4],
                     tex_index: 0,
                     tint: 0,
                     is_active: false,
@@ -1332,7 +1335,7 @@ impl World {
                              face: usize,
                              material: u8,
                              light: u8,
-                             block_light: u8,
+                             block_light: [u8; 3],
                              tint: u8| {
             let (origin, width, height) = match face {
                 0 => ([min[0], min[1], min[2]], max[2] - min[2], max[1] - min[1]),
@@ -1402,7 +1405,7 @@ impl World {
                         let sy = centre[1].floor() as i32;
                         let sz = centre[2].floor() as i32;
                         let light = light_at(sx, sy, sz).unwrap_or(own_light);
-                        let block_light = block_light_at(sx, sy, sz).unwrap_or(0);
+                        let block_light = block_light_at(sx, sy, sz).unwrap_or([0; 3]);
                         let material = block.tex_for_face(face as i32) as u8;
                         let tint = if crate::core::biome::tint_applies(material) {
                             snapshot.tint_cache[lx * CHUNK_SIZE as usize + lz]
@@ -1537,7 +1540,7 @@ impl World {
                                     [7, 7, 7],
                                     [3; 4],
                                     depths,
-                                    drops,
+                                    drops.map(|drop| [drop, 0, 0]),
                                     0,
                                 );
                                 if sloped {
@@ -1586,15 +1589,22 @@ impl World {
                             continue;
                         }
 
-                        let light = face_corner_light(&light_at, face_dir, world_x, y, world_z);
+                        let light = face_corner_light(
+                            &|x, y, z| light_at(x, y, z).map(|level| [level; 3]),
+                            face_dir,
+                            world_x,
+                            y,
+                            world_z,
+                        )
+                        .map(|channels| channels[0]);
                         // Water side faces carry their top-corner lowering in
                         // the block-light slot (the water shader is unlit).
                         let block_light = if block.is_glass() {
                             // Glass quads carry sky light only; the block
                             // light slot is the water shader's corner drop.
-                            [0; 4]
+                            [[0; 3]; 4]
                         } else if block.is_water() {
-                            water_side_drops(face_dir, world_x, y, world_z)
+                            water_side_drops(face_dir, world_x, y, world_z).map(|drop| [drop, 0, 0])
                         } else {
                             face_corner_light(&block_light_at, face_dir, world_x, y, world_z)
                         };
@@ -1759,8 +1769,9 @@ impl World {
                             d2 += 1;
                             continue;
                         }
-                        let block_band =
-                            |f: &FaceAttrs| f.block_light.iter().copied().min().unwrap_or(0) / 3;
+                        let block_band = |f: &FaceAttrs| {
+                            f.block_light.iter().flatten().copied().max().unwrap_or(0) / 3
+                        };
                         let key = (
                             face.block,
                             face.tex_index,
@@ -1857,7 +1868,7 @@ impl World {
                         };
                         let mut far_ao = [3; 4];
                         let mut far_light = [skylight::MAX_SKY_LIGHT; 4];
-                        let mut far_block_light = [0; 4];
+                        let mut far_block_light = [[0; 3]; 4];
                         for (corner, (high_d1, high_d2, source_corner)) in
                             corner_map.into_iter().enumerate()
                         {
@@ -1984,7 +1995,7 @@ impl World {
                     [7, 7, 7],
                     [3; 4],
                     [value - 1; 4],
-                    [0; 4],
+                    [[0; 3]; 4],
                     0,
                 );
                 z += width;
@@ -1998,7 +2009,7 @@ fn build_lod_terrain_quads(
     snapshot: &SubchunkMeshSnapshot,
     subchunk_origin: [i32; 3],
     light_at: &impl Fn(i32, i32, i32) -> Option<u8>,
-    block_light_at: &impl Fn(i32, i32, i32) -> Option<u8>,
+    block_light_at: &impl Fn(i32, i32, i32) -> Option<[u8; 3]>,
 ) -> Vec<PackedQuad> {
     const SCALE: i32 = 2;
     const SIZE: i32 = CHUNK_SIZE / SCALE;
@@ -2017,7 +2028,7 @@ fn build_lod_terrain_quads(
         tex_index: u8,
         tint: u8,
         light: u8,
-        block_light: u8,
+        block_light: [u8; 3],
         active: bool,
     }
 
@@ -2159,7 +2170,8 @@ fn build_lod_terrain_quads(
                     ];
                     let light =
                         light_at(front[0], front[1], front[2]).unwrap_or(skylight::MAX_SKY_LIGHT);
-                    let block_light = block_light_at(front[0], front[1], front[2]).unwrap_or(0);
+                    let block_light =
+                        block_light_at(front[0], front[1], front[2]).unwrap_or([0; 3]);
                     let index = (d1 * SIZE + d2) as usize;
                     mask[index] = LodFace {
                         block: cell.block,
@@ -2343,7 +2355,7 @@ mod tests {
         };
         let pad = skylight::LIGHT_PAD;
         let mut light_media = vec![0u8; skylight::LIGHT_LEN];
-        let mut light_emission = vec![0u8; skylight::LIGHT_LEN];
+        let mut light_emission = vec![[0u8; 3]; skylight::LIGHT_LEN];
         let mut light_sky_height = vec![-1i16; skylight::LIGHT_SIZE * skylight::LIGHT_SIZE];
         for rx in 0..skylight::LIGHT_SIZE {
             for rz in 0..skylight::LIGHT_SIZE {
@@ -2358,7 +2370,7 @@ mod tests {
                     let block = block_at(wx, base_y + ry as i32 - pad, wz);
                     let index = skylight::light_index(rx, ry, rz);
                     light_media[index] = skylight::medium(block);
-                    light_emission[index] = block.light_emission();
+                    light_emission[index] = block.light_emission_color();
                 }
             }
         }
@@ -2403,7 +2415,7 @@ mod tests {
             }
         }
 
-        let has_light_emission = light_emission.iter().any(|&e| e != 0);
+        let has_light_emission = light_emission.iter().any(|&e| e != [0; 3]);
         Some(SubchunkMeshSnapshot {
             chunk_x,
             chunk_z,
@@ -2428,8 +2440,14 @@ mod tests {
         std::array::from_fn(|corner| ((quad.light >> (corner * 4)) & 0xf) as u8)
     }
 
-    fn quad_block_light(quad: &PackedQuad) -> [u8; 4] {
-        std::array::from_fn(|corner| ((quad.light >> (16 + corner * 4)) & 0xf) as u8)
+    fn quad_block_light(quad: &PackedQuad) -> [[u8; 3]; 4] {
+        std::array::from_fn(|corner| {
+            [
+                ((quad.light >> (16 + corner * 4)) & 0xf) as u8,
+                ((quad.light_rgb >> (corner * 4)) & 0xf) as u8,
+                ((quad.light_rgb >> (16 + corner * 4)) & 0xf) as u8,
+            ]
+        })
     }
 
     fn quad_corner_positions(quad: &PackedQuad) -> [[i32; 3]; 4] {
@@ -2533,7 +2551,7 @@ mod tests {
                 || rz < 0
                 || rz >= skylight::LIGHT_SIZE as i32
             {
-                return Some(0);
+                return Some([0; 3]);
             }
             let index = skylight::light_index(rx as usize, ry as usize, rz as usize);
             (snapshot.light_media[index] != skylight::MEDIUM_OPAQUE).then_some(block_solved[index])
@@ -2595,11 +2613,12 @@ mod tests {
             .filter(|quad| quad.material() == TEX_LAMP as u8)
             .collect();
         assert_eq!(lamp_quads.len(), 6);
-        assert!(
-            lamp_quads
+        assert!(lamp_quads.iter().all(|quad| {
+            quad_block_light(quad)
                 .iter()
-                .all(|quad| { quad_block_light(quad).iter().all(|&level| level > 0) })
-        );
+                .flatten()
+                .all(|&level| level > 0)
+        }));
     }
 
     #[test]

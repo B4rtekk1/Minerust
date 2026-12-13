@@ -1,9 +1,10 @@
 use std::fs;
 use std::path::Path;
 
-use crate::logger::{log, LogLevel};
+use crate::logger::{LogLevel, log};
+use minerust::texture::MATERIAL_LAYER_COUNT;
 use minerust::{
-    generate_texture_atlas, load_texture_atlas_from_file, TEXTURE_LAYERS, TEXTURE_SIZE,
+    TEXTURE_LAYERS, TEXTURE_SIZE, generate_texture_atlas, load_texture_atlas_from_file,
 };
 
 /// Manages a file-based cache for the texture atlas binary data.
@@ -61,13 +62,13 @@ impl TextureAtlasCache {
 /// Generates a full mipmap chain from a 2D-array texture atlas.
 ///
 /// Each mip level is half the size of the previous level in both dimensions
-/// (clamped to a minimum of 1×1). The input atlas is assumed to consist of
-/// `TEXTURE_LAYERS` array layers packed contiguously in memory (RGBA8, 4 bytes per texel).
+/// (clamped to a minimum of 1×1). Every input array layer is packed contiguously
+/// in memory (RGBA8, 4 bytes per texel).
 /// Downsampling uses a bilinear (Triangle) filter.
 ///
 /// # Arguments
 ///
-/// * `atlas_data`   - Raw RGBA8 pixel data for all layers at mip level 0.
+/// * `atlas_data`   - Raw RGBA8 pixel data for all array layers at mip level 0.
 /// * `atlas_width`  - Width of a single layer in texels.
 /// * `atlas_height` - Height of a single layer in texels.
 ///
@@ -133,14 +134,14 @@ pub fn generate_texture_atlas_with_mipmaps(
 /// Uploads a texture atlas (with auto-generated mipmaps) to the GPU.
 ///
 /// Creates a [`wgpu::Texture`] with format [`wgpu::TextureFormat::Rgba8UnormSrgb`],
-/// `TEXTURE_LAYERS` array layers, and a full mipmap chain. All mip levels are written to the
+/// [`MATERIAL_LAYER_COUNT`] array layers, and a full mipmap chain. All mip levels are written to the
 /// GPU via [`wgpu::Queue::write_texture`].
 ///
 /// # Arguments
 ///
 /// * `device`       - The wgpu device used to allocate the texture.
 /// * `queue`        - The wgpu queue used to upload pixel data.
-/// * `atlas_data`   - Raw RGBA8 pixel data for all layers at mip level 0.
+/// * `atlas_data`   - Raw RGBA8 pixel data for all albedo/material layers at mip level 0.
 /// * `atlas_width`  - Width of the atlas in texels.
 /// * `atlas_height` - Height of the atlas in texels.
 ///
@@ -160,13 +161,13 @@ pub fn create_texture_atlas_optimized(
     // The Minecraft PBR loader supplies albedo and material layers directly.
     // Plain PNG/cache/procedural inputs are augmented by the derived PBR fallback.
     let with_pbr;
-    let atlas_data = if atlas_data.len() == albedo_bytes * 2 {
+    let atlas_data = if atlas_data.len() == albedo_bytes * 4 {
         atlas_data
     } else {
         with_pbr = minerust::texture::build_pbr_layers(atlas_data, atlas_width);
         with_pbr.as_slice()
     };
-    let total_layers = TEXTURE_LAYERS * 2;
+    let total_layers = MATERIAL_LAYER_COUNT;
 
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Texture Atlas"),
@@ -185,8 +186,7 @@ pub fn create_texture_atlas_optimized(
 
     let mip_levels = generate_texture_atlas_with_mipmaps(atlas_data, atlas_width, atlas_height);
 
-    // Upload each mip level. All layers are packed in a single write_texture
-    // call per level by setting depth_or_array_layers to TEXTURE_LAYERS.
+    // Upload each mip level with all albedo and material layers.
     for (level, level_data) in mip_levels.iter().enumerate() {
         let mip_width = (atlas_width >> level).max(1);
         let mip_height = (atlas_height >> level).max(1);

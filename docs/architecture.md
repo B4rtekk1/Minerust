@@ -44,7 +44,12 @@ Inserting a column marks its subchunks, and those of its eight neighbours,
 dirty. A subchunk is only sent to a mesh worker once all eight neighbouring
 columns are loaded, because the mesher snapshots a padded block and light
 region that reaches into every neighbour; meshing earlier would bake wrong
-boundary faces and sky light and need redoing.
+boundary faces, sky light and colored block light and need redoing.
+
+Sky light and RGB block light are solved over that region. Emissive block
+properties provide a level and an RGB tint; light spreads through open cells,
+loses strength with distance, and is baked per face corner into packed geometry
+for smooth, colored terrain shading.
 
 Each subchunk carries a mesh version. A worker result is accepted only if
 the version still matches, so a mesh built from stale data never replaces a
@@ -74,7 +79,7 @@ All passes are recorded into one command encoder in `State::render`
 | 4 | Depth resolve | compute | MSAA depth → single-sample depth and the Hi-Z seed |
 | 5 | Hi-Z generation | compute | Depth pyramid used by next frame's culling |
 | 6 | Shadow mask | compute | Traces one sun ray per visible pixel through the voxel grid (trace, refine, rays) |
-| 6b | GI | compute | Half-resolution one-bounce GI: 1 ray per sample for half of the samples per frame (checkerboard), hits lit through a jittered sun probe, temporal accumulation (reprojected, up to 16 samples) and three edge-aware à-trous passes (`src/shaders/gi.wgsl`) |
+| 6b | GI | compute | Half-resolution voxel GI: checkerboard ray tracing, material/depth-validated temporal accumulation with variance clipping, three variance-guided à-trous passes and a dynamic world-space irradiance cache (`src/shaders/gi.wgsl`) |
 | 7 | Opaque | render | Terrain shading (PBR, ray-marched reflections, upsampled GI), dropped items and remote players, sky, sun/moon |
 | 8 | God rays + denoise | compute | Quarter-resolution ray-marched light shafts |
 | 9 | Transparent | render | Water (reflection, refraction, foam) and the targeted-block outline; resolves MSAA |
@@ -95,5 +100,53 @@ Its per-chunk and per-tile height leaps cover the whole render distance without
 a sparse-list search; water additionally reads per-column top/wall materials,
 so off-screen and distant terrain remains visible in reflections. Far hits are
 height-field approximations (no caves or overhangs), while near hits remain
-exact. Ray cost grows with the number of bricks and blocks visited, so it is
-the main lever for GPU time; see [profiling.md](profiling.md) for measurement.
+exact. The general-direction `trace_voxel` used by GI and terrain reflections
+now checks the brick occupancy flag before voxel occupancy: empty 4³ bricks
+are skipped with a brick-boundary DDA, while occupied or unknown bricks retain
+exact voxel traversal. It deliberately ignores the distance stored in the SDF,
+whose larger leaps are only guaranteed for climbing rays. Water and sun rays
+continue to use that directional distance. Compare release-build GPU timings
+with the benchmark procedure in [profiling.md](profiling.md); shader-level
+brick and occupancy visit counts still need GPU instrumentation before
+claiming a measured speedup.
+
+### Global illumination
+
+GI hit shading reconstructs repeating face UVs from the voxel hit position,
+samples the actual albedo and PBR atlas layers, and chooses mip level from the
+ray footprint. The 224-layer texture array stores 56 albedo layers followed by
+PBR, emissive, and material-detail layers. LabPBR `_s` maps provide perceptual
+smoothness, metal classification, porosity/subsurface, and emissive strength;
+alpha 255 is treated as the no-emission sentinel. `_n` maps provide tangent
+normals; their AO and height channels are not currently used. Material emission
+is sampled per texel by terrain shading, reflections, and GI, while block RGB
+emission supplies the fallback when no emissive map is present; its strength is
+masked by albedo brightness so only luminous-looking texels emit. LabPBR alpha
+255 leaves that block-emission fallback intact. Porosity raises roughness
+slightly and subsurface strength adds a back-lit diffuse term.
+Temporal history stores the face plane, depth, material layer, luminance variance
+and confidence.
+Reprojection rejects material/depth mismatches and clips history to the
+current same-surface neighborhood; the spatial filter uses variance to avoid
+blurring high-contrast color bleeding.
+
+A snapped, camera-following `48 × 24 × 48` irradiance grid stores RGB,
+confidence and the surface direction at a two-block cell spacing. Visible
+surfaces refresh cells from filtered GI, with a direct-light seed while GI
+converges; off-screen cells retain their world-space values with decaying
+confidence. Traced hits query this cache for a damped second bounce, and the
+cache carries that contribution forward for further approximate bounces.
+Terrain can use confident cache values when screen-space GI has no matching
+sample, extending indirect lighting slightly beyond the direct ray range.
+
+### Texture materials
+
+The texture array is arranged in four 56-layer groups: albedo, PBR (tangent
+normal XY, roughness, metallic), emissive (linear RGB color and strength), and
+material detail (porosity and subsurface strength). The Minecraft texture loader
+matches each albedo tile with its `_n.png` and `_s.png` maps before generating
+mip levels. LabPBR smoothness is converted to squared roughness; the green
+channel's metal values (230–255) map to metallic, and blue values encode either
+porosity (0–64) or subsurface (65–255). Alpha 255 means no emission; other alpha
+values encode emission strength. Non-emissive resource packs continue to use
+block-defined light emission and albedo-derived PBR fallbacks.

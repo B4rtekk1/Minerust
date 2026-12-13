@@ -83,9 +83,9 @@ impl World {
         &self.fluid
     }
 
-    /// Runs one fluid tick and returns every cell whose block changed, so the
-    /// caller can rebuild the affected meshes.
-    pub fn tick_fluids(&mut self) -> Vec<(i32, i32, i32)> {
+    /// Runs one fluid tick and returns each changed cell with its old and new
+    /// block, so callers can invalidate geometry and only affected lighting.
+    pub fn tick_fluids(&mut self) -> Vec<(i32, i32, i32, BlockType, BlockType)> {
         self.fluid.ticks = self.fluid.ticks.wrapping_add(1);
         if self.fluid.ticks % DEFERRED_RETRY_TICKS == 0 && !self.fluid.deferred.is_empty() {
             let deferred = std::mem::take(&mut self.fluid.deferred);
@@ -124,7 +124,13 @@ impl World {
         changed
     }
 
-    fn update_fluid_cell(&mut self, x: i32, y: i32, z: i32, changed: &mut Vec<(i32, i32, i32)>) {
+    fn update_fluid_cell(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        changed: &mut Vec<(i32, i32, i32, BlockType, BlockType)>,
+    ) {
         if !self.is_column_loaded(x, z) {
             return;
         }
@@ -194,7 +200,7 @@ impl World {
         y: i32,
         z: i32,
         state: BlockType,
-        changed: &mut Vec<(i32, i32, i32)>,
+        changed: &mut Vec<(i32, i32, i32, BlockType, BlockType)>,
     ) {
         let below = self.get_block(x, y - 1, z);
         if y > 0 && can_flow_into(below, BlockType::WaterFalling) {
@@ -219,7 +225,7 @@ impl World {
         y: i32,
         z: i32,
         state: BlockType,
-        changed: &mut Vec<(i32, i32, i32)>,
+        changed: &mut Vec<(i32, i32, i32, BlockType, BlockType)>,
     ) {
         let level = match state.water_level() {
             Some(BlockType::WATER_FALLING_LEVEL) | None => 0,
@@ -312,9 +318,10 @@ impl World {
         y: i32,
         z: i32,
         block: BlockType,
-        changed: &mut Vec<(i32, i32, i32)>,
+        changed: &mut Vec<(i32, i32, i32, BlockType, BlockType)>,
     ) {
-        if self.get_block(x, y, z) == block || !self.is_column_loaded(x, z) {
+        let old_block = self.get_block(x, y, z);
+        if old_block == block || !self.is_column_loaded(x, z) {
             return;
         }
         self.set_block(x, y, z, block);
@@ -325,7 +332,7 @@ impl World {
             // Flowed water is a world edit worth saving.
             chunk.player_modified = true;
         }
-        changed.push((x, y, z));
+        changed.push((x, y, z, old_block, block));
         self.schedule_fluid_around(x, y, z);
     }
 
@@ -401,6 +408,10 @@ mod tests {
         let mut world = flat_world();
         world.set_block(0, 11, 0, BlockType::Water);
         world.schedule_fluid_around(0, 11, 0);
+        let changes = world.tick_fluids();
+        assert!(changes.iter().any(|&(_, _, _, old, new)| {
+            old == BlockType::Air && new.is_water()
+        }));
         run_until_idle(&mut world, 100);
 
         assert_eq!(world.get_block(0, 11, 0), BlockType::Water);

@@ -559,6 +559,7 @@ impl State {
             block_places: Vec::new(),
             mark_dirty: Vec::new(),
         };
+        let mut lighting_changes = Vec::new();
 
         if self.input.left_mouse {
             if let Some(target_block) = snapshot.target_block {
@@ -664,7 +665,9 @@ impl State {
             }
 
             if let Some((bx, by, bz)) = write_ops.block_break {
+                let old_block = world.get_block(bx, by, bz);
                 world.set_block_player(bx, by, bz, BlockType::Air);
+                lighting_changes.push((bx, by, bz, old_block, BlockType::Air));
                 if let Some(tx) = &self.network_tx {
                     let _ = tx.send(crate::multiplayer::protocol::Packet::BlockChange {
                         x: bx,
@@ -676,12 +679,14 @@ impl State {
             }
 
             for (px, py, pz, block_to_place) in std::mem::take(&mut write_ops.block_places) {
+                let old_block = world.get_block(px, py, pz);
                 let covered_grass = block_to_place != BlockType::Air
                     && !block_to_place.is_water()
                     && py > 0
                     && world.get_block(px, py - 1, pz) == BlockType::Grass;
 
                 world.set_block_player(px, py, pz, block_to_place);
+                lighting_changes.push((px, py, pz, old_block, block_to_place));
                 if covered_grass {
                     write_ops.mark_dirty.push((px, py - 1, pz));
                 }
@@ -750,9 +755,7 @@ impl State {
         // Dirty-marking runs outside the write-lock window above to avoid
         // holding the lock across the full neighbor scan.
         let player_dirty_blocks = write_ops.mark_dirty;
-        for &(bx, by, bz) in &player_dirty_blocks {
-            self.mark_chunk_dirty(bx, by, bz);
-        }
+        self.mark_block_changes_dirty(&player_dirty_blocks, &lighting_changes);
         self.rebuild_player_dirty_meshes_now(&player_dirty_blocks);
 
         // --- 7b. Dynamic water ---
@@ -853,56 +856,19 @@ impl State {
             return;
         }
 
-        // Light can change within the light radius around each changed
-        // cell; collect every touched subchunk once.
-        let reach = minerust::world::skylight::LIGHT_PAD;
-        let mut light_keys = FxHashSet::default();
+        let changed_positions: Vec<_> = changed.iter().map(|&(x, y, z, _, _)| (x, y, z)).collect();
         let mut geometry_keys = Vec::new();
-        for &(x, y, z) in &changed {
-            let sy0 = (y - reach).div_euclid(SUBCHUNK_HEIGHT).max(0);
-            let sy1 = (y + reach)
-                .div_euclid(SUBCHUNK_HEIGHT)
-                .min(NUM_SUBCHUNKS - 1);
-            for cx in (x - reach).div_euclid(CHUNK_SIZE)..=(x + reach).div_euclid(CHUNK_SIZE) {
-                for cz in (z - reach).div_euclid(CHUNK_SIZE)..=(z + reach).div_euclid(CHUNK_SIZE) {
-                    for sy in sy0..=sy1 {
-                        light_keys.insert((cx, cz, sy));
-                    }
-                }
-            }
+        for &(x, y, z) in &changed_positions {
             Self::collect_affected_subchunk_keys(x, y, z, &mut geometry_keys);
         }
         geometry_keys.sort_unstable();
         geometry_keys.dedup();
 
-        let mut queued = Vec::with_capacity(light_keys.len());
-        {
-            let mut world = self.world.write();
-            for (cx, cz, sy) in light_keys {
-                let Some(subchunk) = world
-                    .chunks
-                    .get_mut(&(cx, cz))
-                    .and_then(|chunk| chunk.subchunks.get_mut(sy as usize))
-                else {
-                    continue;
-                };
-                subchunk.mark_mesh_dirty();
-                if !subchunk.is_empty {
-                    queued.push(SubchunkKey {
-                        chunk_x: cx,
-                        chunk_z: cz,
-                        subchunk_y: sy,
-                    });
-                }
-            }
-        }
-        for key in queued {
-            self.enqueue_dirty_mesh(key);
-        }
+        self.mark_block_changes_dirty(&changed_positions, &changed);
         // Small streams are rebuilt right away so the water visibly moves
         // every tick; floods fall back to the asynchronous mesh workers.
         if geometry_keys.len() <= MAX_SYNC_FLUID_REMESHES {
-            self.rebuild_player_dirty_meshes_now(&changed);
+            self.rebuild_player_dirty_meshes_now(&changed_positions);
         }
     }
 
@@ -928,41 +894,135 @@ impl State {
         }
     }
 
-    /// Marks the subchunk containing block `(x, y, z)` and all six of its
-    /// face-adjacent neighbors as dirty so their meshes are rebuilt.
-    ///
-    /// Neighbor dirtying is needed because a block on a chunk or subchunk
-    /// boundary affects the visible faces of the adjacent chunk/subchunk.
-    /// The six directions checked are:
-    /// - **±X**: the chunk columns to the west and east.
-    /// - **±Z**: the chunk columns to the north and south.
-    /// - **±Y**: the subchunks directly below and above within the same column.
-    ///
-    /// Checks are bounds-guarded; out-of-range subchunk indices or absent
-    /// chunks are silently skipped.
-    pub fn mark_chunk_dirty(&mut self, x: i32, y: i32, z: i32) {
-        let mut affected_subchunks = Vec::with_capacity(32);
-        Self::collect_light_affected_subchunk_keys(x, y, z, &mut affected_subchunks);
+    /// Invalidates only mesh regions whose baked light can depend on this
+    /// block. Emission changes are bounded by the solver radius. Changes to
+    /// light transport also affect the sky column below the edit, but only
+    /// down to the next opaque block (plus the spread radius).
+    fn mark_block_changes_dirty(
+        &mut self,
+        geometry_positions: &[(i32, i32, i32)],
+        changes: &[(i32, i32, i32, BlockType, BlockType)],
+    ) {
+        use minerust::world::skylight::{LIGHT_PAD, medium};
 
-        let mut queued = Vec::with_capacity(affected_subchunks.len());
-        let mut world = self.world.write();
-        for (cx, cz, sy) in affected_subchunks {
-            if let Some(chunk) = world.chunks.get_mut(&(cx, cz)) {
-                if let Some(subchunk) = chunk.subchunks.get_mut(sy as usize) {
-                    subchunk.mark_mesh_dirty();
-                    if !subchunk.is_empty {
-                        queued.push(SubchunkKey {
-                            chunk_x: cx,
-                            chunk_z: cz,
-                            subchunk_y: sy,
-                        });
-                    }
+        let mut regions = FxHashSet::default();
+        let mut geometry = Vec::with_capacity(geometry_positions.len() * 7);
+        for &(x, y, z) in geometry_positions {
+            Self::collect_affected_subchunk_keys(x, y, z, &mut geometry);
+        }
+
+        regions.extend(geometry);
+        {
+            let world = self.world.read();
+            for &(x, y, z, old_block, new_block) in changes {
+                if !(0..minerust::constants::WORLD_HEIGHT).contains(&y) {
+                    continue;
+                }
+                let medium_changed = medium(old_block) != medium(new_block);
+                let emission_changed =
+                    old_block.light_emission_color() != new_block.light_emission_color();
+                if !medium_changed && !emission_changed {
+                    continue;
+                }
+
+                if emission_changed {
+                    Self::collect_subchunks_in_light_region(
+                        x,
+                        y - LIGHT_PAD,
+                        y + LIGHT_PAD,
+                        z,
+                        LIGHT_PAD,
+                        &mut regions,
+                    );
+                }
+                if medium_changed {
+                    // A changed blocker can alter paths from nearby emitters
+                    // as far as two solver radii away.
+                    let block_reach = LIGHT_PAD * 2;
+                    Self::collect_subchunks_in_light_region(
+                        x,
+                        y - block_reach,
+                        y + block_reach,
+                        z,
+                        block_reach,
+                        &mut regions,
+                    );
+
+                    // Direct sky changes below the edit stop at the next
+                    // opaque cell; the solver radius covers light spreading
+                    // around that boundary.
+                    let sky_bottom = (0..y)
+                        .rev()
+                        .find(|&scan_y| world.get_block(x, scan_y, z).is_solid_opaque())
+                        .map_or(0, |barrier_y| (barrier_y - LIGHT_PAD).max(0));
+                    Self::collect_subchunks_in_light_region(
+                        x,
+                        sky_bottom,
+                        y + LIGHT_PAD,
+                        z,
+                        LIGHT_PAD,
+                        &mut regions,
+                    );
                 }
             }
         }
-        drop(world);
+        self.mark_mesh_regions_dirty(regions);
+    }
+
+    fn mark_mesh_regions_dirty(&mut self, regions: FxHashSet<(i32, i32, i32)>) {
+        let mut queued = Vec::with_capacity(regions.len());
+        {
+            let mut world = self.world.write();
+            for (cx, cz, sy) in regions {
+                let Some(subchunk) = world
+                    .chunks
+                    .get_mut(&(cx, cz))
+                    .and_then(|chunk| chunk.subchunks.get_mut(sy as usize))
+                else {
+                    continue;
+                };
+                if subchunk.is_empty {
+                    continue;
+                }
+                subchunk.mark_mesh_dirty();
+                queued.push(SubchunkKey {
+                    chunk_x: cx,
+                    chunk_z: cz,
+                    subchunk_y: sy,
+                });
+            }
+        }
         for key in queued {
             self.enqueue_dirty_mesh(key);
+        }
+    }
+
+    fn collect_subchunks_in_light_region(
+        x: i32,
+        min_y: i32,
+        max_y: i32,
+        z: i32,
+        horizontal_reach: i32,
+        out: &mut FxHashSet<(i32, i32, i32)>,
+    ) {
+        let world_height = minerust::constants::WORLD_HEIGHT;
+        if max_y < 0 || min_y >= world_height {
+            return;
+        }
+        let min_y = min_y.max(0);
+        let max_y = max_y.min(world_height - 1);
+        let min_sy = min_y.div_euclid(SUBCHUNK_HEIGHT);
+        let max_sy = max_y.div_euclid(SUBCHUNK_HEIGHT).min(NUM_SUBCHUNKS - 1);
+        for cx in (x - horizontal_reach).div_euclid(CHUNK_SIZE)
+            ..=(x + horizontal_reach).div_euclid(CHUNK_SIZE)
+        {
+            for cz in (z - horizontal_reach).div_euclid(CHUNK_SIZE)
+                ..=(z + horizontal_reach).div_euclid(CHUNK_SIZE)
+            {
+                for sy in min_sy..=max_sy {
+                    out.insert((cx, cz, sy));
+                }
+            }
         }
     }
 
@@ -1005,34 +1065,6 @@ impl State {
                 snapshot.mesh_version,
                 meshes,
             ));
-        }
-    }
-
-    /// Every subchunk whose sky light can change when block `(x, y, z)`
-    /// changes: all within the light radius, plus everything below it in
-    /// those columns (opening or closing the sky affects the whole column).
-    ///
-    /// Only the geometric neighbours from [`Self::collect_affected_subchunk_keys`]
-    /// are rebuilt synchronously; the rest catch up through the async queue.
-    fn collect_light_affected_subchunk_keys(
-        x: i32,
-        y: i32,
-        z: i32,
-        out: &mut Vec<(i32, i32, i32)>,
-    ) {
-        let reach = minerust::world::skylight::LIGHT_PAD;
-        let top = (y + reach)
-            .div_euclid(SUBCHUNK_HEIGHT)
-            .min(NUM_SUBCHUNKS - 1);
-        if !(0..minerust::constants::WORLD_HEIGHT).contains(&y) {
-            return;
-        }
-        for cx in (x - reach).div_euclid(CHUNK_SIZE)..=(x + reach).div_euclid(CHUNK_SIZE) {
-            for cz in (z - reach).div_euclid(CHUNK_SIZE)..=(z + reach).div_euclid(CHUNK_SIZE) {
-                for sy in 0..=top {
-                    out.push((cx, cz, sy));
-                }
-            }
         }
     }
 
@@ -1122,17 +1154,18 @@ impl State {
         }
 
         if !block_changes.is_empty() {
-            // Drop lock before calling &mut self methods
+            let mut geometry_positions = Vec::with_capacity(block_changes.len());
+            let mut lighting_changes = Vec::with_capacity(block_changes.len());
+            let mut world = self.world.write();
             for (bx, by, bz, block_type) in block_changes {
                 let bt = BlockType::from_u8(block_type);
-
-                {
-                    let mut world = self.world.write();
-                    world.set_block_player(bx, by, bz, bt);
-                }
-
-                self.mark_chunk_dirty(bx, by, bz);
+                let old_block = world.get_block(bx, by, bz);
+                world.set_block_player(bx, by, bz, bt);
+                geometry_positions.push((bx, by, bz));
+                lighting_changes.push((bx, by, bz, old_block, bt));
             }
+            drop(world);
+            self.mark_block_changes_dirty(&geometry_positions, &lighting_changes);
         }
     }
 }

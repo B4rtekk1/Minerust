@@ -475,7 +475,7 @@ fn reflection_hit_color(hit: ReflectionHit, origin: vec3<f32>, dir: vec3<f32>, s
     return albedo * (sky + sun);
 }
 
-struct PackedQuad { origin_and_face: u32, size_material_ao: u32, light: u32, }
+struct PackedQuad { origin_and_face: u32, size_material_ao: u32, light: u32, light_rgb: u32, }
 struct SubchunkMeta {
     aabb_min: vec4<f32>,
     aabb_max: vec4<f32>,

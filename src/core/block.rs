@@ -467,6 +467,8 @@ pub struct BlockDef {
     pub break_time: f32,
     /// Block light emitted, `0..=15`.
     pub light: u8,
+    /// RGB tint of emitted block light, with each channel in `0..=1`.
+    pub light_color: [f32; 3],
     pub color: [f32; 3],
     pub top_color: [f32; 3],
     pub bottom_color: [f32; 3],
@@ -519,6 +521,7 @@ struct BlockEntry {
     unbreakable: Option<bool>,
     break_time: Option<f32>,
     light: Option<u8>,
+    light_color: Option<[f32; 3]>,
     textures: Option<TextureSpec>,
     axis: Option<Axis>,
     color: Option<[f32; 3]>,
@@ -703,6 +706,7 @@ fn merge_entry(base: &mut BlockEntry, over: BlockEntry) {
         unbreakable,
         break_time,
         light,
+        light_color,
         textures,
         axis,
         color,
@@ -764,6 +768,10 @@ fn resolve(entry: &BlockEntry, layers: &HashMap<String, u8>) -> BlockDef {
     let tags = entry.tags.clone().unwrap_or_default();
     let has = |tag: &str| tags.iter().any(|t| t == tag);
     let color = entry.color.unwrap_or([0.5; 3]);
+    let light_color = entry
+        .light_color
+        .unwrap_or([1.0, 0.72, 0.42])
+        .map(|channel| channel.clamp(0.0, 1.0));
     let shape = entry.shape.unwrap_or(BlockShape::Cube);
     let facing = entry.facing.unwrap_or(Facing::South);
     let half = entry.half.unwrap_or(Half::Bottom);
@@ -781,6 +789,7 @@ fn resolve(entry: &BlockEntry, layers: &HashMap<String, u8>) -> BlockDef {
             entry.break_time.unwrap_or(1.0).max(0.0)
         },
         light: entry.light.unwrap_or(0).min(15),
+        light_color,
         color,
         top_color: entry.top_color.unwrap_or(color),
         bottom_color: entry.bottom_color.unwrap_or(color),
@@ -1321,6 +1330,23 @@ impl BlockType {
         table[self.0 as usize]
     }
 
+    /// Returns this block's emitted RGB light levels (`0..=15` per channel).
+    #[inline]
+    pub fn light_emission_color(&self) -> [u8; 3] {
+        static EMISSION_COLOR_TABLE: OnceLock<[[u8; 3]; MAX_BLOCK_TYPES]> = OnceLock::new();
+        let table = EMISSION_COLOR_TABLE.get_or_init(|| {
+            let mut table = [[0u8; 3]; MAX_BLOCK_TYPES];
+            for block in BlockType::all() {
+                let def = block.def();
+                table[block.0 as usize] = def
+                    .light_color
+                    .map(|channel| (channel * f32::from(def.light)).round() as u8);
+            }
+            table
+        });
+        table[self.0 as usize]
+    }
+
     /// Returns `true` if this block emits block light.
     pub fn is_emissive(&self) -> bool {
         self.light_emission() > 0
@@ -1456,6 +1482,8 @@ mod tests {
         for block in BlockType::all() {
             assert_eq!(block.is_emissive(), block.light_emission() > 0);
         }
+        assert_eq!(BlockType::Lamp.light_emission_color(), [15, 11, 6]);
+        assert_eq!(BlockType::GlowCrystal.light_emission_color(), [5, 7, 11]);
     }
 
     #[test]

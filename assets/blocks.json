@@ -384,6 +384,7 @@
       "name": "Magma",
       "break_time": 0.8,
       "light": 6,
+      "light_color": [1.0, 0.28, 0.06],
       "textures": {"all": "magma"},
       "color": [0.78, 0.31, 0.08],
       "roughness": 0.75
@@ -426,6 +427,7 @@
       "name": "Lamp",
       "break_time": 0.5,
       "light": 15,
+      "light_color": [1.0, 0.7, 0.4],
       "textures": {"all": "lamp"},
       "color": [1.0, 0.72, 0.42],
       "roughness": 0.7
@@ -435,6 +437,7 @@
       "name": "Glowstone",
       "break_time": 0.6,
       "light": 15,
+      "light_color": [1.0, 0.82, 0.4],
       "textures": {"all": "glowstone"},
       "color": [1.0, 0.72, 0.28],
       "roughness": 0.65
@@ -444,6 +447,7 @@
       "name": "Shroomlight",
       "break_time": 0.4,
       "light": 14,
+      "light_color": [1.0, 0.48, 0.2],
       "textures": {"all": "shroomlight"},
       "color": [1.0, 0.55, 0.29],
       "roughness": 0.65
@@ -453,6 +457,7 @@
       "name": "Glow Crystal",
       "break_time": 1.2,
       "light": 11,
+      "light_color": [0.42, 0.62, 1.0],
       "textures": {"all": "glow_crystal"},
       "color": [0.55, 0.38, 0.9],
       "roughness": 0.3

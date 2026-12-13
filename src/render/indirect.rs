@@ -1905,7 +1905,18 @@ mod tests {
     use super::*;
 
     fn terrain_quad(face: u8) -> PackedQuad {
-        PackedQuad::terrain([0; 3], face, 2, 2, 3, [7; 3], [3; 4], [15; 4], [0; 4], 0)
+        PackedQuad::terrain(
+            [0; 3],
+            face,
+            2,
+            2,
+            3,
+            [7; 3],
+            [3; 4],
+            [15; 4],
+            [[0; 3]; 4],
+            0,
+        )
     }
 
     #[test]

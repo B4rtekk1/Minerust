@@ -81,11 +81,11 @@ pub struct LightScratch {
     /// Sky light result, one entry per region cell (see [`light_index`]).
     pub sky: Vec<u8>,
     /// Block light result, one entry per region cell.
-    pub block: Vec<u8>,
+    pub block: Vec<[u8; 3]>,
     queue: Vec<u32>,
     /// Per-source-face light field, reset through `face_touched`.
-    face_light: Vec<u8>,
-    face_queue: Vec<(usize, u8)>,
+    face_light: Vec<[u8; 3]>,
+    face_queue: Vec<(usize, [u8; 3])>,
     face_touched: Vec<(usize, usize)>,
 }
 
@@ -93,9 +93,9 @@ impl Default for LightScratch {
     fn default() -> Self {
         Self {
             sky: vec![0; LIGHT_LEN],
-            block: vec![0; LIGHT_LEN],
+            block: vec![[0; 3]; LIGHT_LEN],
             queue: Vec::new(),
-            face_light: vec![0; BLOCK_LOCAL_LEN],
+            face_light: vec![[0; 3]; BLOCK_LOCAL_LEN],
             face_queue: Vec::new(),
             face_touched: Vec::new(),
         }
@@ -197,15 +197,12 @@ impl LightScratch {
     /// Opaque source cells emit through each exposed face, and each emission
     /// is restricted to the half-space in front of that face. Light cannot
     /// enter or pass through other opaque cells.
-    pub fn solve_block_light(&mut self, media: &[u8], sources: &[u8]) {
+    pub fn solve_block_light(&mut self, media: &[u8], sources: &[[u8; 3]]) {
         debug_assert_eq!(media.len(), LIGHT_LEN);
         debug_assert_eq!(sources.len(), LIGHT_LEN);
-        self.block.fill(0);
+        self.block.fill([0; 3]);
         for (index, &source) in sources.iter().enumerate() {
-            if source > 0 {
-                let level = source.min(MAX_SKY_LIGHT);
-                self.block[index] = self.block[index].max(level);
-            }
+            self.block[index] = std::array::from_fn(|channel| source[channel].min(MAX_SKY_LIGHT));
         }
 
         let directions = [
@@ -217,7 +214,7 @@ impl LightScratch {
             (0, 0, 1),
         ];
         for (index, &source) in sources.iter().enumerate() {
-            if source == 0 {
+            if source == [0; 3] {
                 continue;
             }
             let source_position = position(index);
@@ -230,7 +227,7 @@ impl LightScratch {
                     &mut self.face_touched,
                     source_position,
                     direction,
-                    source.min(MAX_SKY_LIGHT),
+                    source.map(|level| level.min(MAX_SKY_LIGHT)),
                 );
             }
         }
@@ -250,7 +247,7 @@ pub fn solve(media: &[u8], sky_height: &[i16], region_bottom: i32) -> Vec<u8> {
 /// Solves block light from emitted levels over one padded region.
 ///
 /// Convenience wrapper around [`LightScratch::solve_block_light`].
-pub fn solve_block(media: &[u8], sources: &[u8]) -> Vec<u8> {
+pub fn solve_block(media: &[u8], sources: &[[u8; 3]]) -> Vec<[u8; 3]> {
     let mut scratch = LightScratch::new();
     scratch.solve_block_light(media, sources);
     scratch.block
@@ -261,13 +258,13 @@ const BLOCK_LOCAL_LEN: usize = BLOCK_LOCAL_SIDE * BLOCK_LOCAL_SIDE * BLOCK_LOCAL
 
 fn spread_block_face(
     media: &[u8],
-    light: &mut [u8],
-    face_light: &mut [u8],
-    queue: &mut Vec<(usize, u8)>,
+    light: &mut [[u8; 3]],
+    face_light: &mut [[u8; 3]],
+    queue: &mut Vec<(usize, [u8; 3])>,
     touched: &mut Vec<(usize, usize)>,
     source: (usize, usize, usize),
     direction: (i32, i32, i32),
-    source_level: u8,
+    source_level: [u8; 3],
 ) {
     let Some((start_x, start_y, start_z)) = offset_position(source, direction) else {
         return;
@@ -277,8 +274,8 @@ fn spread_block_face(
         return;
     }
 
-    let first_level = source_level.saturating_sub(BLOCK_SPREAD_COST);
-    if first_level == 0 {
+    let first_level = source_level.map(|level| level.saturating_sub(BLOCK_SPREAD_COST));
+    if first_level == [0; 3] {
         return;
     }
 
@@ -287,18 +284,18 @@ fn spread_block_face(
     let start_local = block_local_index((start_x, start_y, start_z), source, BLOCK_LOCAL_SIDE);
     face_light[start_local] = first_level;
     touched.push((start, start_local));
-    if first_level > BLOCK_SPREAD_COST {
+    if first_level.iter().any(|&level| level > BLOCK_SPREAD_COST) {
         queue.push((start, first_level));
     }
 
     let mut head = 0;
     while head < queue.len() {
-        let (index, level) = queue[head];
+        let (index, levels) = queue[head];
         head += 1;
-        if level <= BLOCK_SPREAD_COST {
+        if levels.iter().all(|&level| level <= BLOCK_SPREAD_COST) {
             continue;
         }
-        let next = level.saturating_sub(BLOCK_SPREAD_COST);
+        let next = levels.map(|level| level.saturating_sub(BLOCK_SPREAD_COST));
         let (x, y, z) = position(index);
         for neighbour in neighbours(x, y, z) {
             let neighbour_position = position(neighbour);
@@ -310,12 +307,14 @@ fn spread_block_face(
             }
 
             let local = block_local_index(neighbour_position, source, BLOCK_LOCAL_SIDE);
-            if next > face_light[local] {
-                if face_light[local] == 0 {
+            if (0..3).any(|channel| next[channel] > face_light[local][channel]) {
+                if face_light[local] == [0; 3] {
                     touched.push((neighbour, local));
                 }
-                face_light[local] = next;
-                if next > BLOCK_SPREAD_COST {
+                for channel in 0..3 {
+                    face_light[local][channel] = face_light[local][channel].max(next[channel]);
+                }
+                if next.iter().any(|&level| level > BLOCK_SPREAD_COST) {
                     queue.push((neighbour, next));
                 }
             }
@@ -323,8 +322,10 @@ fn spread_block_face(
     }
 
     for &(index, local) in touched.iter() {
-        light[index] = light[index].max(face_light[local]);
-        face_light[local] = 0;
+        for channel in 0..3 {
+            light[index][channel] = light[index][channel].max(face_light[local][channel]);
+        }
+        face_light[local] = [0; 3];
     }
     touched.clear();
     queue.clear();
@@ -498,9 +499,9 @@ mod tests {
     fn block_light_spreads_from_opaque_sources_and_stops_at_walls() {
         let source = light_index(16, 8, 16);
         let mut media = vec![MEDIUM_AIR; LIGHT_LEN];
-        let mut sources = vec![0u8; LIGHT_LEN];
+        let mut sources = vec![[0u8; 3]; LIGHT_LEN];
         media[source] = MEDIUM_OPAQUE;
-        sources[source] = MAX_SKY_LIGHT;
+        sources[source] = [MAX_SKY_LIGHT; 3];
         for z in 0..LIGHT_SIZE {
             for y in 0..LIGHT_HEIGHT {
                 media[light_index(20, y, z)] = MEDIUM_OPAQUE;
@@ -508,23 +509,43 @@ mod tests {
         }
 
         let light = solve_block(&media, &sources);
-        assert_eq!(light[source], 15);
-        assert_eq!(light[light_index(15, 8, 16)], 13);
-        assert_eq!(light[light_index(9, 8, 16)], 1);
-        assert_eq!(light[light_index(8, 8, 16)], 0);
-        assert_eq!(light[light_index(21, 8, 16)], 0);
+        assert_eq!(light[source], [15; 3]);
+        assert_eq!(light[light_index(15, 8, 16)], [13; 3]);
+        assert_eq!(light[light_index(9, 8, 16)], [1; 3]);
+        assert_eq!(light[light_index(8, 8, 16)], [0; 3]);
+        assert_eq!(light[light_index(21, 8, 16)], [0; 3]);
+    }
+
+    #[test]
+    fn block_light_preserves_independent_rgb_channels() {
+        let source = light_index(16, 8, 16);
+        let mut media = vec![MEDIUM_AIR; LIGHT_LEN];
+        let mut sources = vec![[0u8; 3]; LIGHT_LEN];
+        media[source] = MEDIUM_OPAQUE;
+        sources[source] = [15, 7, 0];
+
+        let light = solve_block(&media, &sources);
+        assert_eq!(light[light_index(15, 8, 16)], [13, 5, 0]);
+        assert_eq!(light[light_index(14, 8, 16)], [11, 3, 0]);
     }
 
     #[test]
     fn enclosed_block_light_source_lights_nothing() {
         let source = light_index(16, 8, 16);
         let media = vec![MEDIUM_OPAQUE; LIGHT_LEN];
-        let mut sources = vec![0u8; LIGHT_LEN];
-        sources[source] = MAX_SKY_LIGHT;
+        let mut sources = vec![[0u8; 3]; LIGHT_LEN];
+        sources[source] = [MAX_SKY_LIGHT; 3];
 
         let light = solve_block(&media, &sources);
         for (index, &level) in light.iter().enumerate() {
-            assert_eq!(level, if index == source { MAX_SKY_LIGHT } else { 0 });
+            assert_eq!(
+                level,
+                if index == source {
+                    [MAX_SKY_LIGHT; 3]
+                } else {
+                    [0; 3]
+                }
+            );
         }
     }
 
@@ -538,13 +559,13 @@ mod tests {
                 MEDIUM_AIR
             }
         });
-        let mut sources = vec![0u8; LIGHT_LEN];
-        sources[source] = MAX_SKY_LIGHT;
+        let mut sources = vec![[0u8; 3]; LIGHT_LEN];
+        sources[source] = [MAX_SKY_LIGHT; 3];
 
         let light = solve_block(&media, &sources);
-        assert_eq!(light[light_index(16, 9, 16)], 13);
-        assert_eq!(light[light_index(17, 9, 16)], 11);
-        assert_eq!(light[light_index(21, 8, 16)], 0);
-        assert_eq!(light[light_index(21, 7, 16)], 0);
+        assert_eq!(light[light_index(16, 9, 16)], [13; 3]);
+        assert_eq!(light[light_index(17, 9, 16)], [11; 3]);
+        assert_eq!(light[light_index(21, 8, 16)], [0; 3]);
+        assert_eq!(light[light_index(21, 7, 16)], [0; 3]);
     }
 }
