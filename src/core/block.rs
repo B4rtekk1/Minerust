@@ -42,6 +42,165 @@ pub const GLASS_MATERIAL_BASE: u8 = 128;
 /// Maximum number of block types (ids are one byte).
 pub const MAX_BLOCK_TYPES: usize = 256;
 
+/// Geometry a block occupies inside its cell.
+///
+/// `Cube` blocks fill the whole cell. `Stairs` and `Slab` blocks are *partial*
+/// shapes: they are drawn with custom geometry, let light through and are
+/// skipped by the greedy mesher, which cannot merge their faces.
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum BlockShape {
+    /// The ordinary full block.
+    #[default]
+    Cube,
+    /// Two stacked half-cells, with a half-height step on one side.
+    Stairs,
+    /// One half of the cell along [`Axis`].
+    Slab,
+}
+
+/// Horizontal direction a stair block ascends towards (its full-height side).
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Facing {
+    /// Towards negative Z.
+    #[default]
+    North,
+    /// Towards positive X.
+    East,
+    /// Towards positive Z.
+    South,
+    /// Towards negative X.
+    West,
+}
+
+impl Facing {
+    /// Cardinal direction closest to a horizontal vector. Used to orient
+    /// newly placed stairs from the player's view.
+    pub fn from_horizontal(x: f32, z: f32) -> Self {
+        if x.abs() >= z.abs() {
+            if x >= 0.0 { Facing::East } else { Facing::West }
+        } else if z >= 0.0 {
+            Facing::South
+        } else {
+            Facing::North
+        }
+    }
+}
+
+/// Which half of a cell a partial block occupies.
+///
+/// For stairs `Top` is the upside-down variant. For slabs along the Y axis it
+/// is the upper half; along X/Z it is the half with the larger coordinate.
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Half {
+    /// Lower half (the common case).
+    #[default]
+    Bottom,
+    /// Upper half, or the upside-down stair.
+    Top,
+}
+
+/// One axis-aligned box of a block's shape, in cell-local `0..=1` units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockBox {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+impl BlockBox {
+    /// The full `1 × 1 × 1` cell.
+    pub const CUBE: BlockBox = BlockBox {
+        min: [0.0; 3],
+        max: [1.0; 3],
+    };
+
+    /// `true` when `point` lies inside the box (boundaries included).
+    pub fn contains(&self, point: [f32; 3]) -> bool {
+        (0..3).all(|axis| point[axis] >= self.min[axis] && point[axis] <= self.max[axis])
+    }
+}
+
+/// Tolerance used when comparing face planes of shape boxes.
+pub const SHAPE_EPS: f32 = 1e-4;
+
+/// Axis (0 = X, 1 = Y, 2 = Z) of a box face in `0..6` order.
+///
+/// Face order matches the mesher and [`BlockType::tex_for_face`]:
+/// `0 = −X, 1 = +X, 2 = −Y, 3 = +Y, 4 = −Z, 5 = +Z`.
+pub fn face_axis(face: usize) -> usize {
+    face / 2
+}
+
+/// Coordinate of a box face along its axis.
+pub fn face_plane(min: &[f32; 3], max: &[f32; 3], face: usize) -> f32 {
+    let axis = face_axis(face);
+    if face.is_multiple_of(2) {
+        min[axis]
+    } else {
+        max[axis]
+    }
+}
+
+/// `true` when `face` lies on the outer boundary of the block's cell.
+pub fn face_is_boundary(min: &[f32; 3], max: &[f32; 3], face: usize) -> bool {
+    let axis = face_axis(face);
+    if face.is_multiple_of(2) {
+        min[axis].abs() < SHAPE_EPS
+    } else {
+        (max[axis] - 1.0).abs() < SHAPE_EPS
+    }
+}
+
+/// `true` when `other` covers the rectangle of a box face on the same plane.
+pub fn box_covers_face(other: &BlockBox, min: &[f32; 3], max: &[f32; 3], face: usize) -> bool {
+    let axis = face_axis(face);
+    let plane = face_plane(min, max, face);
+    let on_plane =
+        (other.min[axis] - plane).abs() < SHAPE_EPS || (other.max[axis] - plane).abs() < SHAPE_EPS;
+    on_plane
+        && (0..3)
+            .filter(|&a| a != axis)
+            .all(|a| other.min[a] <= min[a] + SHAPE_EPS && other.max[a] >= max[a] - SHAPE_EPS)
+}
+
+/// `true` when another box of the same block hides `this` box's `face`.
+pub fn own_face_is_covered(block: BlockType, this: &BlockBox, face: usize) -> bool {
+    block
+        .collision_boxes()
+        .iter()
+        .filter(|other| !std::ptr::eq(*other, this))
+        .any(|other| box_covers_face(other, &this.min, &this.max, face))
+}
+
+/// `true` when a neighbouring partial block covers this face at the shared
+/// cell boundary. Air, water and see-through blocks never hide it, and solid
+/// opaque neighbours are rejected earlier by `should_render_face_against`.
+pub fn neighbour_covers_face(
+    neighbor: BlockType,
+    min: &[f32; 3],
+    max: &[f32; 3],
+    face: usize,
+) -> bool {
+    if !neighbor.is_partial() || !neighbor.is_solid() {
+        return false;
+    }
+    let axis = face_axis(face);
+    let plane = if face.is_multiple_of(2) { 1.0 } else { 0.0 };
+    neighbor.collision_boxes().iter().any(|other| {
+        let other_plane = if face.is_multiple_of(2) {
+            other.max[axis]
+        } else {
+            other.min[axis]
+        };
+        (other_plane - plane).abs() < SHAPE_EPS
+            && (0..3)
+                .filter(|&a| a != axis)
+                .all(|a| other.min[a] <= min[a] + SHAPE_EPS && other.max[a] >= max[a] - SHAPE_EPS)
+    })
+}
+
 /// The base game's data file, compiled in as a fallback for when
 /// `assets/blocks.json` is not next to the executable.
 const EMBEDDED_BLOCKS_JSON: &str = include_str!("../../assets/blocks.json");
@@ -105,7 +264,7 @@ builtin_blocks! {
     Cactus = 13, "minerust:cactus";
     /// Dead bush. Non-solid decoration; instantly breakable.
     DeadBush = 14, "minerust:dead_bush";
-    /// Wooden stair block. Transparent for culling purposes.
+    /// Wooden stair block, ascending towards +Z (south) by default.
     WoodStairs = 15, "minerust:wood_stairs";
     /// Horizontal wood log aligned along the X axis.
     WoodLogX = 16, "minerust:wood_log_x";
@@ -211,6 +370,60 @@ builtin_blocks! {
     PurpleGlass = 66, "minerust:purple_glass";
     /// Pink stained glass.
     PinkGlass = 67, "minerust:pink_glass";
+    /// Wooden stairs ascending towards −Z (north).
+    WoodStairsNorth = 68, "minerust:wood_stairs_north";
+    /// Wooden stairs ascending towards +X (east).
+    WoodStairsEast = 69, "minerust:wood_stairs_east";
+    /// Wooden stairs ascending towards −X (west).
+    WoodStairsWest = 70, "minerust:wood_stairs_west";
+    /// Upside-down wooden stairs ascending towards +Z (south).
+    WoodStairsUpsideDownSouth = 71, "minerust:wood_stairs_upside_down_south";
+    /// Upside-down wooden stairs ascending towards −Z (north).
+    WoodStairsUpsideDownNorth = 72, "minerust:wood_stairs_upside_down_north";
+    /// Upside-down wooden stairs ascending towards +X (east).
+    WoodStairsUpsideDownEast = 73, "minerust:wood_stairs_upside_down_east";
+    /// Upside-down wooden stairs ascending towards −X (west).
+    WoodStairsUpsideDownWest = 74, "minerust:wood_stairs_upside_down_west";
+    /// Lower-half wooden slab.
+    WoodSlab = 75, "minerust:wood_slab";
+    /// Upper-half wooden slab.
+    WoodSlabTop = 76, "minerust:wood_slab_top";
+    /// Wooden slab standing vertically against the −X side of its cell.
+    WoodVerticalSlabX = 77, "minerust:wood_vertical_slab_x";
+    /// Wooden slab standing vertically against the +X side of its cell.
+    WoodVerticalSlabXHigh = 78, "minerust:wood_vertical_slab_x_high";
+    /// Wooden slab standing vertically against the −Z side of its cell.
+    WoodVerticalSlabZ = 79, "minerust:wood_vertical_slab_z";
+    /// Wooden slab standing vertically against the +Z side of its cell.
+    WoodVerticalSlabZHigh = 80, "minerust:wood_vertical_slab_z_high";
+    /// Cobblestone stairs ascending towards +Z (south).
+    CobblestoneStairs = 81, "minerust:cobblestone_stairs";
+    /// Cobblestone stairs ascending towards −Z (north).
+    CobblestoneStairsNorth = 82, "minerust:cobblestone_stairs_north";
+    /// Cobblestone stairs ascending towards +X (east).
+    CobblestoneStairsEast = 83, "minerust:cobblestone_stairs_east";
+    /// Cobblestone stairs ascending towards −X (west).
+    CobblestoneStairsWest = 84, "minerust:cobblestone_stairs_west";
+    /// Upside-down cobblestone stairs ascending towards +Z (south).
+    CobblestoneStairsUpsideDownSouth = 85, "minerust:cobblestone_stairs_upside_down_south";
+    /// Upside-down cobblestone stairs ascending towards −Z (north).
+    CobblestoneStairsUpsideDownNorth = 86, "minerust:cobblestone_stairs_upside_down_north";
+    /// Upside-down cobblestone stairs ascending towards +X (east).
+    CobblestoneStairsUpsideDownEast = 87, "minerust:cobblestone_stairs_upside_down_east";
+    /// Upside-down cobblestone stairs ascending towards −X (west).
+    CobblestoneStairsUpsideDownWest = 88, "minerust:cobblestone_stairs_upside_down_west";
+    /// Lower-half cobblestone slab.
+    CobblestoneSlab = 89, "minerust:cobblestone_slab";
+    /// Upper-half cobblestone slab.
+    CobblestoneSlabTop = 90, "minerust:cobblestone_slab_top";
+    /// Cobblestone slab standing vertically against the −X side of its cell.
+    CobblestoneVerticalSlabX = 91, "minerust:cobblestone_vertical_slab_x";
+    /// Cobblestone slab standing vertically against the +X side of its cell.
+    CobblestoneVerticalSlabXHigh = 92, "minerust:cobblestone_vertical_slab_x_high";
+    /// Cobblestone slab standing vertically against the −Z side of its cell.
+    CobblestoneVerticalSlabZ = 93, "minerust:cobblestone_vertical_slab_z";
+    /// Cobblestone slab standing vertically against the +Z side of its cell.
+    CobblestoneVerticalSlabZHigh = 94, "minerust:cobblestone_vertical_slab_z_high";
 }
 
 impl fmt::Debug for BlockType {
@@ -277,6 +490,21 @@ pub struct BlockDef {
     pub water_level: Option<u8>,
     /// `Some(index)` into [`GLASS_TINTS`] for glass.
     pub glass: Option<u8>,
+    /// Cell geometry. Non-cube shapes are partial blocks.
+    pub shape: BlockShape,
+    /// Direction a stair block ascends towards.
+    pub facing: Facing,
+    /// Which half of the cell a stair or slab uses.
+    pub half: Half,
+    /// Axis a slab is cut along (Y = horizontal slab, X/Z = vertical slab).
+    pub axis: Axis,
+    /// Collision/render boxes of the shape, in cell-local units.
+    pub boxes: [BlockBox; 2],
+    /// Number of valid entries in [`Self::boxes`].
+    pub box_count: u8,
+    /// Blocks sharing this family are orientations of the same item; placing
+    /// one picks the family member that matches the clicked face.
+    pub family: String,
 }
 
 /// One entry of `blocks.json`. Every field is optional so a later pack can
@@ -301,6 +529,10 @@ struct BlockEntry {
     tags: Option<Vec<String>>,
     water_level: Option<u8>,
     glass: Option<u8>,
+    shape: Option<BlockShape>,
+    facing: Option<Facing>,
+    half: Option<Half>,
+    family: Option<String>,
 }
 
 /// Texture names (or raw layer numbers) per face group.
@@ -322,10 +554,12 @@ enum TextureRef {
     Layer(u8),
 }
 
-#[derive(Deserialize, Clone, Copy, PartialEq)]
+/// Axis a block is aligned or cut along.
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum Axis {
+pub enum Axis {
     X,
+    #[default]
     Y,
     Z,
 }
@@ -362,10 +596,16 @@ impl BlockRegistry {
     fn from_layers(layers: &[(&ContentPack, String)]) -> Self {
         let mut entries: Vec<BlockEntry> = BUILTIN_KEYS
             .iter()
-            .map(|key| BlockEntry { key: key.to_string(), ..Default::default() })
+            .map(|key| BlockEntry {
+                key: key.to_string(),
+                ..Default::default()
+            })
             .collect();
-        let mut index: HashMap<String, usize> =
-            BUILTIN_KEYS.iter().enumerate().map(|(i, k)| (k.to_string(), i)).collect();
+        let mut index: HashMap<String, usize> = BUILTIN_KEYS
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.to_string(), i))
+            .collect();
         let mut defined = vec![false; BUILTIN_KEYS.len()];
         let mut texture_layers: HashMap<String, u8> = HashMap::new();
 
@@ -376,7 +616,10 @@ impl BlockRegistry {
                 Err(error) => {
                     log(
                         LogLevel::Error,
-                        &format!("Mod `{}`: blocks.json ignored, it is invalid: {error}", pack.id),
+                        &format!(
+                            "Mod `{}`: blocks.json ignored, it is invalid: {error}",
+                            pack.id
+                        ),
                     );
                     continue;
                 }
@@ -411,7 +654,10 @@ impl BlockRegistry {
             panic!("base blocks.json does not define `{}`", BUILTIN_KEYS[i]);
         }
 
-        let mut defs: Vec<BlockDef> = entries.iter().map(|e| resolve(e, &texture_layers)).collect();
+        let mut defs: Vec<BlockDef> = entries
+            .iter()
+            .map(|e| resolve(e, &texture_layers))
+            .collect();
         let count = defs.len();
         let by_key = defs
             .iter()
@@ -419,7 +665,11 @@ impl BlockRegistry {
             .map(|(i, def)| (def.key.clone(), BlockType(i as u8)))
             .collect();
         defs.resize(MAX_BLOCK_TYPES, defs[0].clone());
-        Self { defs, count, by_key }
+        Self {
+            defs,
+            count,
+            by_key,
+        }
     }
 
     /// Number of registered block types.
@@ -447,8 +697,26 @@ fn merge_entry(base: &mut BlockEntry, over: BlockEntry) {
         ($($field:ident),*) => { $( if over.$field.is_some() { base.$field = over.$field; } )* };
     }
     take!(
-        name, solid, transparent, unbreakable, break_time, light, textures, axis, color,
-        top_color, bottom_color, roughness, metallic, tags, water_level, glass
+        name,
+        solid,
+        transparent,
+        unbreakable,
+        break_time,
+        light,
+        textures,
+        axis,
+        color,
+        top_color,
+        bottom_color,
+        roughness,
+        metallic,
+        tags,
+        water_level,
+        glass,
+        shape,
+        facing,
+        half,
+        family
     );
 }
 
@@ -486,18 +754,26 @@ fn resolve(entry: &BlockEntry, layers: &HashMap<String, u8>) -> BlockDef {
 
     let glass = entry.glass.filter(|&g| (g as usize) < GLASS_TINTS.len());
     if entry.glass.is_some() && glass.is_none() {
-        log(LogLevel::Error, &format!("Block `{key}`: glass palette index must be 0..=7"));
+        log(
+            LogLevel::Error,
+            &format!("Block `{key}`: glass palette index must be 0..=7"),
+        );
     }
     let water_level = entry.water_level;
     let translucent = water_level.is_some() || glass.is_some();
     let tags = entry.tags.clone().unwrap_or_default();
     let has = |tag: &str| tags.iter().any(|t| t == tag);
     let color = entry.color.unwrap_or([0.5; 3]);
+    let shape = entry.shape.unwrap_or(BlockShape::Cube);
+    let facing = entry.facing.unwrap_or(Facing::South);
+    let half = entry.half.unwrap_or(Half::Bottom);
+    let partial = shape != BlockShape::Cube || has("partial");
+    let (boxes, box_count) = shape_boxes(shape, axis, facing, half);
     BlockDef {
         key: entry.key.clone(),
         name: entry.name.clone().unwrap_or_else(|| entry.key.clone()),
         solid: entry.solid.unwrap_or(true),
-        transparent: translucent || entry.transparent.unwrap_or(false),
+        transparent: translucent || entry.transparent.unwrap_or(partial),
         translucent,
         break_time: if entry.unbreakable == Some(true) {
             f32::INFINITY
@@ -517,10 +793,100 @@ fn resolve(entry: &BlockEntry, layers: &HashMap<String, u8>) -> BlockDef {
         leaves: has("leaves"),
         log: has("log"),
         stone_like: has("stone_like"),
-        partial: has("partial"),
+        partial,
         tags,
         water_level,
         glass,
+        shape,
+        facing,
+        half,
+        axis,
+        boxes,
+        box_count,
+        family: entry.family.clone().unwrap_or_else(|| entry.key.clone()),
+    }
+}
+
+/// Builds the cell-local boxes of a shape.
+///
+/// Stairs are a full lower half plus the back quarter, or their vertical
+/// mirror (`Half::Top`) for upside-down stairs. Slabs are one half-cell.
+fn shape_boxes(shape: BlockShape, axis: Axis, facing: Facing, half: Half) -> ([BlockBox; 2], u8) {
+    let stairs = |facing: Facing| {
+        let lower = BlockBox {
+            min: [0.0, 0.0, 0.0],
+            max: [1.0, 0.5, 1.0],
+        };
+        let upper = match facing {
+            Facing::North => BlockBox {
+                min: [0.0, 0.5, 0.0],
+                max: [1.0, 1.0, 0.5],
+            },
+            Facing::South => BlockBox {
+                min: [0.0, 0.5, 0.5],
+                max: [1.0, 1.0, 1.0],
+            },
+            Facing::West => BlockBox {
+                min: [0.0, 0.5, 0.0],
+                max: [0.5, 1.0, 1.0],
+            },
+            Facing::East => BlockBox {
+                min: [0.5, 0.5, 0.0],
+                max: [1.0, 1.0, 1.0],
+            },
+        };
+        [lower, upper]
+    };
+    match shape {
+        BlockShape::Cube => ([BlockBox::CUBE, BlockBox::CUBE], 1),
+        BlockShape::Stairs => {
+            let mut boxes = stairs(facing);
+            if half == Half::Top {
+                // Mirror both boxes around y = 0.5 for upside-down stairs.
+                let [lower, upper] = stairs(facing);
+                // Keep the full half first, matching bottom stairs.
+                boxes = [
+                    BlockBox {
+                        min: [lower.min[0], 1.0 - lower.max[1], lower.min[2]],
+                        max: [lower.max[0], 1.0 - lower.min[1], lower.max[2]],
+                    },
+                    BlockBox {
+                        min: [upper.min[0], 1.0 - upper.max[1], upper.min[2]],
+                        max: [upper.max[0], 1.0 - upper.min[1], upper.max[2]],
+                    },
+                ];
+            }
+            (boxes, 2)
+        }
+        BlockShape::Slab => {
+            let box_ = match (axis, half) {
+                (Axis::Y, Half::Bottom) => BlockBox {
+                    min: [0.0, 0.0, 0.0],
+                    max: [1.0, 0.5, 1.0],
+                },
+                (Axis::Y, Half::Top) => BlockBox {
+                    min: [0.0, 0.5, 0.0],
+                    max: [1.0, 1.0, 1.0],
+                },
+                (Axis::X, Half::Bottom) => BlockBox {
+                    min: [0.0, 0.0, 0.0],
+                    max: [0.5, 1.0, 1.0],
+                },
+                (Axis::X, Half::Top) => BlockBox {
+                    min: [0.5, 0.0, 0.0],
+                    max: [1.0, 1.0, 1.0],
+                },
+                (Axis::Z, Half::Bottom) => BlockBox {
+                    min: [0.0, 0.0, 0.0],
+                    max: [1.0, 1.0, 0.5],
+                },
+                (Axis::Z, Half::Top) => BlockBox {
+                    min: [0.0, 0.0, 0.5],
+                    max: [1.0, 1.0, 1.0],
+                },
+            };
+            ([box_, BlockBox::CUBE], 1)
+        }
     }
 }
 
@@ -712,6 +1078,192 @@ impl BlockType {
         !self.is_transparent() && *self != BlockType::Air
     }
 
+    /// Cell geometry of this block.
+    #[inline]
+    pub fn shape(&self) -> BlockShape {
+        self.def().shape
+    }
+
+    /// Horizontal direction a stair block ascends towards.
+    #[inline]
+    pub fn facing(&self) -> Facing {
+        self.def().facing
+    }
+
+    /// Which half of the cell a stair or slab uses.
+    #[inline]
+    pub fn half(&self) -> Half {
+        self.def().half
+    }
+
+    /// Axis a slab is cut along (`Y` for horizontal slabs).
+    #[inline]
+    pub fn axis(&self) -> Axis {
+        self.def().axis
+    }
+
+    /// `true` for stairs, slabs and any block tagged `partial`: their faces
+    /// need custom geometry and cannot be greedy-merged.
+    #[inline]
+    pub fn is_partial(&self) -> bool {
+        self.def().partial
+    }
+
+    /// Blocks sharing a family are orientations of the same placeable item.
+    #[inline]
+    pub fn family(&self) -> &'static str {
+        &self.def().family
+    }
+
+    /// Collision and rendering boxes of this block in cell-local `0..=1` units.
+    #[inline]
+    pub fn collision_boxes(&self) -> &'static [BlockBox] {
+        let def = self.def();
+        &def.boxes[..def.box_count as usize]
+    }
+
+    /// `true` when a cell-local point lies inside one of this block's boxes.
+    pub fn intersects_point(&self, point: [f32; 3]) -> bool {
+        self.collision_boxes().iter().any(|b| b.contains(point))
+    }
+
+    /// Normal of the nearest box face to a cell-local point inside the block.
+    /// Used to find the clicked face of a partial block for placement.
+    pub fn face_normal_at_point(&self, point: [f32; 3]) -> [i32; 3] {
+        let mut best = ([0, 1, 0], f32::INFINITY);
+        for b in self.collision_boxes() {
+            if !b.contains(point) {
+                continue;
+            }
+            let candidates = [
+                (point[0] - b.min[0], [-1, 0, 0]),
+                (b.max[0] - point[0], [1, 0, 0]),
+                (point[1] - b.min[1], [0, -1, 0]),
+                (b.max[1] - point[1], [0, 1, 0]),
+                (point[2] - b.min[2], [0, 0, -1]),
+                (b.max[2] - point[2], [0, 0, 1]),
+            ];
+            for (distance, normal) in candidates {
+                if distance < best.1 {
+                    best = (normal, distance);
+                }
+            }
+        }
+        best.0
+    }
+
+    /// Chooses the orientation of this block for a placement.
+    ///
+    /// `hit_local` is the point the player clicked inside the targeted block
+    /// (`0..=1` per axis). Stairs clicked on a side face rest their full-height
+    /// side against that wall and rise away from it; top/bottom clicks follow
+    /// the player's facing. Horizontal slabs become top slabs when the ceiling
+    /// is clicked or when the upper half of a side face is clicked. Vertical
+    /// slabs stand against the clicked side, or on the side of the new cell
+    /// nearest the clicked edge of a top/bottom face. Blocks without family
+    /// variants (for example a mod's single stair block) are placed unchanged.
+    pub fn placed_block(
+        &self,
+        face_dir: i32,
+        player_facing: Facing,
+        hit_local: [f32; 3],
+    ) -> BlockType {
+        let def = self.def();
+        // Side faces pick the upper or lower half from the click height.
+        let side_half = if hit_local[1] >= 0.5 {
+            Half::Top
+        } else {
+            Half::Bottom
+        };
+        match def.shape {
+            BlockShape::Cube => *self,
+            BlockShape::Stairs => {
+                // `face_dir` points from the clicked block to the new cell, so
+                // the clicked wall sits on the opposite side of the new cell.
+                // The stairs' full-height side rests against that wall and the
+                // steps rise away from it.
+                let facing = match face_dir {
+                    0 => Facing::East,
+                    1 => Facing::West,
+                    4 => Facing::South,
+                    5 => Facing::North,
+                    _ => player_facing,
+                };
+                let half = if face_dir == 2 {
+                    Half::Top
+                } else {
+                    Half::Bottom
+                };
+                self.family_variant(BlockShape::Stairs, Axis::Y, facing, half)
+                    .unwrap_or(*self)
+            }
+            BlockShape::Slab if def.axis == Axis::Y => {
+                let target_half = match face_dir {
+                    2 => Half::Top,
+                    3 => Half::Bottom,
+                    _ => side_half,
+                };
+                self.family_variant(BlockShape::Slab, Axis::Y, Facing::South, target_half)
+                    .unwrap_or(*self)
+            }
+            BlockShape::Slab => {
+                let (axis, half) = match face_dir {
+                    // Side clicks: stand the slab against the clicked face.
+                    0 => (Axis::X, Half::Top),
+                    1 => (Axis::X, Half::Bottom),
+                    4 => (Axis::Z, Half::Top),
+                    5 => (Axis::Z, Half::Bottom),
+                    // Top/bottom clicks: back the slab onto the nearest edge
+                    // of the clicked face, so clicking the rear half of a
+                    // block puts the slab at the back of the new cell.
+                    _ => {
+                        let dx = (hit_local[0] - 0.5).abs();
+                        let dz = (hit_local[2] - 0.5).abs();
+                        if dx >= dz {
+                            (
+                                Axis::X,
+                                if hit_local[0] >= 0.5 {
+                                    Half::Top
+                                } else {
+                                    Half::Bottom
+                                },
+                            )
+                        } else {
+                            (
+                                Axis::Z,
+                                if hit_local[2] >= 0.5 {
+                                    Half::Top
+                                } else {
+                                    Half::Bottom
+                                },
+                            )
+                        }
+                    }
+                };
+                self.family_variant(BlockShape::Slab, axis, Facing::South, half)
+                    .unwrap_or(*self)
+            }
+        }
+    }
+
+    fn family_variant(
+        &self,
+        shape: BlockShape,
+        axis: Axis,
+        facing: Facing,
+        half: Half,
+    ) -> Option<BlockType> {
+        let family = self.def().family.as_str();
+        BlockType::all().find(|block| {
+            let def = block.def();
+            def.family == family
+                && def.shape == shape
+                && def.axis == axis
+                && def.facing == facing
+                && def.half == half
+        })
+    }
+
     /// Returns `true` if a face of `self` should be rendered when `neighbor`
     /// is the adjacent block.
     ///
@@ -795,7 +1347,11 @@ impl BlockType {
     /// (bottom/top), `4/5 = Z`. Horizontal blocks (`axis` x or z) show their
     /// `end` texture on the faces along that axis.
     pub fn tex_for_face(&self, face_dir: i32) -> f32 {
-        self.def().face_textures.get(face_dir as usize).copied().unwrap_or(0) as f32
+        self.def()
+            .face_textures
+            .get(face_dir as usize)
+            .copied()
+            .unwrap_or(0) as f32
     }
 
     /// PBR roughness (`0.0` = mirror, `1.0` = fully diffuse).
@@ -840,10 +1396,18 @@ mod tests {
     #[test]
     fn serialized_ids_match_the_old_enum_encoding() {
         // The old enum encoded as a varint variant index: one byte below 128.
-        let bytes = postcard::to_allocvec(&vec![BlockType::Air, BlockType::Stone, BlockType::PinkGlass]).unwrap();
+        let bytes = postcard::to_allocvec(&vec![
+            BlockType::Air,
+            BlockType::Stone,
+            BlockType::PinkGlass,
+        ])
+        .unwrap();
         assert_eq!(bytes, [3, 0, 3, 67]);
         let back: Vec<BlockType> = postcard::from_bytes(&bytes).unwrap();
-        assert_eq!(back, [BlockType::Air, BlockType::Stone, BlockType::PinkGlass]);
+        assert_eq!(
+            back,
+            [BlockType::Air, BlockType::Stone, BlockType::PinkGlass]
+        );
     }
 
     #[test]
@@ -851,7 +1415,10 @@ mod tests {
         for block in BlockType::all() {
             for face in 0..6 {
                 let tex = block.tex_for_face(face) as u32;
-                assert!(tex < TEXTURE_LAYERS, "{block:?} face {face} uses layer {tex}");
+                assert!(
+                    tex < TEXTURE_LAYERS,
+                    "{block:?} face {face} uses layer {tex}"
+                );
             }
         }
     }
@@ -894,11 +1461,180 @@ mod tests {
     #[test]
     fn water_levels_round_trip() {
         for level in 0..=BlockType::WATER_MAX_FLOW_LEVEL {
-            assert_eq!(BlockType::water_with_level(level).water_level(), Some(level));
+            assert_eq!(
+                BlockType::water_with_level(level).water_level(),
+                Some(level)
+            );
         }
         let falling = BlockType::water_with_level(BlockType::WATER_FALLING_LEVEL);
         assert_eq!(falling, BlockType::WaterFalling);
         assert!(falling.is_flowing_water() && !BlockType::Water.is_flowing_water());
+    }
+
+    #[test]
+    fn partial_shapes_have_expected_collision_boxes() {
+        let stairs = BlockType::WoodStairs;
+        assert_eq!(stairs.shape(), BlockShape::Stairs);
+        assert!(stairs.is_partial() && stairs.is_solid() && !stairs.is_solid_opaque());
+        let boxes = stairs.collision_boxes();
+        assert_eq!(boxes.len(), 2);
+        assert_eq!(
+            (boxes[0].min, boxes[0].max),
+            ([0.0, 0.0, 0.0], [1.0, 0.5, 1.0])
+        );
+        assert_eq!(
+            (boxes[1].min, boxes[1].max),
+            ([0.0, 0.5, 0.5], [1.0, 1.0, 1.0])
+        );
+
+        let upside_down = BlockType::WoodStairsUpsideDownNorth;
+        assert_eq!(upside_down.half(), Half::Top);
+        assert_eq!(
+            (
+                upside_down.collision_boxes()[1].min,
+                upside_down.collision_boxes()[1].max
+            ),
+            ([0.0, 0.0, 0.0], [1.0, 0.5, 0.5])
+        );
+
+        let slab = BlockType::WoodSlab;
+        assert_eq!(slab.shape(), BlockShape::Slab);
+        assert_eq!(
+            slab.collision_boxes(),
+            &[BlockBox {
+                min: [0.0, 0.0, 0.0],
+                max: [1.0, 0.5, 1.0],
+            }]
+        );
+        let top = BlockType::CobblestoneSlabTop;
+        assert_eq!(top.collision_boxes()[0].min[1], 0.5);
+        let vertical = BlockType::WoodVerticalSlabZHigh;
+        assert_eq!(vertical.axis(), Axis::Z);
+        assert_eq!(vertical.collision_boxes()[0].min[2], 0.5);
+
+        assert!(!BlockType::Stone.is_partial());
+        assert_eq!(BlockType::Stone.collision_boxes(), &[BlockBox::CUBE]);
+    }
+
+    #[test]
+    fn placement_picks_the_matching_orientation_variant() {
+        let centre = [0.5; 3];
+        let stairs = BlockType::WoodStairs;
+        // Top/bottom clicks follow the player's facing.
+        assert_eq!(
+            stairs.placed_block(3, Facing::North, centre),
+            BlockType::WoodStairsNorth
+        );
+        assert_eq!(
+            stairs.placed_block(3, Facing::East, centre),
+            BlockType::WoodStairsEast
+        );
+        assert_eq!(
+            stairs.placed_block(2, Facing::West, centre),
+            BlockType::WoodStairsUpsideDownWest
+        );
+        // Side clicks treat the clicked block as a wall: the stairs rise away
+        // from it. `face_dir` points from the clicked block towards the new
+        // cell, so the wall is on the opposite side.
+        assert_eq!(
+            stairs.placed_block(5, Facing::South, centre),
+            BlockType::WoodStairsNorth
+        );
+        assert_eq!(
+            stairs.placed_block(0, Facing::North, centre),
+            BlockType::WoodStairsEast
+        );
+        assert_eq!(
+            stairs.placed_block(4, Facing::East, centre),
+            BlockType::WoodStairs
+        );
+        assert_eq!(
+            stairs.placed_block(1, Facing::West, centre),
+            BlockType::WoodStairsWest
+        );
+
+        let slab = BlockType::WoodSlab;
+        assert_eq!(
+            slab.placed_block(3, Facing::North, centre),
+            BlockType::WoodSlab
+        );
+        assert_eq!(
+            slab.placed_block(2, Facing::North, centre),
+            BlockType::WoodSlabTop
+        );
+        // The upper/lower half of a side face picks the slab half.
+        assert_eq!(
+            slab.placed_block(1, Facing::North, [0.5, 0.75, 0.5]),
+            BlockType::WoodSlabTop
+        );
+        assert_eq!(
+            slab.placed_block(1, Facing::North, [0.5, 0.25, 0.5]),
+            BlockType::WoodSlab
+        );
+
+        let vertical = BlockType::WoodVerticalSlabX;
+        // Side clicks stand the slab against the clicked wall.
+        assert_eq!(
+            vertical.placed_block(0, Facing::North, centre),
+            BlockType::WoodVerticalSlabXHigh
+        );
+        assert_eq!(
+            vertical.placed_block(1, Facing::North, centre),
+            BlockType::WoodVerticalSlabX
+        );
+        assert_eq!(
+            vertical.placed_block(4, Facing::North, centre),
+            BlockType::WoodVerticalSlabZHigh
+        );
+        assert_eq!(
+            vertical.placed_block(5, Facing::North, centre),
+            BlockType::WoodVerticalSlabZ
+        );
+        // Top/bottom clicks use the clicked point: the nearest edge of the
+        // face decides which side of the new cell gets the slab.
+        assert_eq!(
+            vertical.placed_block(3, Facing::North, [0.9, 0.5, 0.5]),
+            BlockType::WoodVerticalSlabXHigh
+        );
+        assert_eq!(
+            vertical.placed_block(3, Facing::North, [0.1, 0.5, 0.5]),
+            BlockType::WoodVerticalSlabX
+        );
+        assert_eq!(
+            vertical.placed_block(2, Facing::North, [0.5, 0.5, 0.9]),
+            BlockType::WoodVerticalSlabZHigh
+        );
+        assert_eq!(
+            vertical.placed_block(2, Facing::North, [0.5, 0.5, 0.1]),
+            BlockType::WoodVerticalSlabZ
+        );
+
+        // A block with no family variants still places as itself.
+        assert_eq!(
+            BlockType::Stone.placed_block(2, Facing::East, centre),
+            BlockType::Stone
+        );
+    }
+
+    #[test]
+    fn orientation_variants_drop_the_family_item() {
+        let registry = crate::core::item::item_registry();
+        let item = registry.resolve("minerust:wood_stairs").unwrap();
+        for block in [
+            BlockType::WoodStairsNorth,
+            BlockType::WoodStairsUpsideDownEast,
+            BlockType::CobblestoneStairsWest,
+        ] {
+            let expected = if block.family() == "cobblestone_stairs" {
+                registry.resolve("minerust:cobblestone_stairs").unwrap()
+            } else {
+                item
+            };
+            assert_eq!(registry.item_for_block(block), Some(expected));
+            let drops = registry.roll_block_loot(block);
+            assert_eq!(drops.len(), 1);
+            assert_eq!(drops[0].item, expected);
+        }
     }
 
     fn pack(id: &str) -> ContentPack {
@@ -948,7 +1684,10 @@ mod tests {
         let log = registry.get(registry.resolve("ruby:ruby_log").unwrap());
         let wood_top = registry.get(BlockType::Wood).tex_top;
         let birch = registry.get(BlockType::BirchLog).tex_side;
-        assert_eq!(log.face_textures, [birch, birch, birch, birch, wood_top, wood_top]);
+        assert_eq!(
+            log.face_textures,
+            [birch, birch, birch, birch, wood_top, wood_top]
+        );
         assert_eq!(log.name, "ruby:ruby_log");
 
         // Unused ids read as air.

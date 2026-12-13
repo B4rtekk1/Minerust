@@ -74,6 +74,8 @@ TCP multiplayer.
 ### Gameplay
 
 - Mining with per-block break times, placement, drops and item pickup.
+- Stairs plus horizontal and vertical slabs with shape-aware collision and
+  placement-aware orientation, including the exact spot clicked on a block.
 - 27-slot inventory plus 9-slot hotbar, stacking, shift-click moves.
 - Item registry with blocks, tools (durability), food and materials.
 - Compact binary saves (`postcard`) that store only player-modified

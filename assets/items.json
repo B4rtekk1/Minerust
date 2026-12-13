@@ -13,6 +13,11 @@
     {"key": "minecraft:ice", "name": "Ice", "max_stack": 64, "block": "minerust:ice"},
     {"key": "minerust:cactus", "name": "Cactus", "max_stack": 64, "block": "minerust:cactus"},
     {"key": "minerust:wood_stairs", "name": "Wood Stairs", "max_stack": 64, "block": "minerust:wood_stairs"},
+    {"key": "minerust:wood_slab", "name": "Wood Slab", "max_stack": 64, "block": "minerust:wood_slab"},
+    {"key": "minerust:wood_vertical_slab", "name": "Wood Vertical Slab", "max_stack": 64, "block": "minerust:wood_vertical_slab_x"},
+    {"key": "minerust:cobblestone_stairs", "name": "Cobblestone Stairs", "max_stack": 64, "block": "minerust:cobblestone_stairs"},
+    {"key": "minerust:cobblestone_slab", "name": "Cobblestone Slab", "max_stack": 64, "block": "minerust:cobblestone_slab"},
+    {"key": "minerust:cobblestone_vertical_slab", "name": "Cobblestone Vertical Slab", "max_stack": 64, "block": "minerust:cobblestone_vertical_slab_x"},
     {"key": "minerust:coal_ore", "name": "Coal Ore", "max_stack": 64, "block": "minerust:coal_ore"},
     {"key": "minerust:iron_ore", "name": "Iron Ore", "max_stack": 64, "block": "minerust:iron_ore"},
     {"key": "minerust:gold_ore", "name": "Gold Ore", "max_stack": 64, "block": "minerust:gold_ore"},
@@ -67,6 +72,12 @@
     {"item": "minerust:cyan_glass", "count": 64},
     {"item": "minerust:blue_glass", "count": 64},
     {"item": "minerust:purple_glass", "count": 64},
-    {"item": "minerust:pink_glass", "count": 64}
+    {"item": "minerust:pink_glass", "count": 64},
+    {"item": "minerust:wood_stairs", "count": 64},
+    {"item": "minerust:wood_slab", "count": 64},
+    {"item": "minerust:wood_vertical_slab", "count": 64},
+    {"item": "minerust:cobblestone_stairs", "count": 64},
+    {"item": "minerust:cobblestone_slab", "count": 64},
+    {"item": "minerust:cobblestone_vertical_slab", "count": 64}
   ]
 }

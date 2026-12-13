@@ -7,7 +7,8 @@ slower and their profile says little about the shipped game.
 
 Press `C` in game for the performance overlay: FPS, frame time, CPU
 sections of `update` and `render`, and per-pass GPU times when the adapter
-supports timestamp queries.
+supports timestamp queries. GPU timings include the cloud ray-march and
+cloud-composite passes separately.
 
 ## Built-in benchmark
 

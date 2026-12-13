@@ -78,14 +78,15 @@ MINERUST_MODS_DIR=docs/modding cargo run --release
 - **Textures:** new blocks reuse the base game's textures by name (listed
   under `texture_layers` in `assets/blocks.json`). Custom texture files are
   not supported yet.
-- **Ids:** there are 256 block ids, 68 of them used by the base game. Mod
+- **Ids:** there are 256 block ids, 95 of them used by the base game. Mod
   block ids are assigned in load order, and saved worlds store ids. Adding,
   removing or reordering mods that add blocks can change what those blocks
   load as in existing worlds (blocks of a removed mod load as air).
 - **Multiplayer:** the client and the server need the same mods.
 - **Behaviour:** blocks get their behaviour from properties and tags. Water
-  flow, stairs and similar special blocks are implemented by the engine and
-  cannot be created from data alone.
+  flow is implemented by the engine and cannot be created from data alone.
+  Stairs and slabs are data-driven through `shape`, `facing`, `half` and
+  `axis` (see below).
 
 ## Blocks
 
@@ -119,7 +120,11 @@ in the texture array) and a `blocks` list:
 | `unbreakable` | `false` | Cannot be mined (like bedrock) |
 | `light` | `0` | Block light emitted, `0`–`15` |
 | `textures` | layer 0 | See below |
-| `axis` | `"y"` | `"x"` or `"z"` for horizontal blocks such as fallen logs |
+| `axis` | `"y"` | `"y"`, `"x"` or `"z"`: the axis a slab is cut along, or the direction of horizontal blocks such as fallen logs |
+| `shape` | `"cube"` | `"cube"`, `"stairs"` or `"slab"`; non-cube shapes are partial blocks |
+| `facing` | `"south"` | `"north"`, `"east"`, `"south"` or `"west"`: the direction stairs ascend towards |
+| `half` | `"bottom"` | `"bottom"` or `"top"`: lower/upper horizontal slab, or normal/upside-down stairs. For vertical slabs (`axis` `"x"`/`"z"`) it selects the low or high half of the axis |
+| `family` | the key | Groups orientation variants so they share an item and loot drop; the first block of a family is its base item |
 | `color` | `[0.5, 0.5, 0.5]` | Linear RGB, used for inventory icons and dropped items |
 | `top_color`, `bottom_color` | `color` | Per-face colours |
 | `roughness` | `0.8` | PBR roughness, `0` mirror to `1` matte |
@@ -143,7 +148,38 @@ in the texture array) and a `blocks` list:
 | `leaves` | Foliage: faces between two leaf blocks are still drawn |
 | `log` | Tree trunk |
 | `stone_like` | Stone family that ores and cave decoration may replace |
-| `partial` | Does not fill its cell (like stairs), so neighbouring faces are drawn |
+| `partial` | Does not fill its cell (like stairs), so neighbouring faces are drawn; set automatically for non-cube shapes |
+
+### Stairs and slabs
+
+A `shape` other than `cube` is a partial block: collision, shadows and the
+mesher all follow the shape's boxes instead of the full cell. Orientation is
+stored in the block definition, not in per-voxel state, so every orientation
+needs its own block id (as in the base game). Give all variants the same
+`family` so they share an item and a loot drop:
+
+```json
+[
+  { "key": "ruby_stairs", "shape": "stairs", "facing": "south", "family": "ruby_stairs" },
+  { "key": "ruby_stairs_north", "shape": "stairs", "facing": "north", "family": "ruby_stairs" },
+  { "key": "ruby_slab", "shape": "slab", "half": "bottom", "family": "ruby_slab" },
+  { "key": "ruby_slab_top", "shape": "slab", "half": "top", "family": "ruby_slab" },
+  { "key": "ruby_vertical_slab_x", "shape": "slab", "axis": "x", "family": "ruby_vertical_slab" },
+  { "key": "ruby_vertical_slab_x_high", "shape": "slab", "axis": "x", "half": "top", "family": "ruby_vertical_slab" }
+]
+```
+
+When placed, the engine picks the variant from the clicked face, the exact
+point the player clicked inside that block, and the player's facing. Clicking
+the upper half of a side face places a top slab (the lower half places a
+bottom slab); clicking a ceiling also turns a slab into a top slab. Clicking
+a side face counts as a wall for stairs: their full-height side rests against
+it and they rise away from it. On top or bottom clicks stairs follow the
+player's horizontal facing instead. Vertical slabs stand against a clicked
+side face, while top/bottom clicks put them on the side of the new cell
+nearest the clicked edge of the face. A family must contain the base variant
+(`half: "bottom"`, `facing: "south"` for stairs, `axis: "y"` for horizontal
+slabs); this is the block that `placed_block` falls back to.
 
 ## Items
 

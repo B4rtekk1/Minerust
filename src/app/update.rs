@@ -476,8 +476,8 @@ impl State {
             // mouse button press.
             let (raycast_result, target_block) = if self.mouse_captured {
                 let raycast = self.camera.raycast(&*world, 5.0);
-                if let Some((bx, by, bz, _, _, _)) = raycast {
-                    let block = world.get_block(bx, by, bz);
+                if let Some(hit) = raycast {
+                    let block = world.get_block(hit.block[0], hit.block[1], hit.block[2]);
                     (raycast, Some(block))
                 } else {
                     (None, None)
@@ -520,7 +520,7 @@ impl State {
 
         self.highlighted_block = snapshot
             .raycast_result
-            .map(|(bx, by, bz, _, _, _)| (bx, by, bz));
+            .map(|hit| (hit.block[0], hit.block[1], hit.block[2]));
 
         // --- 5. Chunk requests ---
         // Visit a reusable near-to-far order, continuing where the previous
@@ -562,8 +562,9 @@ impl State {
 
         if self.input.left_mouse {
             if let Some(target_block) = snapshot.target_block {
-                if let Some((bx, by, bz, _, _, _)) = snapshot.raycast_result {
-                    let target = (bx, by, bz);
+                if let Some(hit) = snapshot.raycast_result {
+                    let target = (hit.block[0], hit.block[1], hit.block[2]);
+                    let (bx, by, bz) = target;
                     let break_time = target_block.break_time();
 
                     if break_time.is_finite() && break_time > 0.0 {
@@ -812,13 +813,18 @@ impl State {
                 for x in cx - 24..=cx + 24 {
                     for z in cz - 24..=cz + 24 {
                         if let Some(y) = ground(&world, x, z) {
-                            if y > best.2 { best = (x, z, y); }
+                            if y > best.2 {
+                                best = (x, z, y);
+                            }
                         }
                     }
                 }
                 let (hx, hz, hy) = best;
                 world.set_block_player(hx, hy + 1, hz, BlockType::Water);
-                let off: i32 = std::env::var("MINERUST_WATER_DEMO").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
+                let off: i32 = std::env::var("MINERUST_WATER_DEMO")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(12);
                 let (ex, ez) = (hx + off, hz + off / 2);
                 let ey = hy + 8;
                 world.set_block(ex, ey - 1, ez, BlockType::Stone);
@@ -828,7 +834,10 @@ impl State {
                 let d = Vec3::new(hx as f32 + 0.5, hy as f32 - 6.0, hz as f32 + 0.5) - eye;
                 self.camera.yaw = d.z.atan2(d.x);
                 self.camera.pitch = (d.y / d.length()).asin();
-                eprintln!("WATER DEMO source at {hx},{} ,{hz}; camera {ex},{ey},{ez}", hy + 1);
+                eprintln!(
+                    "WATER DEMO source at {hx},{} ,{hz}; camera {ex},{ey},{ez}",
+                    hy + 1
+                );
             }
         }
         // TEMP-WATER-DEMO-END
@@ -837,7 +846,8 @@ impl State {
             return;
         }
         // One tick per frame at most; a long stall does not trigger a burst.
-        self.fluid_tick_accum = (self.fluid_tick_accum - FLUID_TICK_SECONDS).min(FLUID_TICK_SECONDS);
+        self.fluid_tick_accum =
+            (self.fluid_tick_accum - FLUID_TICK_SECONDS).min(FLUID_TICK_SECONDS);
         let changed = self.world.write().tick_fluids();
         if changed.is_empty() {
             return;
@@ -850,7 +860,9 @@ impl State {
         let mut geometry_keys = Vec::new();
         for &(x, y, z) in &changed {
             let sy0 = (y - reach).div_euclid(SUBCHUNK_HEIGHT).max(0);
-            let sy1 = (y + reach).div_euclid(SUBCHUNK_HEIGHT).min(NUM_SUBCHUNKS - 1);
+            let sy1 = (y + reach)
+                .div_euclid(SUBCHUNK_HEIGHT)
+                .min(NUM_SUBCHUNKS - 1);
             for cx in (x - reach).div_euclid(CHUNK_SIZE)..=(x + reach).div_euclid(CHUNK_SIZE) {
                 for cz in (z - reach).div_euclid(CHUNK_SIZE)..=(z + reach).div_euclid(CHUNK_SIZE) {
                     for sy in sy0..=sy1 {
@@ -1009,7 +1021,9 @@ impl State {
         out: &mut Vec<(i32, i32, i32)>,
     ) {
         let reach = minerust::world::skylight::LIGHT_PAD;
-        let top = (y + reach).div_euclid(SUBCHUNK_HEIGHT).min(NUM_SUBCHUNKS - 1);
+        let top = (y + reach)
+            .div_euclid(SUBCHUNK_HEIGHT)
+            .min(NUM_SUBCHUNKS - 1);
         if !(0..minerust::constants::WORLD_HEIGHT).contains(&y) {
             return;
         }

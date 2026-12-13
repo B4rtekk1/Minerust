@@ -166,9 +166,18 @@ const SHADOW_MAX_ITERATIONS: usize = 128;
 const STEP_EPSILON: f32 = 1e-3;
 
 const _: () = {
-    assert!(SHADOW_GRID_CHUNKS.count_ones() == 1, "slot index uses `& (N - 1)`");
-    assert!(CHUNK_SIZE == 16, "the shader indexes columns with `& 15` / `>> 4`");
-    assert!(32 % SUBCHUNK_HEIGHT == 0, "a subchunk must fit inside one occupancy word");
+    assert!(
+        SHADOW_GRID_CHUNKS.count_ones() == 1,
+        "slot index uses `& (N - 1)`"
+    );
+    assert!(
+        CHUNK_SIZE == 16,
+        "the shader indexes columns with `& 15` / `>> 4`"
+    );
+    assert!(
+        32 % SUBCHUNK_HEIGHT == 0,
+        "a subchunk must fit inside one occupancy word"
+    );
     assert!(WORLD_HEIGHT % 32 == 0);
     assert!(WORLD_HEIGHT as usize / SDF_BRICK_SIZE as usize == SDF_DIM);
     assert!(CHUNK_SIZE % SDF_BRICK_SIZE == 0);
@@ -190,7 +199,11 @@ fn shadow_trace_block() -> &'static str {
 
 /// WGSL of the deferred shadow-mask compute passes (`shadow_mask.wgsl`).
 pub fn shadow_mask_source() -> String {
-    format!("{}\n{}", include_str!("../shaders/shadow_mask.wgsl"), shadow_trace_block())
+    format!(
+        "{}\n{}",
+        include_str!("../shaders/shadow_mask.wgsl"),
+        shadow_trace_block()
+    )
 }
 
 /// The GI tracing helpers of terrain.wgsl (`trace_voxel`, `hit_radiance`,
@@ -218,12 +231,16 @@ pub fn gi_source() -> String {
 
 /// WGSL of the god-rays passes (`god_rays.wgsl`).
 pub fn god_rays_source() -> String {
-    format!("{}\n{}", include_str!("../shaders/god_rays.wgsl"), shadow_trace_block())
+    format!(
+        "{}\n{}",
+        include_str!("../shaders/god_rays.wgsl"),
+        shadow_trace_block()
+    )
 }
 
 /// `true` if `block` stops direct sunlight.
 pub fn casts_shadow(block: BlockType) -> bool {
-    block.is_solid_opaque() || block.is_leaves() || block == BlockType::WoodStairs
+    block.is_solid_opaque() || block.is_leaves() || block.is_partial()
 }
 
 /// [`casts_shadow`] for every block id, so the per-block test in
@@ -430,7 +447,9 @@ pub fn far_column_heights(chunk: &Chunk) -> [u32; FAR_HEIGHTS_PER_SLOT] {
                         casts_shadow(*block).then_some(SUBCHUNK_HEIGHT - 1)
                     }
                     SubChunkStorage::Dense(blocks) => (0..SUBCHUNK_HEIGHT).rev().find(|&ly| {
-                        let index = (lx * SUBCHUNK_HEIGHT as usize + ly as usize) * CHUNK_SIZE as usize + lz;
+                        let index = (lx * SUBCHUNK_HEIGHT as usize + ly as usize)
+                            * CHUNK_SIZE as usize
+                            + lz;
                         table[blocks[index].index()]
                     }),
                 };
@@ -579,7 +598,15 @@ impl FarGrid {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
-            slots: vec![FarSlot { tag: (EMPTY_TAG, EMPTY_TAG), version: 0, max_y: 0, materials_valid: false }; FAR_SLOTS],
+            slots: vec![
+                FarSlot {
+                    tag: (EMPTY_TAG, EMPTY_TAG),
+                    version: 0,
+                    max_y: 0,
+                    materials_valid: false
+                };
+                FAR_SLOTS
+            ],
             params: [0.0; 4],
             params_dirty: true,
             pending: Vec::new(),
@@ -609,7 +636,11 @@ impl FarGrid {
     }
 
     fn write_tag(&self, queue: &wgpu::Queue, index: usize, tag: [i32; 4]) {
-        queue.write_buffer(&self.buffer, (FAR_SLOTS_OFFSET + index * 16) as u64, bytemuck::cast_slice(&tag));
+        queue.write_buffer(
+            &self.buffer,
+            (FAR_SLOTS_OFFSET + index * 16) as u64,
+            bytemuck::cast_slice(&tag),
+        );
     }
 
     fn clear(&mut self, queue: &wgpu::Queue) {
@@ -642,7 +673,10 @@ impl FarGrid {
         reflections: bool,
         dirty: &FxHashSet<(i32, i32)>,
     ) {
-        let flags = [f32::from(u8::from(reflections)), f32::from(u8::from(shadows))];
+        let flags = [
+            f32::from(u8::from(reflections)),
+            f32::from(u8::from(shadows)),
+        ];
         if self.params[1] != flags[0] || self.params[2] != flags[1] {
             self.params[1] = flags[0];
             self.params[2] = flags[1];
@@ -699,8 +733,12 @@ impl FarGrid {
                         }
                     }
                     None if self.slots[index].tag == (cx, cz) => {
-                        self.slots[index] =
-                            FarSlot { tag: (EMPTY_TAG, EMPTY_TAG), version: 0, max_y: 0, materials_valid: false };
+                        self.slots[index] = FarSlot {
+                            tag: (EMPTY_TAG, EMPTY_TAG),
+                            version: 0,
+                            max_y: 0,
+                            materials_valid: false,
+                        };
                         self.write_tag(queue, index, [EMPTY_TAG, EMPTY_TAG, 0, 0]);
                         self.params_dirty = true;
                     }
@@ -711,7 +749,8 @@ impl FarGrid {
 
         if shadows || reflections {
             // Nearest last, so uploads pop from the end in O(1).
-            self.pending.sort_unstable_by_key(|&(d, ..)| std::cmp::Reverse(d));
+            self.pending
+                .sort_unstable_by_key(|&(d, ..)| std::cmp::Reverse(d));
             let mut uploaded = 0;
             while uploaded < FAR_UPLOADS_PER_FRAME {
                 let Some((_, cx, cz, _)) = self.pending.pop() else {
@@ -753,7 +792,12 @@ impl FarGrid {
                     );
                 }
                 self.write_tag(queue, index, [cx, cz, max_y as i32, 0]);
-                self.slots[index] = FarSlot { tag: (cx, cz), version, max_y, materials_valid: reflections };
+                self.slots[index] = FarSlot {
+                    tag: (cx, cz),
+                    version,
+                    max_y,
+                    materials_valid: reflections,
+                };
                 self.params_dirty = true;
             }
         }
@@ -802,7 +846,8 @@ impl ShadowGrid {
     pub fn new(device: &wgpu::Device) -> Self {
         let bits = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Shadow Grid Bits"),
-            size: ((SHADOW_SLOTS * WORDS_PER_SLOT + SDF_TOTAL_WORDS + GLASS_TOTAL_WORDS) * 4) as u64,
+            size: ((SHADOW_SLOTS * WORDS_PER_SLOT + SDF_TOTAL_WORDS + GLASS_TOTAL_WORDS) * 4)
+                as u64,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
@@ -838,25 +883,26 @@ impl ShadowGrid {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let sdf_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Voxel SDF Bind Group Layout"),
-            entries: &[
-                sdf_storage_entry(0, true),
-                sdf_storage_entry(1, false),
-                sdf_storage_entry(2, false),
-                sdf_storage_entry(3, false),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+        let sdf_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Voxel SDF Bind Group Layout"),
+                entries: &[
+                    sdf_storage_entry(0, true),
+                    sdf_storage_entry(1, false),
+                    sdf_storage_entry(2, false),
+                    sdf_storage_entry(3, false),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-            ],
-        });
+                ],
+            });
         let sdf_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Voxel SDF Compute Shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/voxel_sdf.wgsl").into()),
@@ -883,18 +929,40 @@ impl ShadowGrid {
             label: Some("Voxel SDF Bind Group"),
             layout: &sdf_bind_group_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: header_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: bits.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: sdf_scratch_a.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: sdf_scratch_b.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: sdf_params.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: header_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: bits.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: sdf_scratch_a.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: sdf_scratch_b.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: sdf_params.as_entire_binding(),
+                },
             ],
         });
         Self {
             bits,
             header_buffer,
             header,
-            slots: vec![Slot { tag: (EMPTY_TAG, EMPTY_TAG), version: 0, has_glass: false }; SHADOW_SLOTS],
+            slots: vec![
+                Slot {
+                    tag: (EMPTY_TAG, EMPTY_TAG),
+                    version: 0,
+                    has_glass: false
+                };
+                SHADOW_SLOTS
+            ],
             header_dirty: true,
             world_id: 0,
             _sdf_scratch_a: sdf_scratch_a,
@@ -987,7 +1055,10 @@ impl ShadowGrid {
         }
         let shadows_were_enabled = self.header.params[0] >= 0.5;
         let reflections_were_enabled = self.header.params[3] >= 0.5;
-        let flags = [f32::from(u8::from(shadows)), f32::from(u8::from(reflections))];
+        let flags = [
+            f32::from(u8::from(shadows)),
+            f32::from(u8::from(reflections)),
+        ];
         if self.header.params[0] != flags[0] || self.header.params[3] != flags[1] {
             self.header.params[0] = flags[0];
             self.header.params[3] = flags[1];
@@ -1048,8 +1119,11 @@ impl ShadowGrid {
                             }
                         }
                         None if self.slots[index].tag == (cx, cz) => {
-                            self.slots[index] =
-                                Slot { tag: (EMPTY_TAG, EMPTY_TAG), version: 0, has_glass: false };
+                            self.slots[index] = Slot {
+                                tag: (EMPTY_TAG, EMPTY_TAG),
+                                version: 0,
+                                has_glass: false,
+                            };
                             self.header.slots[index] = [EMPTY_TAG, EMPTY_TAG, 0, 0];
                             self.header_dirty = true;
                             self.mark_sdf_dirty_deferred();
@@ -1059,7 +1133,8 @@ impl ShadowGrid {
                 }
             }
             // Nearest last, so uploads pop from the end in O(1).
-            self.pending.sort_unstable_by_key(|&(d, ..)| std::cmp::Reverse(d));
+            self.pending
+                .sort_unstable_by_key(|&(d, ..)| std::cmp::Reverse(d));
             let mut uploaded = 0;
             while uploaded < UPLOADS_PER_FRAME {
                 let Some((_, cx, cz, _)) = self.pending.pop() else {
@@ -1071,8 +1146,11 @@ impl ShadowGrid {
                 // belongs to that column.
                 let Some(chunk) = world.chunks.get(&(cx, cz)) else {
                     if self.slots[index].tag == (cx, cz) {
-                        self.slots[index] =
-                            Slot { tag: (EMPTY_TAG, EMPTY_TAG), version: 0, has_glass: false };
+                        self.slots[index] = Slot {
+                            tag: (EMPTY_TAG, EMPTY_TAG),
+                            version: 0,
+                            has_glass: false,
+                        };
                         self.header.slots[index] = [EMPTY_TAG, EMPTY_TAG, 0, 0];
                         self.header_dirty = true;
                         self.mark_sdf_dirty_deferred();
@@ -1116,7 +1194,11 @@ impl ShadowGrid {
                         0
                     }
                 };
-                self.slots[index] = Slot { tag: (cx, cz), version, has_glass: glass.is_some() };
+                self.slots[index] = Slot {
+                    tag: (cx, cz),
+                    version,
+                    has_glass: glass.is_some(),
+                };
                 self.header.slots[index] = [cx, cz, column.max_y, glass_top as i32];
                 self.header_dirty = true;
             }
@@ -1161,9 +1243,16 @@ impl ShadowGrid {
 
     /// Records a GPU rebuild of the conservative brick distance field.
     /// Call after [`Self::update`] and before any shadow-grid consumer pass.
-    pub fn encode_distance_field(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder) {
-        if !sdf_rebuild_due(self.sdf_dirty_urgent, self.sdf_dirty_deferred_since, self.frame)
-            || (self.header.params[0] < 0.5 && self.header.params[3] < 0.5)
+    pub fn encode_distance_field(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        if !sdf_rebuild_due(
+            self.sdf_dirty_urgent,
+            self.sdf_dirty_deferred_since,
+            self.frame,
+        ) || (self.header.params[0] < 0.5 && self.header.params[3] < 0.5)
         {
             return;
         }
@@ -1185,7 +1274,14 @@ impl ShadowGrid {
 
         for (index, pipeline) in self.sdf_pipelines.iter().enumerate() {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(["Voxel SDF Occupancy", "Voxel SDF X", "Voxel SDF Y", "Voxel SDF Z"][index]),
+                label: Some(
+                    [
+                        "Voxel SDF Occupancy",
+                        "Voxel SDF X",
+                        "Voxel SDF Y",
+                        "Voxel SDF Z",
+                    ][index],
+                ),
                 timestamp_writes: None,
             });
             pass.set_pipeline(pipeline);
@@ -1210,9 +1306,8 @@ impl ShadowGrid {
 
 fn sdf_rebuild_due(urgent: bool, deferred_since: Option<u64>, frame: u64) -> bool {
     urgent
-        || deferred_since.is_some_and(|since| {
-            frame.saturating_sub(since) >= SDF_DEFERRED_REBUILD_FRAMES
-        })
+        || deferred_since
+            .is_some_and(|since| frame.saturating_sub(since) >= SDF_DEFERRED_REBUILD_FRAMES)
 }
 
 fn sdf_storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -1251,8 +1346,16 @@ mod tests {
     fn sdf_rebuild_scheduling_prioritizes_urgent_and_delays_streaming() {
         assert!(sdf_rebuild_due(true, None, 0));
         assert!(!sdf_rebuild_due(false, None, 100));
-        assert!(!sdf_rebuild_due(false, Some(10), 10 + SDF_DEFERRED_REBUILD_FRAMES - 1));
-        assert!(sdf_rebuild_due(false, Some(10), 10 + SDF_DEFERRED_REBUILD_FRAMES));
+        assert!(!sdf_rebuild_due(
+            false,
+            Some(10),
+            10 + SDF_DEFERRED_REBUILD_FRAMES - 1
+        ));
+        assert!(sdf_rebuild_due(
+            false,
+            Some(10),
+            10 + SDF_DEFERRED_REBUILD_FRAMES
+        ));
     }
 
     #[test]
@@ -1275,9 +1378,18 @@ mod tests {
         assert_eq!(column(1, 1) & COLUMN_HEIGHT_MASK, 3);
         assert_eq!(column(0, 0), 0);
         // Stone column: stone top; nothing below it, so the wall is stone too.
-        assert_eq!(column(3, 5) >> COLUMN_TOP_SHIFT & 0xff, crate::constants::TEX_STONE as u32);
-        assert_eq!(column(3, 5) >> COLUMN_WALL_SHIFT, crate::constants::TEX_STONE as u32);
-        assert_eq!(column(1, 1) >> COLUMN_TOP_SHIFT & 0xff, crate::constants::TEX_LEAVES as u32);
+        assert_eq!(
+            column(3, 5) >> COLUMN_TOP_SHIFT & 0xff,
+            crate::constants::TEX_STONE as u32
+        );
+        assert_eq!(
+            column(3, 5) >> COLUMN_WALL_SHIFT,
+            crate::constants::TEX_STONE as u32
+        );
+        assert_eq!(
+            column(1, 1) >> COLUMN_TOP_SHIFT & 0xff,
+            crate::constants::TEX_LEAVES as u32
+        );
         assert_eq!(bits.words[BIT_WORDS + COLUMNS + tile_index(3, 5)], 71);
         assert_eq!(bits.words[BIT_WORDS + COLUMNS + tile_index(1, 1)], 3);
     }
@@ -1316,7 +1428,8 @@ mod tests {
     fn shadow_mask_shader_parses_and_validates() {
         let source = shadow_mask_source();
         assert!(source.contains("fn trace_sun("));
-        let module = wgpu::naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{e:?}"));
+        let module =
+            wgpu::naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{e:?}"));
         wgpu::naga::valid::Validator::new(
             wgpu::naga::valid::ValidationFlags::all(),
             wgpu::naga::valid::Capabilities::all(),
@@ -1329,7 +1442,8 @@ mod tests {
     fn gi_shader_parses_and_validates() {
         let source = gi_source();
         assert!(source.contains("fn gi_hit_radiance("));
-        let module = wgpu::naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{e:?}"));
+        let module =
+            wgpu::naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{e:?}"));
         wgpu::naga::valid::Validator::new(
             wgpu::naga::valid::ValidationFlags::all(),
             wgpu::naga::valid::Capabilities::all(),
@@ -1364,35 +1478,54 @@ mod tests {
         }
         assert!(shader.contains(&format!("slots: array<vec4<i32>, {}>", SHADOW_SLOTS)));
         assert!(shader.contains(&format!("const GLASS_OFFSET: u32 = {GLASS_OFFSET}u;")));
-        assert!(shader.contains(&format!("const GLASS_SLOT_WORDS: u32 = {GLASS_WORDS_PER_SLOT}u;")));
+        assert!(shader.contains(&format!(
+            "const GLASS_SLOT_WORDS: u32 = {GLASS_WORDS_PER_SLOT}u;"
+        )));
         assert!(shader.contains(&format!("const GLASS_PLANE_WORDS: u32 = {BIT_WORDS}u;")));
         for shader in [
             include_str!("../shaders/terrain.wgsl"),
             include_str!("../shaders/water.wgsl"),
             include_str!("../shaders/voxel_sdf.wgsl"),
         ] {
-            assert!(shader.contains(&format!("const SDF_DIM: i32 = {SDF_DIM};")) || shader.contains(&format!("const SDF_DIM: u32 = {SDF_DIM}u;")));
+            assert!(
+                shader.contains(&format!("const SDF_DIM: i32 = {SDF_DIM};"))
+                    || shader.contains(&format!("const SDF_DIM: u32 = {SDF_DIM}u;"))
+            );
             assert!(shader.contains(&format!("const SDF_OFFSET: u32 = {SDF_OFFSET}u;")));
         }
         assert_eq!(SDF_DISTANCE_OFFSET, SDF_OFFSET + SDF_HEADER_WORDS);
-        for shader in [include_str!("../shaders/terrain.wgsl"), include_str!("../shaders/voxel_sdf.wgsl")] {
-            assert!(shader.contains(&format!("const SDF_EMPTY_FLAG: u32 = 0x{SDF_EMPTY_FLAG:08x}u;")));
-            assert!(shader.contains(&format!("const SDF_FULL_FLAG: u32 = 0x{SDF_FULL_FLAG:08x}u;")));
+        for shader in [
+            include_str!("../shaders/terrain.wgsl"),
+            include_str!("../shaders/voxel_sdf.wgsl"),
+        ] {
+            assert!(shader.contains(&format!(
+                "const SDF_EMPTY_FLAG: u32 = 0x{SDF_EMPTY_FLAG:08x}u;"
+            )));
+            assert!(shader.contains(&format!(
+                "const SDF_FULL_FLAG: u32 = 0x{SDF_FULL_FLAG:08x}u;"
+            )));
         }
-        assert!(include_str!("../shaders/voxel_sdf.wgsl")
-            .contains(&format!("const SDF_RADIUS: i32 = {SDF_RADIUS};")));
+        assert!(
+            include_str!("../shaders/voxel_sdf.wgsl")
+                .contains(&format!("const SDF_RADIUS: i32 = {SDF_RADIUS};"))
+        );
         let water = include_str!("../shaders/water.wgsl");
         assert!(water.contains(&format!("const FAR_GRID_CHUNKS: i32 = {FAR_GRID_CHUNKS};")));
-        assert!(water.contains(&format!("const FAR_SLOT_WORDS: u32 = {FAR_HEIGHTS_PER_SLOT}u;")));
+        assert!(water.contains(&format!(
+            "const FAR_SLOT_WORDS: u32 = {FAR_HEIGHTS_PER_SLOT}u;"
+        )));
         assert!(water.contains("far_grid.params.y"));
         let mask = include_str!("../shaders/shadow_mask.wgsl");
         assert!(mask.contains(&format!("const FAR_GRID_CHUNKS: i32 = {FAR_GRID_CHUNKS};")));
-        assert!(mask.contains(&format!("const FAR_SLOT_WORDS: u32 = {FAR_HEIGHTS_PER_SLOT}u;")));
+        assert!(mask.contains(&format!(
+            "const FAR_SLOT_WORDS: u32 = {FAR_HEIGHTS_PER_SLOT}u;"
+        )));
         assert!(mask.contains(&format!("const FAR_MAX_STEPS: i32 = {FAR_MAX_STEPS};")));
         assert!(mask.contains(&format!("slots: array<vec4<i32>, {FAR_SLOTS}>")));
         assert_eq!(FAR_SLOTS_OFFSET, 16);
-        assert!(include_str!("../shaders/terrain.wgsl")
-            .contains(&format!("const NEAR_RAY_DISTANCE: f32 = {NEAR_RAY_DISTANCE:.1};")));
+        assert!(include_str!("../shaders/terrain.wgsl").contains(&format!(
+            "const NEAR_RAY_DISTANCE: f32 = {NEAR_RAY_DISTANCE:.1};"
+        )));
     }
 
     #[test]
@@ -1413,11 +1546,19 @@ mod tests {
                     let nearest_occupied = occupied_bricks
                         .iter()
                         .filter(|&&(_, oy, _)| oy >= y)
-                        .map(|&(ox, oy, oz)| x.abs_diff(ox).max(y.abs_diff(oy)).max(z.abs_diff(oz)) as u32)
+                        .map(|&(ox, oy, oz)| {
+                            x.abs_diff(ox).max(y.abs_diff(oy)).max(z.abs_diff(oz)) as u32
+                        })
                         .min()
                         .unwrap_or(SDF_DISTANCE_CAP);
-                    let expected = boundary_distance.min(nearest_occupied).min(SDF_DISTANCE_CAP);
-                    assert_eq!(field[sdf_index(x, y, z)], expected, "distance at brick ({x}, {y}, {z})");
+                    let expected = boundary_distance
+                        .min(nearest_occupied)
+                        .min(SDF_DISTANCE_CAP);
+                    assert_eq!(
+                        field[sdf_index(x, y, z)],
+                        expected,
+                        "distance at brick ({x}, {y}, {z})"
+                    );
                 }
             }
         }
@@ -1454,7 +1595,11 @@ mod tests {
                         let source = if (0..SDF_DIM as i32).contains(&sample_axis) {
                             let mut sample = position;
                             sample[axis] = sample_axis;
-                            input[sdf_index(sample[0] as usize, sample[1] as usize, sample[2] as usize)]
+                            input[sdf_index(
+                                sample[0] as usize,
+                                sample[1] as usize,
+                                sample[2] as usize,
+                            )]
                         } else {
                             0
                         };
@@ -1470,7 +1615,10 @@ mod tests {
     /// CPU reference matching the three GPU axis transforms.
     fn reference_distance_field(occupied: &[bool]) -> Vec<u32> {
         assert_eq!(occupied.len(), SDF_CELL_COUNT);
-        let initial: Vec<u32> = occupied.iter().map(|&is_occupied| u32::from(!is_occupied) * SDF_DISTANCE_CAP).collect();
+        let initial: Vec<u32> = occupied
+            .iter()
+            .map(|&is_occupied| u32::from(!is_occupied) * SDF_DISTANCE_CAP)
+            .collect();
         let along_x = distance_transform_axis(&initial, 0);
         let along_y = distance_transform_axis(&along_x, 1);
         distance_transform_axis(&along_y, 2)
@@ -1484,7 +1632,11 @@ mod tests {
         for y in 0..SDF_DIM {
             for z in 0..SDF_DIM {
                 for x in 0..SDF_DIM {
-                    let brick = [origin_brick_xz[0] + x as i32, y as i32, origin_brick_xz[1] + z as i32];
+                    let brick = [
+                        origin_brick_xz[0] + x as i32,
+                        y as i32,
+                        origin_brick_xz[1] + z as i32,
+                    ];
                     let (mut any, mut all) = (false, true);
                     for dy in 0..SDF_BRICK_SIZE {
                         for dz in 0..SDF_BRICK_SIZE {
@@ -1590,7 +1742,8 @@ mod tests {
             });
             if cell & SDF_EMPTY_FLAG != 0 {
                 t = t.max(leap_exit(brick, (cell & 0xffff) as i32 - 1));
-                brick = [0, 1, 2].map(|i| ((origin[i] + sun[i] * (t + STEP_EPSILON)) / 4.0).floor() as i32);
+                brick = [0, 1, 2]
+                    .map(|i| ((origin[i] + sun[i] * (t + STEP_EPSILON)) / 4.0).floor() as i32);
                 t_brick = bounds(brick);
                 continue;
             }
@@ -1598,7 +1751,8 @@ mod tests {
                 return 0.0;
             }
             let brick_exit = t_brick[0].min(t_brick[1]).min(t_brick[2]);
-            let tile = c.words[BIT_WORDS + COLUMNS + tile_index((brick[0] & 3) * 4, (brick[2] & 3) * 4)];
+            let tile =
+                c.words[BIT_WORDS + COLUMNS + tile_index((brick[0] & 3) * 4, (brick[2] & 3) * 4)];
             if y < tile as f32 {
                 let brick_bottom = brick[1] * 4;
                 let mut column = [0, 1].map(|k| {
@@ -1609,7 +1763,8 @@ mod tests {
                 let mut t_column = [0, 1].map(|k| {
                     let axis = k * 2;
                     if moving[axis] {
-                        (column[k] as f32 + if positive[axis] { 1.0 } else { 0.0 } - origin[axis]) * inv[axis]
+                        (column[k] as f32 + if positive[axis] { 1.0 } else { 0.0 } - origin[axis])
+                            * inv[axis]
                     } else {
                         1e30
                     }
@@ -1618,8 +1773,11 @@ mod tests {
                 for _ in 0..8 {
                     *steps += 1;
                     let t_out = t_column[0].min(t_column[1]).min(brick_exit);
-                    let y0 = ((origin[1] + sun[1] * t_in).floor() as i32).max(brick_bottom).max(0);
-                    let y1 = ((origin[1] + sun[1] * (t_out - 1e-4)).floor() as i32).min(brick_bottom + 3);
+                    let y0 = ((origin[1] + sun[1] * t_in).floor() as i32)
+                        .max(brick_bottom)
+                        .max(0);
+                    let y1 = ((origin[1] + sun[1] * (t_out - 1e-4)).floor() as i32)
+                        .min(brick_bottom + 3);
                     if (y0..=y1).any(|y| c.occupied(column[0] & 15, y, column[1] & 15)) {
                         return 0.0;
                     }
@@ -1717,7 +1875,8 @@ mod tests {
                 let exit = leap_exit(brick, (cell & 0xffff) as i32 - 1);
                 t = t.max(exit.0);
                 entry_normal = exit.1;
-                brick = [0, 1, 2].map(|i| ((origin[i] + dir[i] * (t + STEP_EPSILON)) / 4.0).floor() as i32);
+                brick = [0, 1, 2]
+                    .map(|i| ((origin[i] + dir[i] * (t + STEP_EPSILON)) / 4.0).floor() as i32);
                 t_brick = bounds(brick);
                 continue;
             }
@@ -1725,7 +1884,8 @@ mod tests {
                 return Some((t, entry_normal));
             }
             let brick_exit = t_brick[0].min(t_brick[1]).min(t_brick[2]);
-            let tile = c.words[BIT_WORDS + COLUMNS + tile_index((brick[0] & 3) * 4, (brick[2] & 3) * 4)];
+            let tile =
+                c.words[BIT_WORDS + COLUMNS + tile_index((brick[0] & 3) * 4, (brick[2] & 3) * 4)];
             if y < tile as f32 {
                 let brick_bottom = brick[1] * 4;
                 let mut column = [0, 1].map(|k| {
@@ -1736,7 +1896,8 @@ mod tests {
                 let mut t_column = [0, 1].map(|k| {
                     let axis = k * 2;
                     if moving[axis] {
-                        (column[k] as f32 + if positive[axis] { 1.0 } else { 0.0 } - origin[axis]) * inv[axis]
+                        (column[k] as f32 + if positive[axis] { 1.0 } else { 0.0 } - origin[axis])
+                            * inv[axis]
                     } else {
                         1e30
                     }
@@ -1745,9 +1906,14 @@ mod tests {
                 let mut column_normal = entry_normal;
                 for _ in 0..8 {
                     let t_out = t_column[0].min(t_column[1]).min(brick_exit);
-                    let y0 = ((origin[1] + dir[1] * t_in).floor() as i32).max(brick_bottom).max(0);
-                    let y1 = ((origin[1] + dir[1] * (t_out - 1e-4)).floor() as i32).min(brick_bottom + 3);
-                    if let Some(hit_y) = (y0..=y1).find(|&y| c.occupied(column[0] & 15, y, column[1] & 15)) {
+                    let y0 = ((origin[1] + dir[1] * t_in).floor() as i32)
+                        .max(brick_bottom)
+                        .max(0);
+                    let y1 = ((origin[1] + dir[1] * (t_out - 1e-4)).floor() as i32)
+                        .min(brick_bottom + 3);
+                    if let Some(hit_y) =
+                        (y0..=y1).find(|&y| c.occupied(column[0] & 15, y, column[1] & 15))
+                    {
                         return Some(if hit_y == y0 && column_normal[1].abs() < 0.5 {
                             (t_in, column_normal)
                         } else {
@@ -1786,10 +1952,20 @@ mod tests {
 
     /// Ground truth for reflections: cell DDA to the first filled cell, as
     /// (cell, entry face normal).
-    fn reflect_cells(grid: &CpuGrid, origin: [f32; 3], dir: [f32; 3]) -> Option<([i32; 3], [f32; 3])> {
+    fn reflect_cells(
+        grid: &CpuGrid,
+        origin: [f32; 3],
+        dir: [f32; 3],
+    ) -> Option<([i32; 3], [f32; 3])> {
         let mut cell = origin.map(|v| v.floor() as i32);
         let step = dir.map(|d| if d > 0.0 { 1 } else { -1 });
-        let delta = dir.map(|d| if d.abs() > 1e-5 { (1.0 / d).abs() } else { f32::INFINITY });
+        let delta = dir.map(|d| {
+            if d.abs() > 1e-5 {
+                (1.0 / d).abs()
+            } else {
+                f32::INFINITY
+            }
+        });
         let mut t_max = [0, 1, 2].map(|i| {
             if dir[i].abs() <= 1e-5 {
                 f32::INFINITY
@@ -1845,9 +2021,16 @@ mod tests {
         };
         let (mut total, mut hits, mut mismatches) = (0, 0, 0);
         while total < 6000 {
-            let origin = [next() * 64.0 - 32.0, next() * (top - 2.0) + 1.0, next() * 64.0 - 32.0];
-            if grid.occupied(origin[0].floor() as i32, origin[1].floor() as i32, origin[2].floor() as i32)
-                != Some(false)
+            let origin = [
+                next() * 64.0 - 32.0,
+                next() * (top - 2.0) + 1.0,
+                next() * 64.0 - 32.0,
+            ];
+            if grid.occupied(
+                origin[0].floor() as i32,
+                origin[1].floor() as i32,
+                origin[2].floor() as i32,
+            ) != Some(false)
             {
                 continue;
             }
@@ -1866,9 +2049,15 @@ mod tests {
                 mismatches += usize::from(fast != truth);
             }
         }
-        println!("{total} reflection rays, {hits} hits, {mismatches} mismatches over both variants");
+        println!(
+            "{total} reflection rays, {hits} hits, {mismatches} mismatches over both variants"
+        );
         assert!(hits > 1000, "too few hits: {hits} of {total}");
-        assert!(mismatches * 1000 <= total * 2, "{mismatches} of {} traces disagree", total * 2);
+        assert!(
+            mismatches * 1000 <= total * 2,
+            "{mismatches} of {} traces disagree",
+            total * 2
+        );
     }
 
     /// Line-for-line port of `trace_far` in shadow_mask.wgsl (with the
@@ -1881,7 +2070,11 @@ mod tests {
         skip_first: bool,
         skips: bool,
     ) -> f32 {
-        let top = far.values().flat_map(|h| h[..16].iter().copied()).max().unwrap_or(0) as f32;
+        let top = far
+            .values()
+            .flat_map(|h| h[..16].iter().copied())
+            .max()
+            .unwrap_or(0) as f32;
         let moving = [0, 2].map(|i| sun[i].abs() > 1e-5);
         let positive = [0, 2].map(|i| sun[i] > 0.0);
         let inv = [0, 1].map(|k| if moving[k] { 1.0 / sun[k * 2] } else { 1.0 });
@@ -1969,7 +2162,10 @@ mod tests {
             for (brick, &height) in heights[..16].iter().enumerate() {
                 let (bx, bz) = ((brick % 4) as i32, (brick / 4) as i32);
                 let expected = (0..16)
-                    .map(|i| c.words[BIT_WORDS + column_index(bx * 4 + i % 4, bz * 4 + i / 4)] & COLUMN_HEIGHT_MASK)
+                    .map(|i| {
+                        c.words[BIT_WORDS + column_index(bx * 4 + i % 4, bz * 4 + i / 4)]
+                            & COLUMN_HEIGHT_MASK
+                    })
                     .max()
                     .unwrap();
                 assert_eq!(height, expected, "chunk ({cx}, {cz}) brick column {brick}");
@@ -1996,10 +2192,17 @@ mod tests {
             for _ in 0..3000 {
                 let (x, z) = ((next() * 96.0 - 48.0) as i32, (next() * 96.0 - 48.0) as i32);
                 // The top face of the column: what far pixels mostly show.
-                let Some(y) = (0..grid.top as i32).rev().find(|&y| grid.occupied(x, y, z) == Some(true)) else {
+                let Some(y) = (0..grid.top as i32)
+                    .rev()
+                    .find(|&y| grid.occupied(x, y, z) == Some(true))
+                else {
                     continue;
                 };
-                let pos = [x as f32 + next() * 0.98 + 0.01, y as f32 + 1.0, z as f32 + next() * 0.98 + 0.01];
+                let pos = [
+                    x as f32 + next() * 0.98 + 0.01,
+                    y as f32 + 1.0,
+                    z as f32 + next() * 0.98 + 0.01,
+                ];
                 let normal = [0.0, 1.0, 0.0];
                 let truth = trace_cells(&grid, pos, normal, sun, &mut 0);
                 let origin = [pos[0], pos[1] + 0.01, pos[2]];
@@ -2015,16 +2218,34 @@ mod tests {
             "{total} far rays: {agree} agree with exact rays ({false_shadow} false shadows), \
              {skip_mismatches} skip mismatches"
         );
-        assert_eq!(skip_mismatches, 0, "the chunk and tile skips must not change any result");
-        assert!(agree * 100 >= total * 95, "far shadows agree on only {agree} of {total} rays");
+        assert_eq!(
+            skip_mismatches, 0,
+            "the chunk and tile skips must not change any result"
+        );
+        assert!(
+            agree * 100 >= total * 95,
+            "far shadows agree on only {agree} of {total} rays"
+        );
     }
 
     /// Plain 3-D DDA over every cell: the ground truth.
-    fn trace_cells(grid: &CpuGrid, pos: [f32; 3], normal: [f32; 3], sun: [f32; 3], steps: &mut usize) -> f32 {
+    fn trace_cells(
+        grid: &CpuGrid,
+        pos: [f32; 3],
+        normal: [f32; 3],
+        sun: [f32; 3],
+        steps: &mut usize,
+    ) -> f32 {
         let origin = [0, 1, 2].map(|i| pos[i] + normal[i] * 0.01);
         let mut cell = origin.map(|v| v.floor() as i32);
         let step = sun.map(|d| if d > 0.0 { 1 } else { -1 });
-        let delta = sun.map(|d| if d.abs() > 1e-5 { (1.0 / d).abs() } else { f32::INFINITY });
+        let delta = sun.map(|d| {
+            if d.abs() > 1e-5 {
+                (1.0 / d).abs()
+            } else {
+                f32::INFINITY
+            }
+        });
         let mut t_max = [0, 1, 2].map(|i| {
             if sun[i].abs() <= 1e-5 {
                 f32::INFINITY
@@ -2069,7 +2290,13 @@ mod tests {
         let grid = CpuGrid { columns, top };
         let origin_brick_xz = [-32, -32];
         let sdf = cells_for_grid(&grid, origin_brick_xz);
-        let normals = [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
+        let normals = [
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+        ];
         let mut rng = 0x1234_5678u32;
         let mut next = || {
             rng ^= rng << 13;
@@ -2129,7 +2356,10 @@ mod tests {
                 mismatches += usize::from(truth != fast || truth != fast_sdf);
             }
         }
-        assert!(total > 2000 && shadowed > 200, "too few samples: {total}, {shadowed} shadowed");
+        assert!(
+            total > 2000 && shadowed > 200,
+            "too few samples: {total}, {shadowed} shadowed"
+        );
         println!(
             "{total} rays, {shadowed} shadowed, {mismatches} mismatches; \
              average steps: cell DDA {:.1}, brick tracer without cells {:.1}, with cells {:.1}",
@@ -2137,7 +2367,10 @@ mod tests {
             column_steps as f32 / total as f32,
             sdf_steps as f32 / total as f32
         );
-        assert!(sdf_steps * 3 < cell_steps, "the brick tracer should take far fewer steps");
+        assert!(
+            sdf_steps * 3 < cell_steps,
+            "the brick tracer should take far fewer steps"
+        );
         assert!(
             mismatches * 1000 <= total,
             "{mismatches} of {total} rays disagree with the reference"
@@ -2157,7 +2390,10 @@ mod tests {
                 columns.insert((cx, cz), column_bits(&chunk));
             }
         }
-        let grid = CpuGrid { columns, top: 201.0 };
+        let grid = CpuGrid {
+            columns,
+            top: 201.0,
+        };
         let origin_brick_xz = [-32, -32];
         let sdf = cells_for_grid(&grid, origin_brick_xz);
         let position = [1.5, 100.5, 8.5];
@@ -2165,7 +2401,15 @@ mod tests {
         let sun = [1.0, 0.0, 0.0];
         let mut reference_steps = 0;
         let mut sdf_steps = 0;
-        let reference = trace_bricks(&grid, position, normal, sun, 1e9, None, &mut reference_steps);
+        let reference = trace_bricks(
+            &grid,
+            position,
+            normal,
+            sun,
+            1e9,
+            None,
+            &mut reference_steps,
+        );
         let accelerated = trace_bricks(
             &grid,
             position,
@@ -2177,7 +2421,10 @@ mod tests {
         );
 
         assert_eq!(accelerated, reference);
-        assert!(sdf_steps < reference_steps, "SDF steps {sdf_steps} should be below {reference_steps}");
+        assert!(
+            sdf_steps < reference_steps,
+            "SDF steps {sdf_steps} should be below {reference_steps}"
+        );
     }
 
     #[test]
@@ -2241,7 +2488,11 @@ mod tests {
                                 for dx in 0..SDF_BRICK_SIZE {
                                     let local_x = ((brick_x * SDF_BRICK_SIZE + dx) & 15) as i32;
                                     let local_z = ((brick_z * SDF_BRICK_SIZE + dz) & 15) as i32;
-                                    if columns.occupied(local_x, y as i32 * SDF_BRICK_SIZE + dy, local_z) {
+                                    if columns.occupied(
+                                        local_x,
+                                        y as i32 * SDF_BRICK_SIZE + dy,
+                                        local_z,
+                                    ) {
                                         occupied_brick = true;
                                         break 'cells;
                                     }
@@ -2277,7 +2528,9 @@ mod tests {
         queue.submit(Some(encoder.finish()));
 
         let (tx, rx) = std::sync::mpsc::channel();
-        readback.slice(..).map_async(wgpu::MapMode::Read, move |result| tx.send(result).unwrap());
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| tx.send(result).unwrap());
         device
             .poll(wgpu::PollType::Wait {
                 submission_index: None,

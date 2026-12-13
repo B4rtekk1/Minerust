@@ -1,4 +1,6 @@
-use crate::core::block::BlockType;
+use crate::core::block::{
+    BlockType, SHAPE_EPS, face_axis, face_is_boundary, neighbour_covers_face, own_face_is_covered,
+};
 use crate::core::vertex::{OutlineVertex, Vertex};
 
 /// Adds a single quad (two triangles) to the vertex and index buffers.
@@ -182,7 +184,28 @@ fn append_ao_quad_indices(indices: &mut Vec<u32>, base_idx: u32, ao: [u8; 4]) {
 
 #[cfg(test)]
 mod tests {
-    use super::append_ao_quad_indices;
+    use super::{append_ao_quad_indices, build_block_outline};
+    use crate::core::block::BlockType;
+    use crate::core::vertex::OutlineVertex;
+
+    const AIR: [BlockType; 6] = [BlockType::Air; 6];
+
+    /// Extracts `(start, end)` for every outline segment. Each segment is
+    /// stored as four vertices `[a, a, b, b]`.
+    fn segments(vertices: &[OutlineVertex]) -> Vec<([f32; 3], [f32; 3])> {
+        vertices
+            .chunks_exact(4)
+            .map(|chunk| (chunk[0].position, chunk[2].position))
+            .collect()
+    }
+
+    fn axis_range(vertices: &[OutlineVertex], axis: usize) -> (f32, f32) {
+        vertices
+            .iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), vertex| {
+                (lo.min(vertex.position[axis]), hi.max(vertex.position[axis]))
+            })
+    }
 
     #[test]
     fn ao_selects_the_alternate_diagonal_when_it_is_smoother() {
@@ -198,6 +221,98 @@ mod tests {
         append_ao_quad_indices(&mut indices, 0, [3; 4]);
 
         assert_eq!(indices, vec![0, 1, 2, 0, 2, 3]);
+    }
+
+    #[test]
+    fn full_cube_outline_covers_the_whole_cell() {
+        let (vertices, indices) = build_block_outline(0, 0, 0, BlockType::Stone, AIR);
+
+        // Six faces, four edges each, four vertices per edge.
+        assert_eq!(vertices.len(), 6 * 4 * 4);
+        assert_eq!(indices.len(), 6 * 4 * 6);
+
+        // Each face is nudged outwards by the outline pad.
+        for axis in 0..3 {
+            let (lo, hi) = axis_range(&vertices, axis);
+            assert!((lo + 0.005).abs() < 1e-3, "axis {axis} starts at {lo}");
+            assert!((hi - 1.005).abs() < 1e-3, "axis {axis} ends at {hi}");
+        }
+    }
+
+    #[test]
+    fn slab_outline_follows_the_half_cell_shape() {
+        let (vertices, _) = build_block_outline(0, 0, 0, BlockType::WoodSlab, AIR);
+
+        // A bottom slab is flat: nothing reaches the top of the cell.
+        let (min_y, max_y) = axis_range(&vertices, 1);
+        assert!(min_y >= -0.01, "slab outline dips to {min_y}");
+        assert!((max_y - 0.505).abs() < 1e-3, "slab outline tops at {max_y}");
+
+        // Horizontal extent is still the full block.
+        for axis in [0, 2] {
+            let (lo, hi) = axis_range(&vertices, axis);
+            assert!((lo + 0.005).abs() < 1e-3);
+            assert!((hi - 1.005).abs() < 1e-3);
+        }
+
+        let (vertices, _) = build_block_outline(0, 0, 0, BlockType::WoodVerticalSlabX, AIR);
+        let (min_x, max_x) = axis_range(&vertices, 0);
+        let (min_y, max_y) = axis_range(&vertices, 1);
+        assert!((min_x + 0.005).abs() < 1e-3);
+        assert!((max_x - 0.505).abs() < 1e-3);
+        assert!((min_y + 0.005).abs() < 1e-3);
+        assert!((max_y - 1.005).abs() < 1e-3);
+    }
+
+    #[test]
+    fn outline_skips_faces_hidden_by_neighbours() {
+        let (full, _) = build_block_outline(0, 0, 0, BlockType::WoodSlab, AIR);
+
+        // A solid block below hides the slab's bottom face.
+        let mut below = AIR;
+        below[2] = BlockType::Stone;
+        let (bottom_hidden, _) = build_block_outline(0, 0, 0, BlockType::WoodSlab, below);
+        assert_eq!(full.len() - bottom_hidden.len(), 4 * 4);
+
+        // Walled in on every side, only the exposed top face is outlined.
+        let (boxed_in, _) =
+            build_block_outline(0, 0, 0, BlockType::WoodSlab, [BlockType::Stone; 6]);
+        assert_eq!(boxed_in.len(), 4 * 4);
+    }
+
+    #[test]
+    fn stairs_outline_has_no_internal_seam() {
+        let (vertices, _) = build_block_outline(0, 0, 0, BlockType::WoodStairs, AIR);
+        let segments = segments(&vertices);
+
+        let near = |value: f32, expected: f32| (value - expected).abs() < 2e-3;
+        let is_step_edge = |(a, b): &([f32; 3], [f32; 3])| {
+            near(a[0], 1.005)
+                && near(b[0], 1.005)
+                && near(a[1], 0.5)
+                && near(b[1], 0.5)
+                && near(a[2].min(b[2]), 0.0)
+                && near(a[2].max(b[2]), 0.5)
+        };
+        // The seam between the two boxes at y = 0.5 would run from z = 0.5
+        // to z = 1.0 on the +X face; it must be merged away.
+        let is_internal_seam = |(a, b): &([f32; 3], [f32; 3])| {
+            near(a[0], 1.005)
+                && near(b[0], 1.005)
+                && near(a[1], 0.5)
+                && near(b[1], 0.5)
+                && near(a[2].min(b[2]), 0.5)
+                && near(a[2].max(b[2]), 1.0)
+        };
+
+        assert!(
+            segments.iter().any(is_step_edge),
+            "the lower step's exposed edge should be outlined"
+        );
+        assert!(
+            !segments.iter().any(is_internal_seam),
+            "the seam between the stair boxes should not be outlined"
+        );
     }
 }
 
@@ -263,79 +378,82 @@ pub fn build_crosshair() -> (Vec<Vertex>, Vec<u32>) {
     (vertices, indices)
 }
 
-/// Builds a screen-space thick outline for a single block at `(x, y, z)`.
+/// Builds a screen-space thick outline for the highlighted block.
 ///
-/// Only the exposed (visible) faces are outlined — faces that have no
-/// solid neighbor in the given direction. Each edge is emitted as a small
-/// quad so the shader can expand it into a thick line in screen space.
+/// Full cubes are outlined along every exposed face. Partial blocks (stairs
+/// and slabs) are outlined along the boundary of their shape boxes: coplanar
+/// box faces are merged first, so internal seams are not drawn.
 ///
-/// # Arguments
-/// * `x`, `y`, `z` - Block grid position.
-/// * `visible_faces` - A bitmask or six booleans indicating which of the
-///   six faces (+X, -X, +Y, -Y, +Z, -Z) have no solid neighbor.
+/// `neighbors` are the blocks adjacent to the six cell faces in the order
+/// `[-X, +X, -Y, +Y, -Z, +Z]`.
 pub fn build_block_outline(
     x: i32,
     y: i32,
     z: i32,
-    visible_faces: [bool; 6], // [+X, -X, +Y, -Y, +Z, -Z]
+    block: BlockType,
+    neighbors: [BlockType; 6],
 ) -> (Vec<OutlineVertex>, Vec<u32>) {
-    let pad = 0.005; // smaller pad for face outlines
-    let min_x = x as f32 - pad;
-    let min_y = y as f32 - pad;
-    let min_z = z as f32 - pad;
-    let max_x = x as f32 + 1.0 + pad;
-    let max_y = y as f32 + 1.0 + pad;
-    let max_z = z as f32 + 1.0 + pad;
+    if block == BlockType::Air {
+        return (Vec::new(), Vec::new());
+    }
+
+    /// One visible face of a shape box, in its plane's 2-D tangent coords.
+    #[derive(Clone, Copy)]
+    struct FaceRect {
+        face: usize,
+        plane: f32,
+        min: [f32; 2],
+        max: [f32; 2],
+    }
+
+    fn tangent_axes(axis: usize) -> (usize, usize) {
+        match axis {
+            0 => (1, 2),
+            1 => (0, 2),
+            _ => (0, 1),
+        }
+    }
+
+    fn face_point(origin: [f32; 3], axis: usize, plane: f32, u: f32, v: f32) -> [f32; 3] {
+        match axis {
+            0 => [plane, origin[1] + u, origin[2] + v],
+            1 => [origin[0] + u, plane, origin[2] + v],
+            _ => [origin[0] + u, origin[1] + v, plane],
+        }
+    }
+
+    let mut rects: Vec<FaceRect> = Vec::new();
+    for bounds in block.collision_boxes() {
+        for (face, &neighbor) in neighbors.iter().enumerate() {
+            if own_face_is_covered(block, bounds, face) {
+                continue;
+            }
+            if face_is_boundary(&bounds.min, &bounds.max, face)
+                && (!block.should_render_face_against(neighbor)
+                    || neighbour_covers_face(neighbor, &bounds.min, &bounds.max, face))
+            {
+                continue;
+            }
+            let axis = face_axis(face);
+            let plane = if face.is_multiple_of(2) {
+                bounds.min[axis]
+            } else {
+                bounds.max[axis]
+            };
+            let (u_axis, v_axis) = tangent_axes(axis);
+            rects.push(FaceRect {
+                face,
+                plane,
+                min: [bounds.min[u_axis], bounds.min[v_axis]],
+                max: [bounds.max[u_axis], bounds.max[v_axis]],
+            });
+        }
+    }
 
     let packed_color = Vertex::pack_color_rgba([1.0, 0.9, 0.2, 0.95]);
     let half_width_px = 1.5;
-
-    // Each face: 4 corners + 4 edges forming a square outline.
-    // Order: [+X, -X, +Y, -Y, +Z, -Z]
-    let face_corners: [[[f32; 3]; 4]; 6] = [
-        // +X face
-        [
-            [max_x, min_y, min_z],
-            [max_x, max_y, min_z],
-            [max_x, max_y, max_z],
-            [max_x, min_y, max_z],
-        ],
-        // -X face
-        [
-            [min_x, min_y, max_z],
-            [min_x, max_y, max_z],
-            [min_x, max_y, min_z],
-            [min_x, min_y, min_z],
-        ],
-        // +Y face
-        [
-            [min_x, max_y, min_z],
-            [min_x, max_y, max_z],
-            [max_x, max_y, max_z],
-            [max_x, max_y, min_z],
-        ],
-        // -Y face
-        [
-            [min_x, min_y, max_z],
-            [min_x, min_y, min_z],
-            [max_x, min_y, min_z],
-            [max_x, min_y, max_z],
-        ],
-        // +Z face
-        [
-            [min_x, min_y, max_z],
-            [max_x, min_y, max_z],
-            [max_x, max_y, max_z],
-            [min_x, max_y, max_z],
-        ],
-        // -Z face
-        [
-            [max_x, min_y, min_z],
-            [min_x, min_y, min_z],
-            [min_x, max_y, min_z],
-            [max_x, max_y, min_z],
-        ],
-    ];
+    let pad = 0.005;
+    let origin = [x as f32, y as f32, z as f32];
 
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
@@ -373,19 +491,78 @@ pub fn build_block_outline(
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     };
 
-    for (face_idx, &visible) in visible_faces.iter().enumerate() {
-        if !visible {
-            continue;
+    // Merge visible coplanar rectangles (faces of the same box or of two
+    // adjacent boxes) so their shared seam is not outlined.
+    let mut groups: Vec<Vec<FaceRect>> = Vec::new();
+    for rect in rects {
+        if let Some(group) = groups.iter_mut().find(|group| {
+            group[0].face == rect.face && (group[0].plane - rect.plane).abs() < SHAPE_EPS
+        }) {
+            group.push(rect);
+        } else {
+            groups.push(vec![rect]);
         }
-        let corners = &face_corners[face_idx];
-        push_segment(corners[0], corners[1]);
-        push_segment(corners[1], corners[2]);
-        push_segment(corners[2], corners[3]);
-        push_segment(corners[3], corners[0]);
+    }
+
+    for group in groups {
+        let face = group[0].face;
+        let axis = face_axis(face);
+        let sign = if face.is_multiple_of(2) { -1.0 } else { 1.0 };
+        let plane = group[0].plane + sign * pad;
+
+        let mut us = Vec::new();
+        let mut vs = Vec::new();
+        for rect in &group {
+            us.push(rect.min[0]);
+            us.push(rect.max[0]);
+            vs.push(rect.min[1]);
+            vs.push(rect.max[1]);
+        }
+        us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        vs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        us.dedup_by(|a, b| (*a - *b).abs() < SHAPE_EPS);
+        vs.dedup_by(|a, b| (*a - *b).abs() < SHAPE_EPS);
+
+        let covered = |i: usize, j: usize| -> bool {
+            if i + 1 >= us.len() || j + 1 >= vs.len() {
+                return false;
+            }
+            let u = (us[i] + us[i + 1]) * 0.5;
+            let v = (vs[j] + vs[j + 1]) * 0.5;
+            group.iter().any(|rect| {
+                u > rect.min[0] + SHAPE_EPS
+                    && u < rect.max[0] - SHAPE_EPS
+                    && v > rect.min[1] + SHAPE_EPS
+                    && v < rect.max[1] - SHAPE_EPS
+            })
+        };
+
+        for i in 0..us.len().saturating_sub(1) {
+            for j in 0..vs.len().saturating_sub(1) {
+                if !covered(i, j) {
+                    continue;
+                }
+                let (u0, u1, v0, v1) = (us[i], us[i + 1], vs[j], vs[j + 1]);
+                let point = |u: f32, v: f32| face_point(origin, axis, plane, u, v);
+                if i == 0 || !covered(i - 1, j) {
+                    push_segment(point(u0, v0), point(u0, v1));
+                }
+                if i + 1 == us.len() - 1 || !covered(i + 1, j) {
+                    push_segment(point(u1, v0), point(u1, v1));
+                }
+                if j == 0 || !covered(i, j - 1) {
+                    push_segment(point(u0, v0), point(u1, v0));
+                }
+                if j + 1 == vs.len() - 1 || !covered(i, j + 1) {
+                    push_segment(point(u0, v1), point(u1, v1));
+                }
+            }
+        }
     }
 
     (vertices, indices)
 }
+
 /// Builds a simple block-based player model at the given world position and yaw.
 ///
 /// The model consists of eight axis-aligned boxes (head, torso, two arms, two
@@ -410,16 +587,24 @@ pub fn build_item_model(position: [f32; 3], block: BlockType, yaw: f32) -> (Vec<
     let half = 0.11;
     let (sin_yaw, cos_yaw) = yaw.sin_cos();
     let corners = [
-        (-half, -half, -half), (half, -half, -half), (half, half, -half), (-half, half, -half),
-        (-half, -half, half), (half, -half, half), (half, half, half), (-half, half, half),
+        (-half, -half, -half),
+        (half, -half, -half),
+        (half, half, -half),
+        (-half, half, -half),
+        (-half, -half, half),
+        (half, -half, half),
+        (half, half, half),
+        (-half, half, half),
     ];
     let transformed: Vec<[f32; 3]> = corners
         .iter()
-        .map(|&(dx, dy, dz)| [
-            position[0] + dx * cos_yaw - dz * sin_yaw,
-            position[1] + dy,
-            position[2] + dx * sin_yaw + dz * cos_yaw,
-        ])
+        .map(|&(dx, dy, dz)| {
+            [
+                position[0] + dx * cos_yaw - dz * sin_yaw,
+                position[1] + dy,
+                position[2] + dx * sin_yaw + dz * cos_yaw,
+            ]
+        })
         .collect();
     // Corner order follows the player model's outward-facing winding.
     let faces = [

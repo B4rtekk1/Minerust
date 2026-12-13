@@ -101,6 +101,8 @@ pub struct GpuFrameProfile {
     pub opaque_ms: f32,
     pub depth_resolve_ms: f32,
     pub hiz_ms: f32,
+    pub clouds_march_ms: f32,
+    pub clouds_composite_ms: f32,
     pub water_ms: f32,
     pub composite_ms: f32,
     pub ui_ms: f32,
@@ -139,6 +141,8 @@ impl GpuProfileLog {
         s.opaque_ms += p.opaque_ms;
         s.depth_resolve_ms += p.depth_resolve_ms;
         s.hiz_ms += p.hiz_ms;
+        s.clouds_march_ms += p.clouds_march_ms;
+        s.clouds_composite_ms += p.clouds_composite_ms;
         s.water_ms += p.water_ms;
         s.composite_ms += p.composite_ms;
         s.ui_ms += p.ui_ms;
@@ -151,10 +155,12 @@ impl GpuProfileLog {
         crate::logger::log(
             crate::logger::LogLevel::Info,
             &format!(
-                "GPU avg over {} frames: frame {:.3} ms, opaque {:.3}, water {:.3}, composite {:.3}, cull {:.3}, hiz {:.3}",
+                "GPU avg over {} frames: frame {:.3} ms, opaque {:.3}, clouds {:.3} march + {:.3} composite, water {:.3}, composite {:.3}, cull {:.3}, hiz {:.3}",
                 self.frames,
                 s.frame_ms / n,
                 s.opaque_ms / n,
+                s.clouds_march_ms / n,
+                s.clouds_composite_ms / n,
                 s.water_ms / n,
                 s.composite_ms / n,
                 s.cull_ms / n,
@@ -168,7 +174,7 @@ impl GpuProfileLog {
     }
 }
 
-const GPU_TIMESTAMP_COUNT: u32 = 16;
+const GPU_TIMESTAMP_COUNT: u32 = 20;
 const GPU_TIMESTAMP_READBACKS: usize = 4;
 
 struct GpuTimestampReadback {
@@ -287,6 +293,8 @@ impl GpuTimestampProfiler {
                         opaque_ms: ms(2, 3) as f32,
                         depth_resolve_ms: ms(4, 5) as f32,
                         hiz_ms: ms(6, 7) as f32,
+                        clouds_march_ms: ms(16, 17) as f32,
+                        clouds_composite_ms: ms(18, 19) as f32,
                         water_ms: ms(8, 9) as f32,
                         composite_ms: ms(10, 11) as f32,
                         ui_ms: ms(12, 13) as f32,
@@ -416,9 +424,14 @@ pub struct State {
     pub inventory_cursor_vertex_buffer: Option<wgpu::Buffer>,
     pub inventory_cursor_index_buffer: Option<wgpu::Buffer>,
     /// Targeted-block outline geometry, rebuilt only when the block or its
-    /// visible faces change: (block, faces), vertex buffer, index buffer,
-    /// index count.
-    pub outline_mesh: Option<((i32, i32, i32, [bool; 6]), wgpu::Buffer, wgpu::Buffer, u32)>,
+    /// neighbours change: (block position and type, neighbour types), vertex
+    /// buffer, index buffer, index count.
+    pub outline_mesh: Option<(
+        (i32, i32, i32, minerust::BlockType, [minerust::BlockType; 6]),
+        wgpu::Buffer,
+        wgpu::Buffer,
+        u32,
+    )>,
 
     // -------------------------------------------------------------------------
     // Uniforms and bind groups
@@ -795,9 +808,8 @@ pub struct State {
 /// Gathering all read queries in one pass minimizes the time the lock is held
 /// and avoids repeated acquisitions across the `update` method.
 pub struct WorldSnapshot {
-    /// Result of the block raycast: `(hit_x, hit_y, hit_z, face_nx, face_ny, face_nz)`,
-    /// or `None` if the ray missed or no mouse button is held.
-    pub raycast_result: Option<(i32, i32, i32, i32, i32, i32)>,
+    /// Result of the block raycast, or `None` if the ray missed.
+    pub raycast_result: Option<minerust::RaycastHit>,
     /// Block type at the raycasted position, or `None` if the ray missed.
     pub target_block: Option<minerust::BlockType>,
     /// Block type at the camera eye position (used for the underwater effect).
@@ -893,7 +905,8 @@ mod depth_resolve_tests {
     #[test]
     fn god_rays_shader_parses_and_validates() {
         let source = minerust::render::shadow_grid::god_rays_source();
-        let module = wgpu::naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{e:?}"));
+        let module =
+            wgpu::naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{e:?}"));
         wgpu::naga::valid::Validator::new(
             wgpu::naga::valid::ValidationFlags::all(),
             wgpu::naga::valid::Capabilities::all(),

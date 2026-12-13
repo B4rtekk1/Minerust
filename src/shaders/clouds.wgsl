@@ -27,10 +27,10 @@ struct Uniforms {
 
 const CLOUD_BASE_MIN: f32 = 128.0;
 const CLOUD_BASE_ABOVE_WATER: f32 = 92.0;
-const CLOUD_VOLUME_HEIGHT: f32 = 190.0;
-const CLOUD_MAX_DISTANCE: f32 = 1800.0;
-const CLOUD_STEPS: i32 = 32;
-const LIGHT_STEPS: i32 = 3;
+const CLOUD_VOLUME_HEIGHT: f32 = 110.0;
+const CLOUD_MAX_DISTANCE: f32 = 1200.0;
+const CLOUD_STEPS: i32 = 48;
+const LIGHT_STEPS: i32 = 2;
 
 fn hash11(p: f32) -> f32 {
     var x = fract(p * 0.1031);
@@ -84,27 +84,29 @@ fn cloud_density(world_pos: vec3<f32>, cloud_base: f32, wind: vec2<f32>, rain: f
 
     let advected = world_pos + vec3<f32>(wind.x, 0.0, wind.y) * 48.0;
     let horizontal = advected.xz;
-    let broad = weather_map(horizontal * 0.0028);
+    // Keep cloud puffs small and separated, like the blocky scattered clouds
+    // seen in the reference sky.
+    // A broad weather mask controls where clouds can form; a much finer body
+    // field breaks it into separate, compact cumulus puffs.
+    let broad = weather_map(horizontal * 0.010);
     let warp = vec2<f32>(
-        value_noise2(horizontal * 0.004 + vec2<f32>(23.7, 8.1)),
-        value_noise2(horizontal * 0.004 + vec2<f32>(5.2, 31.4)),
+        value_noise2(horizontal * 0.060 + vec2<f32>(23.7, 8.1)),
+        value_noise2(horizontal * 0.060 + vec2<f32>(5.2, 31.4)),
     ) - vec2<f32>(0.5);
-    let shaped = weather_map((horizontal + warp * 115.0) * 0.0035);
-    let coverage = smoothstep(0.36 - rain * 0.10, 0.72 - rain * 0.12, broad);
+    let shaped = weather_map((horizontal + warp * 8.0) * 0.060);
+    let coverage = smoothstep(0.30 - rain * 0.08, 0.68 - rain * 0.10, broad);
     let cloud_field = shaped * 0.78 + broad * 0.22;
-    let base_threshold = mix(0.58, 0.43, coverage);
+    let base_threshold = mix(0.76, 0.68, coverage);
 
     let vertical = clamp(h / CLOUD_VOLUME_HEIGHT, 0.0, 1.0);
     let lower_profile = smoothstep(0.0, 0.14, vertical)
         * (1.0 - smoothstep(0.62, 1.0, vertical));
-    let upper_profile = smoothstep(0.56, 0.72, vertical)
-        * (1.0 - smoothstep(0.90, 1.0, vertical));
-    let profile = max(lower_profile, upper_profile * 0.8);
+    let profile = lower_profile;
 
-    let detail = value_noise3(advected * vec3<f32>(0.018, 0.034, 0.018));
+    let detail = value_noise3(advected * vec3<f32>(0.055, 0.075, 0.055));
     let erosion = (1.0 - detail) * mix(0.13, 0.045, coverage);
-    let density = smoothstep(base_threshold, base_threshold + 0.14, cloud_field - erosion)
-        * profile * min(coverage * 1.65, 1.0);
+    let density = smoothstep(base_threshold, base_threshold + 0.055, cloud_field - erosion)
+        * profile * min(coverage * 1.15, 0.82);
     return density;
 }
 
@@ -161,7 +163,7 @@ fn raymarch_clouds(pixel: vec2<u32>) -> vec4<f32> {
                 }
             }
             let sun_transmittance = exp(-light_depth * 1.7);
-            let sample_alpha = 1.0 - exp(-density * step_len * 0.027);
+            let sample_alpha = 1.0 - exp(-density * step_len * 0.009);
             let direct = sun_transmittance * max(sun_dir.y * 0.65 + 0.35, 0.12);
             let powder = 1.0 - exp(-density * 2.2);
             let phase = 0.22 + 0.78 * pow(max(dot(ray_dir, sun_dir), 0.0), 5.0);

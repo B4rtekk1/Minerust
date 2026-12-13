@@ -108,14 +108,12 @@ impl GpuFaceMesher {
     }
 
     /// Returns true only for subchunks represented entirely by full terrain
-    /// cubes. Water and the two custom meshes retain their CPU implementation.
+    /// cubes. Water and partial shapes retain their CPU implementation.
     pub fn supports(snapshot: &SubchunkMeshSnapshot) -> bool {
-        snapshot.block_cache.iter().all(|block| {
-            !matches!(
-                block,
-                BlockType::Water | BlockType::DeadBush | BlockType::WoodStairs
-            )
-        })
+        snapshot
+            .block_cache
+            .iter()
+            .all(|block| !block.is_water() && !block.is_partial())
     }
 
     /// Counts the output capacity using the same visibility rules as the GPU.

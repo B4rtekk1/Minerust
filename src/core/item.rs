@@ -119,6 +119,7 @@ pub struct ItemRegistry {
     definitions: Vec<ItemDefinition>,
     by_key: HashMap<&'static str, ItemId>,
     by_block: HashMap<BlockType, ItemId>,
+    by_family: HashMap<String, ItemId>,
     loot_by_block: HashMap<BlockType, LootTable>,
     start_inventory: Vec<(ItemId, u16)>,
 }
@@ -178,10 +179,14 @@ struct StartEntry {
 }
 
 impl ItemRegistry {
-    fn new(entries: Vec<(&'static str, &'static str, u16, ItemKind)>, start_inventory: Vec<(ItemId, u16)>) -> Self {
+    fn new(
+        entries: Vec<(&'static str, &'static str, u16, ItemKind)>,
+        start_inventory: Vec<(ItemId, u16)>,
+    ) -> Self {
         let mut definitions = Vec::with_capacity(entries.len());
         let mut by_key = HashMap::with_capacity(entries.len());
         let mut by_block = HashMap::with_capacity(entries.len());
+        let mut by_family = HashMap::with_capacity(entries.len());
         for (key, display_name, max_stack, kind) in entries {
             let id = ItemId(definitions.len() as u32);
             definitions.push(ItemDefinition {
@@ -194,6 +199,7 @@ impl ItemRegistry {
             by_key.insert(key, id);
             if let ItemKind::Block { block } = kind {
                 by_block.insert(block, id);
+                by_family.entry(block.family().to_string()).or_insert(id);
             }
         }
         let mut loot_by_block = HashMap::with_capacity(by_block.len());
@@ -214,6 +220,7 @@ impl ItemRegistry {
             definitions,
             by_key,
             by_block,
+            by_family,
             loot_by_block,
             start_inventory,
         }
@@ -236,7 +243,10 @@ impl ItemRegistry {
                 Err(error) => {
                     log(
                         LogLevel::Error,
-                        &format!("Mod `{}`: items.json ignored, it is invalid: {error}", pack.id),
+                        &format!(
+                            "Mod `{}`: items.json ignored, it is invalid: {error}",
+                            pack.id
+                        ),
                     );
                     continue;
                 }
@@ -304,16 +314,18 @@ impl ItemRegistry {
             .collect::<Vec<_>>();
         let start = start_entries
             .into_iter()
-            .filter_map(|entry| match entries.iter().position(|e| e.0 == entry.item) {
-                Some(id) => Some((ItemId(id as u32), entry.count)),
-                None => {
-                    log(
-                        LogLevel::Error,
-                        &format!("Start inventory item `{}` is not defined", entry.item),
-                    );
-                    None
-                }
-            })
+            .filter_map(
+                |entry| match entries.iter().position(|e| e.0 == entry.item) {
+                    Some(id) => Some((ItemId(id as u32), entry.count)),
+                    None => {
+                        log(
+                            LogLevel::Error,
+                            &format!("Start inventory item `{}` is not defined", entry.item),
+                        );
+                        None
+                    }
+                },
+            )
             .collect();
         Self::new(entries, start)
     }
@@ -331,7 +343,10 @@ impl ItemRegistry {
     }
 
     pub fn item_for_block(&self, block: BlockType) -> Option<ItemId> {
-        self.by_block.get(&block).copied()
+        self.by_block
+            .get(&block)
+            .or_else(|| self.by_family.get(block.family()))
+            .copied()
     }
 
     pub fn new_stack(&self, item: ItemId, count: u16) -> ItemStack {
@@ -350,21 +365,30 @@ impl ItemRegistry {
     }
 
     pub fn roll_block_loot(&self, block: BlockType) -> Vec<ItemStack> {
-        self.loot_for_block(block)
-            .into_iter()
-            .flat_map(|table| &table.entries)
-            .filter_map(|entry| {
-                (rand::random::<u8>() % 100 < entry.chance_percent)
-                    .then(|| self.new_stack(entry.item, entry.min))
-            })
-            .collect()
+        if let Some(table) = self.loot_for_block(block) {
+            return table
+                .entries
+                .iter()
+                .filter_map(|entry| {
+                    (rand::random::<u8>() % 100 < entry.chance_percent)
+                        .then(|| self.new_stack(entry.item, entry.min))
+                })
+                .collect();
+        }
+        // Orientation variants share one item: a placed north-facing stair
+        // drops the family's base item again.
+        self.item_for_block(block)
+            .map(|item| vec![self.new_stack(item, 1)])
+            .unwrap_or_default()
     }
 }
 
 /// The item registry, loaded on first use from every content pack.
 pub fn item_registry() -> &'static ItemRegistry {
     static REGISTRY: OnceLock<ItemRegistry> = OnceLock::new();
-    REGISTRY.get_or_init(|| ItemRegistry::from_layers(&content::read_layers("items.json", EMBEDDED_ITEMS_JSON)))
+    REGISTRY.get_or_init(|| {
+        ItemRegistry::from_layers(&content::read_layers("items.json", EMBEDDED_ITEMS_JSON))
+    })
 }
 
 #[cfg(test)]
@@ -384,9 +408,14 @@ mod tests {
     fn json_defines_every_glass_block_and_starting_stacks() {
         let registry = item_registry();
         for block in BlockType::all().filter(|b| b.is_glass()) {
-            let id = registry.item_for_block(block).expect("glass item registered");
+            let id = registry
+                .item_for_block(block)
+                .expect("glass item registered");
             assert!(
-                registry.start_inventory().iter().any(|&(item, _)| item == id),
+                registry
+                    .start_inventory()
+                    .iter()
+                    .any(|&(item, _)| item == id),
                 "{block:?} missing from the start inventory"
             );
         }
@@ -428,7 +457,10 @@ mod tests {
         assert_eq!(registry.get(ruby_id).max_stack, 64);
         let brick = registry.get(registry.resolve("ruby:stone_brick").unwrap());
         assert_eq!(brick.placeable_block(), Some(BlockType::Stone));
-        assert_eq!(registry.get(registry.resolve("ruby:ghost").unwrap()).kind, ItemKind::Generic);
+        assert_eq!(
+            registry.get(registry.resolve("ruby:ghost").unwrap()).kind,
+            ItemKind::Generic
+        );
         assert!(registry.start_inventory().contains(&(ruby_id, 3)));
     }
 

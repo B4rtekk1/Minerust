@@ -156,11 +156,13 @@ impl Bench {
             let mut frame: Vec<f32> = gpu.iter().map(|p| p.frame_ms).collect();
             frame.sort_by(f32::total_cmp);
             out += &format!(
-                "\nGPU (ms, avg)  frame {:.2} (p99 {:.2})  cull {:.2}  opaque {:.2}  depth resolve {:.2}  hi-z {:.2}  water {:.2}  composite {:.2}  ui {:.2}  text {:.2}\n",
+                "\nGPU (ms, avg)  frame {:.2} (p99 {:.2})  cull {:.2}  opaque {:.2}  clouds march {:.2}  clouds composite {:.2}  depth resolve {:.2}  hi-z {:.2}  water {:.2}  composite {:.2}  ui {:.2}  text {:.2}\n",
                 avg(|p| p.frame_ms),
                 percentile(&frame, 0.99),
                 avg(|p| p.cull_ms),
                 avg(|p| p.opaque_ms),
+                avg(|p| p.clouds_march_ms),
+                avg(|p| p.clouds_composite_ms),
                 avg(|p| p.depth_resolve_ms),
                 avg(|p| p.hiz_ms),
                 avg(|p| p.water_ms),

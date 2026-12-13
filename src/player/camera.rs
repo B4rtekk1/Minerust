@@ -8,6 +8,18 @@ use crate::world::World;
 const JUMP_BUFFER_TIME: f32 = 0.14;
 const CROUCH_EDGE_EPSILON: f32 = 0.001;
 
+/// Result of a block raycast.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RaycastHit {
+    /// Coordinates of the block that was hit.
+    pub block: [i32; 3],
+    /// Adjacent cell on the side the ray entered, where a block is placed.
+    pub place: [i32; 3],
+    /// Hit point relative to `block`, each component in `0..=1`. Placement
+    /// uses this to pick the half of the target cell a partial block fills.
+    pub local: [f32; 3],
+}
+
 /// First-person camera that doubles as the player's physical body.
 ///
 /// Owns the player's world-space position, look angles, and physics state.
@@ -335,16 +347,18 @@ impl Camera {
         for bx in min_x..=max_x {
             for by in min_y..=max_y {
                 for bz in min_z..=max_z {
-                    if world.is_solid(bx, by, bz) {
-                        if check_intersection_with_height(
+                    let block = world.get_block(bx, by, bz);
+                    if block.is_solid()
+                        && check_intersection_with_shape(
                             Vec3::new(x, y, z),
                             player_height,
                             bx,
                             by,
                             bz,
-                        ) {
-                            return true;
-                        }
+                            block,
+                        )
+                    {
+                        return true;
                     }
                 }
             }
@@ -458,35 +472,47 @@ impl Camera {
     /// Casts a ray from the eye position along the look direction and returns
     /// the first solid block hit within `max_dist` world units.
     ///
-    /// Steps along the ray in increments of `0.1` units. Returns
-    /// `Some((hit_x, hit_y, hit_z, prev_x, prev_y, prev_z))` where the first
-    /// three components are the coordinates of the block that was hit and the
-    /// last three are the coordinates of the last empty block before the hit
-    /// (used for block placement). Returns `None` if no solid block is found
-    /// within `max_dist`.
-    pub fn raycast(&self, world: &World, max_dist: f32) -> Option<(i32, i32, i32, i32, i32, i32)> {
+    /// Steps along the ray in increments of `0.1` units. The returned
+    /// [`RaycastHit`] carries the hit block, the adjacent placement cell and
+    /// the hit point inside the block, which placement uses to choose which
+    /// part of the cell a partial block should occupy.
+    pub fn raycast(&self, world: &World, max_dist: f32) -> Option<RaycastHit> {
         let dir = self.look_direction();
         let eye = self.eye_position();
         let mut pos = Vec3::new(eye.x, eye.y, eye.z);
         let step = 0.1;
-        let mut prev = (
-            pos.x.floor() as i32,
-            pos.y.floor() as i32,
-            pos.z.floor() as i32,
-        );
 
         for _ in 0..(max_dist / step) as i32 {
             pos += dir * step;
-            let current = (
+            let current = [
                 pos.x.floor() as i32,
                 pos.y.floor() as i32,
                 pos.z.floor() as i32,
-            );
-            if current != prev {
-                if world.is_solid(current.0, current.1, current.2) {
-                    return Some((current.0, current.1, current.2, prev.0, prev.1, prev.2));
-                }
-                prev = current;
+            ];
+            let block = world.get_block(current[0], current[1], current[2]);
+            if !block.is_solid() {
+                continue;
+            }
+            let local = [
+                pos.x - current[0] as f32,
+                pos.y - current[1] as f32,
+                pos.z - current[2] as f32,
+            ];
+            if block.intersects_point(local) {
+                let normal = block.face_normal_at_point(local);
+                return Some(RaycastHit {
+                    block: current,
+                    place: [
+                        current[0] + normal[0],
+                        current[1] + normal[1],
+                        current[2] + normal[2],
+                    ],
+                    local: [
+                        local[0].clamp(0.0, 1.0),
+                        local[1].clamp(0.0, 1.0),
+                        local[2].clamp(0.0, 1.0),
+                    ],
+                });
             }
         }
         None
@@ -526,14 +552,20 @@ fn check_intersection_with_height(
     by: i32,
     bz: i32,
 ) -> bool {
-    let player_width = PLAYER_WIDTH;
+    check_intersection_with_shape(pos, player_height, bx, by, bz, BlockType::Stone)
+}
 
-    let block_min_x = bx as f32;
-    let block_max_x = (bx + 1) as f32;
-    let block_min_y = by as f32;
-    let block_max_y = (by + 1) as f32;
-    let block_min_z = bz as f32;
-    let block_max_z = (bz + 1) as f32;
+/// AABB test against every collision box of `block` (one full cube for
+/// ordinary blocks, half-cells for slabs and stairs).
+fn check_intersection_with_shape(
+    pos: Vec3,
+    player_height: f32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    block: BlockType,
+) -> bool {
+    let player_width = PLAYER_WIDTH;
 
     let player_min_x = pos.x - player_width;
     let player_max_x = pos.x + player_width;
@@ -542,17 +574,51 @@ fn check_intersection_with_height(
     let player_min_z = pos.z - player_width;
     let player_max_z = pos.z + player_width;
 
-    player_max_x > block_min_x
-        && player_min_x < block_max_x
-        && player_max_y > block_min_y
-        && player_min_y < block_max_y
-        && player_max_z > block_min_z
-        && player_min_z < block_max_z
+    block.collision_boxes().iter().any(|shape| {
+        let block_min_x = bx as f32 + shape.min[0];
+        let block_max_x = bx as f32 + shape.max[0];
+        let block_min_y = by as f32 + shape.min[1];
+        let block_max_y = by as f32 + shape.max[1];
+        let block_min_z = bz as f32 + shape.min[2];
+        let block_max_z = bz as f32 + shape.max[2];
+
+        player_max_x > block_min_x
+            && player_min_x < block_max_x
+            && player_max_y > block_min_y
+            && player_min_y < block_max_y
+            && player_max_z > block_min_z
+            && player_min_z < block_max_z
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raycast_reports_the_hit_point_and_skips_empty_slab_half() {
+        use crate::core::chunk::Chunk;
+
+        let mut world = World::new_empty_with_seed(1);
+        let mut chunk = Chunk::new(0, 0);
+        chunk.set_block_raw(3, 0, 0, BlockType::WoodSlab);
+        chunk.rebuild_metadata();
+        world.chunks.insert((0, 0), chunk);
+
+        let eye_height = 1.62;
+        // Looking horizontally (+X) through the solid lower half of the slab.
+        let camera = Camera::new((0.5, 0.25 - eye_height, 0.5));
+        let hit = camera
+            .raycast(&world, 5.0)
+            .expect("lower slab half is solid");
+        assert_eq!(hit.block, [3, 0, 0]);
+        assert_eq!(hit.place, [2, 0, 0]);
+        assert!((hit.local[1] - 0.25).abs() < 1e-4, "{:?}", hit.local);
+
+        // The empty upper half does not block the ray.
+        let camera = Camera::new((0.5, 0.75 - eye_height, 0.5));
+        assert!(camera.raycast(&world, 5.0).is_none());
+    }
 
     #[test]
     fn crouch_floor_support_tracks_player_footprint_edge() {

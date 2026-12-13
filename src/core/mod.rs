@@ -11,8 +11,11 @@ pub use quad::PackedQuad;
 pub mod mobs;
 
 pub use biome::Biome;
-pub use block::BlockType;
+pub use block::{Axis, BlockBox, BlockShape, BlockType, Facing, Half};
 pub use chunk::{Chunk, SubChunk, SubChunkStorage};
-pub use item::{FoodItem, ItemDefinition, ItemId, ItemKind, ItemRegistry, ItemStack, ItemState, LootEntry, LootTable, ToolItem, ToolType, item_registry};
+pub use item::{
+    FoodItem, ItemDefinition, ItemId, ItemKind, ItemRegistry, ItemStack, ItemState, LootEntry,
+    LootTable, ToolItem, ToolType, item_registry,
+};
 pub use uniforms::{GpuSubchunk, PendingCopy, Uniforms, UploadBatch};
 pub use vertex::Vertex;

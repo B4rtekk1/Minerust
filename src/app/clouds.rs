@@ -123,10 +123,20 @@ impl CloudRenderer {
         );
     }
 
-    pub(super) fn encode_march(&self, encoder: &mut CommandEncoder) {
+    pub(super) fn encode_march(
+        &self,
+        encoder: &mut CommandEncoder,
+        timestamp_query_set: Option<&wgpu::QuerySet>,
+    ) {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Volumetric Clouds Ray March"),
-            timestamp_writes: None,
+            timestamp_writes: timestamp_query_set.map(|query_set| {
+                wgpu::ComputePassTimestampWrites {
+                    query_set,
+                    beginning_of_pass_write_index: Some(16),
+                    end_of_pass_write_index: Some(17),
+                }
+            }),
         });
         pass.set_pipeline(&self.march_pipeline);
         pass.set_bind_group(0, &self.march_bind_group, &[]);
@@ -138,6 +148,7 @@ impl CloudRenderer {
         encoder: &mut CommandEncoder,
         color_target: &TextureView,
         resolve_target: Option<&TextureView>,
+        timestamp_query_set: Option<&wgpu::QuerySet>,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Volumetric Clouds Composite"),
@@ -150,6 +161,13 @@ impl CloudRenderer {
                     store: wgpu::StoreOp::Store,
                 },
             })],
+            timestamp_writes: timestamp_query_set.map(|query_set| {
+                wgpu::RenderPassTimestampWrites {
+                    query_set,
+                    beginning_of_pass_write_index: Some(18),
+                    end_of_pass_write_index: Some(19),
+                }
+            }),
             ..Default::default()
         });
         pass.set_pipeline(&self.composite_pipeline);

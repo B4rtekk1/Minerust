@@ -65,18 +65,28 @@ mod shader_utils;
 
 pub use constants::*;
 pub use constants::{get_chunk_worker_count, get_mesh_worker_count};
-pub use core::{Biome, BlockType, Chunk, FoodItem, ItemDefinition, ItemId, ItemKind, ItemRegistry, ItemStack, ItemState, LootEntry, LootTable, SubChunk, SubChunkStorage, ToolItem, ToolType, Uniforms, Vertex, item_registry};
-pub use player::{Camera, DiggingState, FurnaceInventory, InputState, Inventory, InventoryAction, InventoryTransactionResult, InventoryUiState, PlayerInventory, PlayerSlot, SlotRule};
+pub use core::{
+    Axis, Biome, BlockBox, BlockShape, BlockType, Chunk, Facing, FoodItem, Half, ItemDefinition,
+    ItemId, ItemKind, ItemRegistry, ItemStack, ItemState, LootEntry, LootTable, SubChunk,
+    SubChunkStorage, ToolItem, ToolType, Uniforms, Vertex, item_registry,
+};
+pub use player::{
+    Camera, DiggingState, FurnaceInventory, InputState, Inventory, InventoryAction,
+    InventoryTransactionResult, InventoryUiState, PlayerInventory, PlayerSlot, RaycastHit,
+    SlotRule,
+};
 pub use render::{
     AABB, DrawIndirect, IndirectBufferBudget, IndirectManager, MeshLoader, PackedQuad, SubchunkKey,
     add_greedy_quad, add_quad, build_block_outline, build_crosshair, build_item_model,
-    build_player_model,
-    extract_frustum_planes, generate_texture_atlas, load_texture_atlas_from_file,
+    build_player_model, extract_frustum_planes, generate_texture_atlas,
+    load_texture_atlas_from_file,
 };
-pub use save::{DEFAULT_WORLD_FILE, SavedInventory, SavedItemStack, SavedWorld, load_world, save_world};
+pub use save::{
+    DEFAULT_WORLD_FILE, SavedInventory, SavedItemStack, SavedWorld, load_world, save_world,
+};
 pub use vertex::OutlineVertex;
-pub use world::{block_for_item, drop_for_block, EntityId, ItemEntity};
 pub use world::{
     ChunkGenResult, ChunkGenerator, ChunkLoader, GenerationConfig, GeneratorVersion, QualityLevel,
     World, WorldPreset,
 };
+pub use world::{EntityId, ItemEntity, block_for_item, drop_for_block};

@@ -1,10 +1,13 @@
 use crate::constants::*;
 use crate::core::biome::Biome;
-use crate::core::block::{BlockType, GLASS_MATERIAL_BASE, MAX_BLOCK_TYPES};
+use crate::core::block::{
+    BlockType, GLASS_MATERIAL_BASE, MAX_BLOCK_TYPES, face_is_boundary, neighbour_covers_face,
+    own_face_is_covered,
+};
 use crate::core::chunk::Chunk;
 use crate::render::quad::{PackedQuad, emit_packed_quad};
-use crate::world::generator::{ChunkGenerator, GeneratorVersion};
 use crate::world::generation::GenerationConfig;
+use crate::world::generator::{ChunkGenerator, GeneratorVersion};
 use crate::world::skylight;
 use parking_lot::{Mutex, RwLock};
 use rand::random;
@@ -107,7 +110,7 @@ pub struct SubchunkMeshSnapshot {
     pub subchunk_y: i32,
     pub mesh_version: u64,
     pub has_blocks: bool,
-    pub has_stairs: bool,
+    pub has_partial_blocks: bool,
     pub has_light_emission: bool,
     /// Climate tint palette index of each column of the meshed chunk,
     /// indexed `x * CHUNK_SIZE + z`.
@@ -130,7 +133,7 @@ impl Default for SubchunkMeshSnapshot {
             subchunk_y: 0,
             mesh_version: 0,
             has_blocks: false,
-            has_stairs: false,
+            has_partial_blocks: false,
             has_light_emission: false,
             tint_cache: [0; (CHUNK_SIZE * CHUNK_SIZE) as usize],
             block_cache: [BlockType::Air; MESH_CACHE_LEN],
@@ -180,11 +183,7 @@ impl World {
             seed,
             generator_version,
             generation,
-            generator: ChunkGenerator::with_version_and_config(
-                seed,
-                generator_version,
-                generation,
-            ),
+            generator: ChunkGenerator::with_version_and_config(seed, generator_version, generation),
             instance_id: {
                 static NEXT_WORLD_ID: std::sync::atomic::AtomicU64 =
                     std::sync::atomic::AtomicU64::new(1);
@@ -696,13 +695,12 @@ impl World {
     /// hash-map access — they always hit the cache.  Blocks in unloaded
     /// neighboring chunks default to `Water` below sea level and `Air` above.
     ///
-    /// ## 2. WoodStairs (custom geometry, pre-pass)
+    /// ## 2. Partial shapes (custom geometry, pre-pass)
     ///
-    /// Stair blocks require non-axis-aligned geometry (two horizontally
-    /// stacked half-blocks) that cannot be expressed as a single full-face
-    /// quad. They are rendered as individual packed descriptors in a
-    /// dedicated pre-pass loop and then **excluded** from the greedy meshing
-    /// loop via an explicit `continue`.
+    /// Stairs and slabs do not fill their cell, so they cannot be expressed
+    /// as greedy-merged full faces. Their boxes are rendered as individual
+    /// packed descriptors in a dedicated pre-pass loop and then **excluded**
+    /// from the greedy meshing loop via an explicit `continue`.
     ///
     /// ## 3. Greedy meshing (main pass, 6 face directions)
     ///
@@ -714,7 +712,7 @@ impl World {
     ///    Water blocks are handled specially: they are emitted immediately as
     ///    individual quads rather than entering the mask (no greedy merging for
     ///    water, since water faces never share the same texture/color).
-    ///    Stair blocks are also skipped here (already handled above).
+    ///    Stairs and slabs are also skipped here (already handled above).
     ///
     /// b. **Greedy merges** – scans the mask in row-major order.  Starting
     ///    from each active cell, extends a rectangle first along `d2` (width)
@@ -793,12 +791,14 @@ impl World {
         snapshot.subchunk_y = subchunk_y;
         snapshot.mesh_version = mesh_version;
         snapshot.has_blocks = false;
-        snapshot.has_stairs = false;
+        snapshot.has_partial_blocks = false;
         snapshot.has_light_emission = false;
         snapshot.tint_cache = [0; (CHUNK_SIZE * CHUNK_SIZE) as usize];
         // `light_media` and `light_sky_height` are fully overwritten below;
         // emission is sparse, so it needs an explicit reset.
-        snapshot.light_media.resize(skylight::LIGHT_LEN, skylight::MEDIUM_AIR);
+        snapshot
+            .light_media
+            .resize(skylight::LIGHT_LEN, skylight::MEDIUM_AIR);
         snapshot.light_emission.resize(skylight::LIGHT_LEN, 0);
         snapshot.light_emission.fill(0);
         snapshot
@@ -806,7 +806,7 @@ impl World {
             .resize(skylight::LIGHT_SIZE * skylight::LIGHT_SIZE, -1);
 
         let mut has_blocks = false;
-        let mut has_stairs = false;
+        let mut has_partial_blocks = false;
         let mut has_light_emission = false;
 
         // Resolve the nine columns once, rather than hashing for every voxel.
@@ -901,9 +901,9 @@ impl World {
                     {
                         has_blocks = true;
                     }
-                    has_stairs |= block == BlockType::WoodStairs;
-                    snapshot.block_cache
-                        [(px * MESH_CACHE_HEIGHT + py) * MESH_CACHE_SIZE + pz] = block;
+                    has_partial_blocks |= block.is_partial();
+                    snapshot.block_cache[(px * MESH_CACHE_HEIGHT + py) * MESH_CACHE_SIZE + pz] =
+                        block;
                 }
             }
         }
@@ -916,7 +916,7 @@ impl World {
         }
 
         snapshot.has_blocks = has_blocks;
-        snapshot.has_stairs = has_stairs;
+        snapshot.has_partial_blocks = has_partial_blocks;
         snapshot.has_light_emission = has_light_emission;
         true
     }
@@ -1014,8 +1014,9 @@ impl World {
             light_scratch.solve_block_light(&snapshot.light_media, &snapshot.light_emission);
         }
         let light: &[u8] = &light_scratch.sky;
-        let block_light: Option<&[u8]> =
-            snapshot.has_light_emission.then_some(&light_scratch.block[..]);
+        let block_light: Option<&[u8]> = snapshot
+            .has_light_emission
+            .then_some(&light_scratch.block[..]);
         let light_at = |wx: i32, wy: i32, wz: i32| -> Option<u8> {
             let rx = (wx - base_x + skylight::LIGHT_PAD) as usize;
             let ry = (wy - base_y + skylight::LIGHT_PAD) as usize;
@@ -1317,266 +1318,139 @@ impl World {
             }
         }
 
-        // Custom shapes (currently stairs) still describe their corners
-        // explicitly, but write the compact descriptor immediately.
-        let emit_corner_quad = |quads: &mut Vec<PackedQuad>,
-                                v0: [f32; 3],
-                                v1: [f32; 3],
-                                v2: [f32; 3],
-                                _v3: [f32; 3],
-                                normal: [f32; 3],
-                                light: u8,
-                                material: f32,
-                                _roughness: f32,
-                                _metallic: f32| {
-            let face = if normal[0] < -0.5 {
-                0
-            } else if normal[0] > 0.5 {
-                1
-            } else if normal[1] < -0.5 {
-                2
-            } else if normal[1] > 0.5 {
-                3
-            } else if normal[2] < -0.5 {
-                4
-            } else {
-                5
+        // ── Partial shapes (stairs and slabs) ────────────────────────────── //
+        // These blocks do not fill their cell, so they are emitted here as
+        // explicit box faces and skipped by the greedy pass below. Faces that
+        // touch a neighbouring cell are culled against it; coincident faces
+        // between the shape's own boxes are removed as well.
+        let emit_box_face = |quads: &mut Vec<PackedQuad>,
+                             wx: i32,
+                             wy: i32,
+                             wz: i32,
+                             min: &[f32; 3],
+                             max: &[f32; 3],
+                             face: usize,
+                             material: u8,
+                             light: u8,
+                             block_light: u8,
+                             tint: u8| {
+            let (origin, width, height) = match face {
+                0 => ([min[0], min[1], min[2]], max[2] - min[2], max[1] - min[1]),
+                1 => ([max[0], min[1], max[2]], max[2] - min[2], max[1] - min[1]),
+                2 => ([min[0], min[1], max[2]], max[2] - min[2], max[0] - min[0]),
+                3 => ([min[0], max[1], min[2]], max[2] - min[2], max[0] - min[0]),
+                4 => ([max[0], min[1], min[2]], max[0] - min[0], max[1] - min[1]),
+                5 => ([min[0], min[1], max[2]], max[0] - min[0], max[1] - min[1]),
+                _ => unreachable!(),
             };
-            let centre = [
-                (v0[0] + v1[0] + v2[0]) / 3.0 + normal[0] * 0.01,
-                (v0[1] + v1[1] + v2[1]) / 3.0 + normal[1] * 0.01,
-                (v0[2] + v1[2] + v2[2]) / 3.0 + normal[2] * 0.01,
-            ];
-            let block_light = block_light_at(
-                centre[0].floor() as i32,
-                centre[1].floor() as i32,
-                centre[2].floor() as i32,
-            )
-            .unwrap_or(0);
-            let edge_len = |a: [f32; 3], b: [f32; 3]| {
-                ((a[0] - b[0])
-                    .abs()
-                    .max((a[1] - b[1]).abs())
-                    .max((a[2] - b[2]).abs())
-                    * 2.0)
-                    .round() as u32
-            };
+            let width = (width * 2.0).round().clamp(1.0, 63.0) as u32;
+            let height = (height * 2.0).round().clamp(1.0, 63.0) as u32;
             emit_packed_quad(
                 quads,
                 subchunk_origin,
-                v0,
-                face,
-                edge_len(v0, v1),
-                edge_len(v1, v2),
-                material as u8,
+                [
+                    wx as f32 + origin[0],
+                    wy as f32 + origin[1],
+                    wz as f32 + origin[2],
+                ],
+                face as u8,
+                width,
+                height,
+                material,
                 [7, 7, 7],
                 [3; 4],
                 [light; 4],
                 [block_light; 4],
-                0,
+                tint,
             );
         };
+        let emit_partial_block =
+            |quads: &mut Vec<PackedQuad>, block: BlockType, wx: i32, wy: i32, wz: i32| {
+                let normal = [
+                    [-1, 0, 0],
+                    [1, 0, 0],
+                    [0, -1, 0],
+                    [0, 1, 0],
+                    [0, 0, -1],
+                    [0, 0, 1],
+                ];
+                let own_light = light_at(wx, wy, wz).unwrap_or(skylight::MAX_SKY_LIGHT);
+                let lx = (wx - base_x) as usize;
+                let lz = (wz - base_z) as usize;
+                for bounds in block.collision_boxes() {
+                    let (min, max) = (&bounds.min, &bounds.max);
+                    for (face, normal) in normal.iter().copied().enumerate() {
+                        if own_face_is_covered(block, bounds, face) {
+                            continue;
+                        }
+                        if face_is_boundary(min, max, face) {
+                            let (nx, ny, nz) = (wx + normal[0], wy + normal[1], wz + normal[2]);
+                            let neighbor = get_block_world(nx, ny, nz);
+                            if !block.should_render_face_against(neighbor)
+                                || neighbour_covers_face(neighbor, min, max, face)
+                            {
+                                continue;
+                            }
+                        }
+                        // Sample light just outside the face.
+                        let centre = [
+                            wx as f32 + (min[0] + max[0]) * 0.5 + normal[0] as f32 * 0.01,
+                            wy as f32 + (min[1] + max[1]) * 0.5 + normal[1] as f32 * 0.01,
+                            wz as f32 + (min[2] + max[2]) * 0.5 + normal[2] as f32 * 0.01,
+                        ];
+                        let sx = centre[0].floor() as i32;
+                        let sy = centre[1].floor() as i32;
+                        let sz = centre[2].floor() as i32;
+                        let light = light_at(sx, sy, sz).unwrap_or(own_light);
+                        let block_light = block_light_at(sx, sy, sz).unwrap_or(0);
+                        let material = block.tex_for_face(face as i32) as u8;
+                        let tint = if crate::core::biome::tint_applies(material) {
+                            snapshot.tint_cache[lx * CHUNK_SIZE as usize + lz]
+                        } else {
+                            0
+                        };
+                        emit_box_face(
+                            quads,
+                            wx,
+                            wy,
+                            wz,
+                            min,
+                            max,
+                            face,
+                            material,
+                            light,
+                            block_light,
+                            tint,
+                        );
+                    }
+                }
+            };
+
+        // ── Pass 1: partial-shape custom geometry ────────────────────────── //
         let empty_face = FaceAttrs::default();
         let mut mask = [empty_face; (CHUNK_SIZE as usize) * (SUBCHUNK_HEIGHT as usize)];
-
-        // ── Pass 1: WoodStairs custom geometry ────────────────────────────── //
-        // Stair blocks are composed of two non-unit-height quads that cannot
-        // be expressed as standard greedy-merged full faces.  They are emitted
-        // here as explicit packed descriptors and excluded from pass 2.
-        // Most subchunks hold no stairs, so the scan is skipped for them.
-        for lx in 0..(if snapshot.has_stairs { CHUNK_SIZE } else { 0 }) {
+        // Most subchunks hold no stairs or slabs, so the scan is skipped.
+        for lx in 0..(if snapshot.has_partial_blocks {
+            CHUNK_SIZE
+        } else {
+            0
+        }) {
             for ly in 0..SUBCHUNK_HEIGHT {
                 for lz in 0..CHUNK_SIZE {
                     let y = base_y + ly;
                     let world_x = base_x + lx;
                     let world_z = base_z + lz;
                     let block = get_block_world(world_x, y, world_z);
-
-                    if block == BlockType::Air {
-                        continue;
-                    }
-
-                    if block == BlockType::WoodStairs {
-                        let x = world_x as f32;
-                        let y_f = y as f32;
-                        let z = world_z as f32;
-                        // Stairs are lit uniformly per face from the open
-                        // cell in front of it (or the stair cell itself).
-                        let own = light_at(world_x, y, world_z).unwrap_or(skylight::MAX_SKY_LIGHT);
-                        let face_light = |dx: i32, dy: i32, dz: i32| {
-                            light_at(world_x + dx, y + dy, world_z + dz).unwrap_or(own)
-                        };
-                        let light_neg_x = face_light(-1, 0, 0);
-                        let light_pos_x = face_light(1, 0, 0);
-                        let light_neg_y = face_light(0, -1, 0);
-                        let light_pos_y = face_light(0, 1, 0);
-                        let light_neg_z = face_light(0, 0, -1);
-                        let light_pos_z = face_light(0, 0, 1);
-                        let tex_top = block.tex_top();
-                        let tex_side = block.tex_side();
-                        let r = block.roughness();
-                        let m = block.metallic();
-
-                        let neighbors = [
-                            get_block_world(world_x - 1, y, world_z), // 0: −X
-                            get_block_world(world_x + 1, y, world_z), // 1: +X
-                            get_block_world(world_x, y - 1, world_z), // 2: −Y
-                            get_block_world(world_x, y + 1, world_z), // 3: +Y
-                            get_block_world(world_x, y, world_z - 1), // 4: −Z
-                            get_block_world(world_x, y, world_z + 1), // 5: +Z
-                        ];
-
-                        // Bottom face (full, conditional on −Y neighbor).
-                        if block.should_render_face_against(neighbors[2]) {
-                            emit_corner_quad(
-                                &mut terrain_quads,
-                                [x, y_f, z + 1.0],
-                                [x, y_f, z],
-                                [x + 1.0, y_f, z],
-                                [x + 1.0, y_f, z + 1.0],
-                                [0.0, -1.0, 0.0],
-                                light_neg_y,
-                                tex_top,
-                                r,
-                                m,
-                            );
-                        }
-                        // Lower half-top (always visible: the step tread at Y+0.5,
-                        // front half Z=[0, 0.5]).
-                        emit_corner_quad(
-                            &mut terrain_quads,
-                            [x, y_f + 0.5, z],
-                            [x, y_f + 0.5, z + 0.5],
-                            [x + 1.0, y_f + 0.5, z + 0.5],
-                            [x + 1.0, y_f + 0.5, z],
-                            [0.0, 1.0, 0.0],
-                            light_pos_y,
-                            tex_top,
-                            r,
-                            m,
-                        );
-                        // Upper full-top (conditional on +Y neighbor).
-                        if block.should_render_face_against(neighbors[3]) {
-                            emit_corner_quad(
-                                &mut terrain_quads,
-                                [x, y_f + 1.0, z + 0.5],
-                                [x, y_f + 1.0, z + 1.0],
-                                [x + 1.0, y_f + 1.0, z + 1.0],
-                                [x + 1.0, y_f + 1.0, z + 0.5],
-                                [0.0, 1.0, 0.0],
-                                light_pos_y,
-                                tex_top,
-                                r,
-                                m,
-                            );
-                        }
-                        // Front face (−Z, lower half only, conditional).
-                        if block.should_render_face_against(neighbors[4]) {
-                            emit_corner_quad(
-                                &mut terrain_quads,
-                                [x + 1.0, y_f, z],
-                                [x, y_f, z],
-                                [x, y_f + 0.5, z],
-                                [x + 1.0, y_f + 0.5, z],
-                                [0.0, 0.0, -1.0],
-                                light_neg_z,
-                                tex_side,
-                                r,
-                                m,
-                            );
-                        }
-                        // Step riser (always visible: the vertical face between
-                        // the lower and upper treads at Z+0.5).
-                        emit_corner_quad(
-                            &mut terrain_quads,
-                            [x + 1.0, y_f + 0.5, z + 0.5],
-                            [x, y_f + 0.5, z + 0.5],
-                            [x, y_f + 1.0, z + 0.5],
-                            [x + 1.0, y_f + 1.0, z + 0.5],
-                            [0.0, 0.0, -1.0],
-                            light_neg_z,
-                            tex_side,
-                            r,
-                            m,
-                        );
-                        // Back face (+Z, full height, conditional).
-                        if block.should_render_face_against(neighbors[5]) {
-                            emit_corner_quad(
-                                &mut terrain_quads,
-                                [x, y_f, z + 1.0],
-                                [x + 1.0, y_f, z + 1.0],
-                                [x + 1.0, y_f + 1.0, z + 1.0],
-                                [x, y_f + 1.0, z + 1.0],
-                                [0.0, 0.0, 1.0],
-                                light_pos_z,
-                                tex_side,
-                                r,
-                                m,
-                            );
-                        }
-                        // Left face (−X): two quads – lower half and upper-back half.
-                        if block.should_render_face_against(neighbors[0]) {
-                            emit_corner_quad(
-                                &mut terrain_quads,
-                                [x, y_f, z],
-                                [x, y_f, z + 1.0],
-                                [x, y_f + 0.5, z + 1.0],
-                                [x, y_f + 0.5, z],
-                                [-1.0, 0.0, 0.0],
-                                light_neg_x,
-                                tex_side,
-                                r,
-                                m,
-                            );
-                            emit_corner_quad(
-                                &mut terrain_quads,
-                                [x, y_f + 0.5, z + 0.5],
-                                [x, y_f + 0.5, z + 1.0],
-                                [x, y_f + 1.0, z + 1.0],
-                                [x, y_f + 1.0, z + 0.5],
-                                [-1.0, 0.0, 0.0],
-                                light_neg_x,
-                                tex_side,
-                                r,
-                                m,
-                            );
-                        }
-                        // Right face (+X): two quads – lower half and upper-back half.
-                        if block.should_render_face_against(neighbors[1]) {
-                            emit_corner_quad(
-                                &mut terrain_quads,
-                                [x + 1.0, y_f, z + 1.0],
-                                [x + 1.0, y_f, z],
-                                [x + 1.0, y_f + 0.5, z],
-                                [x + 1.0, y_f + 0.5, z + 1.0],
-                                [1.0, 0.0, 0.0],
-                                light_pos_x,
-                                tex_side,
-                                r,
-                                m,
-                            );
-                            emit_corner_quad(
-                                &mut terrain_quads,
-                                [x + 1.0, y_f + 0.5, z + 1.0],
-                                [x + 1.0, y_f + 0.5, z + 0.5],
-                                [x + 1.0, y_f + 1.0, z + 0.5],
-                                [x + 1.0, y_f + 1.0, z + 1.0],
-                                [1.0, 0.0, 0.0],
-                                light_pos_x,
-                                tex_side,
-                                r,
-                                m,
-                            );
-                        }
-                        continue; // skip greedy pass for this block
+                    if block.is_partial() {
+                        emit_partial_block(&mut terrain_quads, block, world_x, y, world_z);
                     }
                 }
             }
         }
 
         // Distant variant (`SubchunkMeshes::terrain_far`): the same faces
-        // merged with relaxed rules. Stair quads (pass 1) are shared.
-        let stair_quad_count = terrain_quads.len();
+        // merged with relaxed rules. Partial-shape quads (pass 1) are shared.
+        let partial_quad_count = terrain_quads.len();
         let mut terrain_far_quads: Vec<PackedQuad> = Vec::new();
         let mut far_mask = [empty_face; (CHUNK_SIZE as usize) * (SUBCHUNK_HEIGHT as usize)];
 
@@ -1671,8 +1545,8 @@ impl World {
                                     // whose corners differ least, so the
                                     // surface folds with the flow.
                                     let quad = water_quads.last_mut().unwrap();
-                                    let along_02 = drops[0].abs_diff(drops[2])
-                                        <= drops[1].abs_diff(drops[3]);
+                                    let along_02 =
+                                        drops[0].abs_diff(drops[2]) <= drops[1].abs_diff(drops[3]);
                                     quad.origin_and_face = (quad.origin_and_face & !(1 << 30))
                                         | (u32::from(!along_02) << 30);
                                     // Sloped streams keep their exact shape
@@ -1687,8 +1561,8 @@ impl World {
                             continue;
                         }
 
-                        // Skip Air and Stairs (handled in pass 1 or by transparency).
-                        if block == BlockType::Air || block == BlockType::WoodStairs {
+                        // Skip Air and partial shapes (handled in pass 1).
+                        if block == BlockType::Air || block.is_partial() {
                             continue;
                         }
 
@@ -2027,14 +1901,14 @@ impl World {
         }
 
         // The far sets replace the whole near sets, so they also carry the
-        // shared stair quads and the (already merged) water side faces.
+        // shared partial-shape quads and the (already merged) water side faces.
         water_far_quads.extend(
             water_quads
                 .iter()
                 .filter(|quad| quad.face() != 3 || quad.material() >= GLASS_MATERIAL_BASE)
                 .copied(),
         );
-        terrain_far_quads.extend_from_slice(&terrain_quads[..stair_quad_count]);
+        terrain_far_quads.extend_from_slice(&terrain_quads[..partial_quad_count]);
         // Not worth the memory when relaxed merging barely helps.
         if terrain_far_quads.len() * 10 > terrain_quads.len() * 9 {
             terrain_far_quads.clear();
@@ -2197,7 +2071,7 @@ fn build_lod_terrain_quads(
                 selected_count = count;
             }
         }
-        if selected_count < 2 && selected != BlockType::WoodStairs {
+        if selected_count < 2 && !selected.is_partial() {
             return LodCell::default();
         }
         let source = sources[selected.index()];
@@ -2536,7 +2410,7 @@ mod tests {
             subchunk_y,
             mesh_version,
             has_blocks,
-            has_stairs: true,
+            has_partial_blocks: true,
             has_light_emission,
             tint_cache: [0; (CHUNK_SIZE * CHUNK_SIZE) as usize],
             block_cache,
@@ -2729,6 +2603,69 @@ mod tests {
     }
 
     #[test]
+    fn partial_shapes_emit_custom_geometry() {
+        let mut world = World::new_empty_with_seed(1);
+        let mut chunk = Chunk::new(0, 0);
+        chunk.set_block_raw(8, 8, 8, BlockType::WoodSlab);
+        // Glass is solid but see-through: it must not cull the slab's face.
+        chunk.set_block_raw(7, 8, 8, BlockType::Glass);
+        chunk.set_block_raw(10, 8, 8, BlockType::WoodStairs);
+        chunk.rebuild_metadata();
+        world.chunks.insert((0, 0), chunk);
+
+        let mesh = world.build_subchunk_mesh(0, 0, 0);
+        let corners_in = |quad: &PackedQuad,
+                          x: std::ops::RangeInclusive<i32>,
+                          y: i32,
+                          z: std::ops::RangeInclusive<i32>| {
+            quad_corner_positions(quad)
+                .iter()
+                .all(|c| x.contains(&c[0]) && c[1] == y && z.contains(&c[2]))
+        };
+
+        // Bottom slab: its top face sits at half height (y = 8.5 → 17 half-blocks).
+        assert!(
+            mesh.terrain
+                .iter()
+                .any(|quad| quad.face() == 3 && corners_in(quad, 16..=18, 17, 16..=18)),
+            "slab should have a top face at half height"
+        );
+        // ... and its side faces are only half a block tall.
+        let slab_side = |quad: &PackedQuad| {
+            quad.face() == 0
+                && quad_corner_positions(quad).iter().all(|c| c[0] == 16)
+                && (quad.size_material_ao >> 6) & 0x3f == 1
+        };
+        assert!(
+            mesh.terrain.iter().any(slab_side),
+            "slab should have a half-height side face"
+        );
+        // A full-height side face at the slab's edge would mean the shape was
+        // meshed as a cube.
+        assert!(
+            !mesh.terrain.iter().any(|quad| quad.face() == 0
+                && quad_corner_positions(quad).iter().all(|c| c[0] == 16)
+                && (quad.size_material_ao >> 6) & 0x3f == 2),
+            "slab must not be meshed as a full cube"
+        );
+
+        // South-facing stairs: the upper tread is at full height and only
+        // covers the back half of the cell (z = 8.5..9 → half-blocks 17..18).
+        assert!(
+            mesh.terrain
+                .iter()
+                .any(|quad| quad.face() == 3 && corners_in(quad, 20..=22, 18, 17..=18)),
+            "stairs should have a raised tread"
+        );
+        assert!(
+            mesh.terrain
+                .iter()
+                .any(|quad| quad.face() == 3 && corners_in(quad, 20..=22, 17, 16..=18)),
+            "stairs should have a lower step"
+        );
+    }
+
+    #[test]
     fn far_terrain_variant_needs_fewer_quads() {
         let generator = crate::world::ChunkGenerator::new(2026);
         let mut world = World::new_empty_with_seed(2026);
@@ -2880,7 +2817,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn terrain_lod_uses_neighboring_supercells_at_chunk_boundaries() {
         let mut world = World::new_empty_with_seed(1);
@@ -2992,7 +2928,7 @@ mod tests {
                 assert_eq!(reused.light_sky_height, fresh.light_sky_height);
                 assert_eq!(reused.tint_cache, fresh.tint_cache);
                 assert_eq!(reused.has_blocks, fresh.has_blocks);
-                assert_eq!(reused.has_stairs, fresh.has_stairs);
+                assert_eq!(reused.has_partial_blocks, fresh.has_partial_blocks);
                 assert_eq!(reused.has_light_emission, fresh.has_light_emission);
                 assert_eq!(reused.mesh_version, fresh.mesh_version);
 

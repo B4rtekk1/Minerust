@@ -153,7 +153,8 @@ impl State {
                 settings.save();
             }
             MenuAction::ToggleReflectionDistance => {
-                self.game_options.full_reflection_distance = !self.game_options.full_reflection_distance;
+                self.game_options.full_reflection_distance =
+                    !self.game_options.full_reflection_distance;
                 let mut settings = super::settings::Settings::load();
                 settings.game = self.game_options;
                 settings.save();
@@ -429,7 +430,7 @@ impl State {
     /// Returns a block placement to apply this frame when RMB is held.
     pub fn update_held_block_placement(
         &mut self,
-        raycast: Option<(i32, i32, i32, i32, i32, i32)>,
+        raycast: Option<minerust::RaycastHit>,
         dt: f32,
     ) -> Option<(i32, i32, i32, minerust::BlockType)> {
         if !self.mouse_captured || !self.input.right_mouse {
@@ -442,8 +443,23 @@ impl State {
             return None;
         }
 
-        let (_, _, _, px, py, pz) = raycast?;
+        let hit = raycast?;
+        let (hx, hy, hz) = (hit.block[0], hit.block[1], hit.block[2]);
+        let (px, py, pz) = (hit.place[0], hit.place[1], hit.place[2]);
         let place_pos = (px, py, pz);
+        let face_dir = if px > hx {
+            1
+        } else if px < hx {
+            0
+        } else if py > hy {
+            3
+        } else if py < hy {
+            2
+        } else if pz > hz {
+            5
+        } else {
+            4
+        };
 
         if self.camera.intersects_block(px, py, pz) {
             return None;
@@ -464,6 +480,9 @@ impl State {
         let block = minerust::item_registry()
             .get(stack.item)
             .placeable_block()?;
+        let forward = self.camera.forward();
+        let facing = minerust::Facing::from_horizontal(forward.x, forward.z);
+        let block = block.placed_block(face_dir, facing, hit.local);
 
         self.record_line_placement(place_pos);
         self.placement.cooldown = BLOCK_PLACE_REPEAT_INTERVAL;
