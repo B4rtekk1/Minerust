@@ -3,6 +3,69 @@ use std::path::Path;
 
 use crate::constants::{ATLAS_COLUMNS, TEXTURE_LAYERS, TEXTURE_SIZE};
 
+/// Minecraft block texture names for the engine texture layers, in the same
+/// order as `TEX_*` and `assets/atlas_map_structure.json`. A matching `_n.png`
+/// or `_s.png` file supplies the PBR data; absent maps keep the albedo-derived
+/// material data.
+const MINECRAFT_TEXTURE_NAMES: [Option<&str>; TEXTURE_LAYERS as usize] = [
+    Some("grass_block_top"),      // grass_top (0)
+    Some("grass_block_side"),     // grass_side (1)
+    Some("dirt"),                 // dirt (2)
+    Some("stone"),                // stone (3)
+    Some("sand"),                 // sand (4)
+    Some("water_still"),          // water (5)
+    Some("oak_log"),              // wood_side (6)
+    Some("oak_log_top"),          // wood_top (7)
+    Some("oak_leaves"),           // leaves (8)
+    Some("bedrock"),              // bedrock (9)
+    Some("snow"),                 // snow (10), not powder_snow
+    Some("gravel"),               // gravel (11)
+    Some("clay"),                 // clay (12)
+    Some("ice"),                  // ice (13)
+    Some("cactus_side"),          // cactus (14)
+    Some("dead_bush"),            // dead_bush (15)
+    Some("coal_ore"),             // coal_ore (16)
+    Some("iron_ore"),             // iron_ore (17)
+    Some("gold_ore"),             // gold_ore (18)
+    Some("diamond_ore"),          // diamond_ore (19)
+    Some("deepslate"),            // deepslate (20)
+    Some("red_sand"),             // red_sand (21)
+    Some("terracotta"),           // terracotta (22)
+    Some("red_terracotta"),       // red_terracotta (23)
+    Some("white_terracotta"),     // white_terracotta (24)
+    Some("podzol_top"),           // podzol_top (25)
+    Some("podzol_side"),          // podzol_side (26)
+    Some("moss_block"),           // moss (27)
+    Some("mossy_cobblestone"),    // mossy_stone (28)
+    Some("mycelium_top"),         // mycelium_top (29)
+    Some("mycelium_side"),        // mycelium_side (30)
+    Some("mushroom_stem"),        // mushroom_stem (31)
+    Some("red_mushroom_block"),   // red_mushroom (32)
+    Some("brown_mushroom_block"), // brown_mushroom (33)
+    Some("sandstone"),            // sandstone (34)
+    Some("birch_log"),            // birch_log (35)
+    Some("cherry_leaves"),        // cherry_leaves (36)
+    Some("magma"),                // magma (37)
+    Some("dripstone_block"),      // dripstone (38)
+    Some("amethyst_block"),       // amethyst (39)
+    Some("calcite"),              // calcite (40)
+    Some("cherry_log"),           // cherry_log (41)
+    Some("redstone_lamp"),        // lamp (42)
+    Some("glowstone"),            // glowstone (43)
+    Some("shroomlight"),          // shroomlight (44)
+    Some("amethyst_cluster"),     // glow_crystal (45)
+    Some("cobblestone"),          // cobblestone (46)
+    Some("oak_planks"),           // planks (47)
+    Some("bricks"),               // bricks (48)
+    Some("tuff"),                 // tuff (49)
+    Some("basalt_side"),          // basalt_side (50)
+    Some("basalt_top"),           // basalt_top (51)
+    Some("obsidian"),             // obsidian (52)
+    None,                         // unused (53)
+    None,                         // unused (54)
+    None,                         // unused (55)
+];
+
 /// Loads the block texture atlas from disk and extracts its tiles into a
 /// flat, layer-ordered byte array suitable for upload as a `Texture2DArray`.
 ///
@@ -69,6 +132,119 @@ pub fn load_texture_atlas_from_file<P: AsRef<Path>>(
     }
 
     Ok((layers, tile_w, tile_h))
+}
+
+/// Merges matching Minecraft albedo and PBR maps into the engine's layer order.
+///
+/// Albedo, normal, and specular maps are loaded as a set so their pixel
+/// patterns stay aligned. Layers without a matching pack albedo retain the
+/// supplied albedo and its generated material data.
+pub fn merge_minecraft_pbr_maps<P: AsRef<Path>>(
+    albedo: &[u8],
+    block_dir: P,
+    size: u32,
+) -> Result<Vec<u8>, String> {
+    let block_dir = block_dir.as_ref();
+    if !block_dir.is_dir() {
+        return Err(format!(
+            "Minecraft texture directory not found: {}",
+            block_dir.display()
+        ));
+    }
+    let fallback_layer_bytes = (size * size * 4) as usize;
+    let expected_albedo_bytes = fallback_layer_bytes * TEXTURE_LAYERS as usize;
+    if albedo.len() != expected_albedo_bytes {
+        return Err(format!(
+            "Expected {expected_albedo_bytes} albedo bytes for {TEXTURE_LAYERS} {size}x{size} layers, got {}",
+            albedo.len()
+        ));
+    }
+
+    let mut merged_albedo = albedo.to_vec();
+    let mut has_pack_albedo = [false; TEXTURE_LAYERS as usize];
+    let load_map = |path: &Path| -> Result<Option<image::RgbaImage>, String> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let rgba = image::open(path)
+            .map_err(|error| format!("Failed to decode {}: {error}", path.display()))?
+            .to_rgba8();
+        let rgba = if rgba.width() == size && rgba.height() == size {
+            rgba
+        } else {
+            image::imageops::resize(&rgba, size, size, image::imageops::FilterType::Nearest)
+        };
+        Ok(Some(rgba))
+    };
+
+    for layer in 0..TEXTURE_LAYERS as usize {
+        let name = match MINECRAFT_TEXTURE_NAMES[layer] {
+            Some(name) => name,
+            None => continue,
+        };
+
+        let albedo_path = block_dir.join(format!("{name}.png"));
+        if let Some(mut pack_albedo) = load_map(&albedo_path)? {
+            if !crate::render::quad::is_cutout_material(layer as u8)
+                && layer != crate::constants::TEX_WATER as usize
+            {
+                for pixel in pack_albedo.pixels_mut() {
+                    pixel[3] = 255;
+                }
+            }
+            let layer_start = layer * fallback_layer_bytes;
+            merged_albedo[layer_start..layer_start + fallback_layer_bytes]
+                .copy_from_slice(pack_albedo.as_raw());
+            has_pack_albedo[layer] = true;
+        }
+    }
+
+    let mut out = build_pbr_layers(&merged_albedo, size);
+    let pbr_offset = fallback_layer_bytes * TEXTURE_LAYERS as usize;
+
+    for (layer, has_albedo) in has_pack_albedo.into_iter().enumerate() {
+        if !has_albedo {
+            continue;
+        }
+        let name = MINECRAFT_TEXTURE_NAMES[layer].expect("pack albedo has a texture name");
+        let normal_path = block_dir.join(format!("{name}_n.png"));
+        let specular_path = block_dir.join(format!("{name}_s.png"));
+        let normal = load_map(&normal_path)?;
+        let specular = load_map(&specular_path)?;
+        if normal.is_none() && specular.is_none() {
+            continue;
+        }
+
+        let pbr_start = pbr_offset + layer * fallback_layer_bytes;
+        for pixel in 0..(size * size) as usize {
+            let dst = pbr_start + pixel * 4;
+            if let Some(ref normal) = normal {
+                let src = normal.as_raw()[pixel * 4..pixel * 4 + 4]
+                    .try_into()
+                    .unwrap();
+                let [r, g, _, _] = src;
+                let nx = r as f32 / 255.0 * 2.0 - 1.0;
+                let ny = g as f32 / 255.0 * 2.0 - 1.0;
+                out[dst] = srgb_encode(nx * 0.5 + 0.5);
+                out[dst + 1] = srgb_encode(ny * 0.5 + 0.5);
+            }
+            if let Some(ref specular) = specular {
+                let src = specular.as_raw()[pixel * 4..pixel * 4 + 4]
+                    .try_into()
+                    .unwrap();
+                let [smoothness, metallic, _emission, _porosity] = src;
+                // LabPBR/_s convention: red is perceptual smoothness (1 - roughness),
+                // green is metallic. This is the convention used by most modern
+                // Minecraft PBR packs.
+                let roughness = 1.0 - smoothness as f32 / 255.0;
+                let metallic = metallic as f32 / 255.0;
+                out[dst + 2] = srgb_encode(roughness.clamp(0.0, 1.0));
+                out[dst + 3] = (metallic.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            }
+        }
+    }
+
+    Ok(out)
 }
 
 /// Procedurally generates a [`TEXTURE_LAYERS`]-layer RGBA8 texture array at runtime.
@@ -399,8 +575,12 @@ struct LayerMaterial {
     metal_flecks: bool,
 }
 
-const DEFAULT_MATERIAL: LayerMaterial =
-    LayerMaterial { roughness: 0.8, metallic: 0.0, bump: 1.6, metal_flecks: false };
+const DEFAULT_MATERIAL: LayerMaterial = LayerMaterial {
+    roughness: 0.8,
+    metallic: 0.0,
+    bump: 1.6,
+    metal_flecks: false,
+};
 
 /// Material of every albedo layer, gathered from the blocks that use it.
 fn layer_materials() -> Vec<LayerMaterial> {
@@ -422,7 +602,10 @@ fn layer_materials() -> Vec<LayerMaterial> {
                 metallic: block.metallic(),
                 bump: if smooth {
                     0.25
-                } else if matches!(block, BlockType::Planks | BlockType::Bricks | BlockType::Cobblestone) {
+                } else if matches!(
+                    block,
+                    BlockType::Planks | BlockType::Bricks | BlockType::Cobblestone
+                ) {
                     2.6
                 } else {
                     1.6 + roughness
@@ -434,12 +617,19 @@ fn layer_materials() -> Vec<LayerMaterial> {
             });
         }
     }
-    table.into_iter().map(|m| m.unwrap_or(DEFAULT_MATERIAL)).collect()
+    table
+        .into_iter()
+        .map(|m| m.unwrap_or(DEFAULT_MATERIAL))
+        .collect()
 }
 
 fn srgb_encode(v: f32) -> u8 {
     let v = v.clamp(0.0, 1.0);
-    let s = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+    let s = if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    };
     (s * 255.0 + 0.5) as u8
 }
 
@@ -464,7 +654,9 @@ pub fn build_pbr_layers(albedo: &[u8], size: u32) -> Vec<u8> {
     out.extend_from_slice(albedo);
     out.resize(albedo.len() * 2, 0);
 
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .min(8);
     let per_thread = (TEXTURE_LAYERS as usize).div_ceil(threads);
     let (_, pbr) = out.split_at_mut(albedo.len());
     std::thread::scope(|scope| {
@@ -486,7 +678,9 @@ fn material_tile(src: &[u8], dst: &mut [u8], size: usize, material: LayerMateria
     // Brightness is the height field; one box blur takes the pixel noise
     // out so the normals follow the texture's features, not its dithering.
     let lum = |i: usize| {
-        (0.2126 * src[i * 4] as f32 + 0.7152 * src[i * 4 + 1] as f32 + 0.0722 * src[i * 4 + 2] as f32)
+        (0.2126 * src[i * 4] as f32
+            + 0.7152 * src[i * 4 + 1] as f32
+            + 0.0722 * src[i * 4 + 2] as f32)
             / 255.0
     };
     // The box blur spans ~1/32 of the tile so the bumps follow the
@@ -516,12 +710,17 @@ fn material_tile(src: &[u8], dst: &mut [u8], size: usize, material: LayerMateria
         }
         (out_num, out_den)
     };
-    let weight: Vec<f32> = (0..size * size).map(|i| if opaque(i) { 1.0 } else { 0.0 }).collect();
+    let weight: Vec<f32> = (0..size * size)
+        .map(|i| if opaque(i) { 1.0 } else { 0.0 })
+        .collect();
     let weighted: Vec<f32> = (0..size * size).map(|i| lum(i) * weight[i]).collect();
     let (num, den) = blur_axis(&weighted, &weight, true);
     let (num, den) = blur_axis(&num, &den, false);
-    let height: Vec<f32> =
-        num.iter().zip(&den).map(|(n, d)| if *d > 0.0 { n / d } else { 0.0 }).collect();
+    let height: Vec<f32> = num
+        .iter()
+        .zip(&den)
+        .map(|(n, d)| if *d > 0.0 { n / d } else { 0.0 })
+        .collect();
     let at = |x: usize, y: usize| height[(y % size) * size + (x % size)];
     let solid = |x: usize, y: usize| opaque((y % size) * size + (x % size));
     let step = radius;
@@ -540,7 +739,11 @@ fn material_tile(src: &[u8], dst: &mut [u8], size: usize, material: LayerMateria
             let inv = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt();
             let i = y * size + x;
             let l = lum(i);
-            let (r, g, b) = (src[i * 4] as f32, src[i * 4 + 1] as f32, src[i * 4 + 2] as f32);
+            let (r, g, b) = (
+                src[i * 4] as f32,
+                src[i * 4 + 1] as f32,
+                src[i * 4 + 2] as f32,
+            );
             let chroma = (r.max(g).max(b) - r.min(g).min(b)) / 255.0;
             let fleck = if material.metal_flecks {
                 smoothstep(0.12, 0.28, chroma).max(smoothstep(0.62, 0.8, l))
@@ -567,6 +770,83 @@ mod pbr_tests {
     use super::*;
 
     #[test]
+    fn minecraft_pbr_names_follow_engine_texture_layer_order() {
+        assert_eq!(MINECRAFT_TEXTURE_NAMES[0], Some("grass_block_top"));
+        assert_eq!(MINECRAFT_TEXTURE_NAMES[1], Some("grass_block_side"));
+        assert_eq!(MINECRAFT_TEXTURE_NAMES[2], Some("dirt"));
+        assert_eq!(MINECRAFT_TEXTURE_NAMES[3], Some("stone"));
+        assert_eq!(MINECRAFT_TEXTURE_NAMES[4], Some("sand"));
+        assert_eq!(MINECRAFT_TEXTURE_NAMES[10], Some("snow"));
+        assert_eq!(MINECRAFT_TEXTURE_NAMES[46], Some("cobblestone"));
+        assert_eq!(MINECRAFT_TEXTURE_NAMES[47], Some("oak_planks"));
+    }
+
+    #[test]
+    fn minecraft_albedo_and_pbr_maps_are_merged_as_a_matching_set() {
+        let size = 16;
+        let albedo = vec![137u8; (size * size * 4 * TEXTURE_LAYERS) as usize];
+        let block_dir = "assets/textures-mc/assets/minecraft/textures/block";
+        let data = merge_minecraft_pbr_maps(&albedo, block_dir, size)
+            .expect("bundled Minecraft PBR maps should load");
+        assert_eq!(data.len(), albedo.len() * 2);
+
+        for (layer, name) in [(0, "grass_block_top"), (1, "grass_block_side")] {
+            assert_eq!(MINECRAFT_TEXTURE_NAMES[layer], Some(name));
+            let source = image::open(format!("{block_dir}/{name}.png"))
+                .expect("grass albedo should exist")
+                .to_rgba8();
+            let source =
+                image::imageops::resize(&source, size, size, image::imageops::FilterType::Nearest);
+            let start = layer * (size * size * 4) as usize;
+            assert_eq!(
+                &data[start..start + source.as_raw().len()],
+                source.as_raw(),
+                "grass layer {layer} should use the matching pack albedo"
+            );
+
+            for suffix in ["_n.png", "_s.png"] {
+                assert!(Path::new(block_dir)
+                    .join(format!("{name}{suffix}"))
+                    .is_file());
+            }
+        }
+
+        let pack_stone = image::open(format!("{block_dir}/stone.png"))
+            .expect("stone albedo should exist")
+            .to_rgba8();
+        let pack_stone = image::imageops::resize(
+            &pack_stone,
+            size,
+            size,
+            image::imageops::FilterType::Nearest,
+        );
+        let stone_albedo = 3 * (size * size * 4) as usize;
+        assert_eq!(
+            &data[stone_albedo..stone_albedo + pack_stone.as_raw().len()],
+            pack_stone.as_raw()
+        );
+
+        let unused_layer = 53 * (size * size * 4) as usize;
+        assert_eq!(
+            &data[unused_layer..unused_layer + (size * size * 4) as usize],
+            &albedo[unused_layer..unused_layer + (size * size * 4) as usize]
+        );
+
+        let specular = image::open(format!("{block_dir}/stone_s.png"))
+            .expect("stone LabPBR map should exist")
+            .to_rgba8();
+        let specular =
+            image::imageops::resize(&specular, size, size, image::imageops::FilterType::Nearest);
+        let source = &specular.as_raw()[..4];
+        let stone_material = albedo.len() + 3 * (size * size * 4) as usize;
+        assert_eq!(
+            data[stone_material + 2],
+            srgb_encode(1.0 - source[0] as f32 / 255.0)
+        );
+        assert_eq!(data[stone_material + 3], source[1]);
+    }
+
+    #[test]
     fn material_layers_follow_the_albedo_and_stay_in_range() {
         let size = 16u32;
         let albedo: Vec<u8> = (0..size * size * 4 * TEXTURE_LAYERS)
@@ -586,6 +866,8 @@ mod pbr_tests {
     #[test]
     fn terrain_shader_uses_the_same_layer_offset() {
         let shader = include_str!("../shaders/terrain.wgsl");
-        assert!(shader.contains(&format!("const PBR_LAYER_OFFSET: u32 = {PBR_LAYER_OFFSET}u;")));
+        assert!(shader.contains(&format!(
+            "const PBR_LAYER_OFFSET: u32 = {PBR_LAYER_OFFSET}u;"
+        )));
     }
 }

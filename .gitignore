@@ -21,3 +21,4 @@ assets/textures
 *.ngfx-gputrace
 /trace/
 perf.data*
+assets/textures-mc

@@ -976,6 +976,8 @@ struct DepthOutput {
     @invariant @builtin(position) clip_position: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) @interpolate(flat) tex_index: u32,
+    @location(2) world_pos: vec3<f32>,
+    @location(3) @interpolate(flat) normal_index: u32,
 };
 
 /// Depth prepass: position only (plus the atlas lookup for cutouts), none
@@ -987,13 +989,44 @@ fn vs_depth(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) subc
     out.clip_position = uniforms.view_proj * vec4<f32>(c.world_position, 1.0);
     out.uv = corner_uv(c);
     out.tex_index = c.t_idx;
+    out.world_pos = c.world_position;
+    out.normal_index = c.n_idx;
     return out;
+}
+
+/// Deterministically rotate grass and dirt tiles by a quarter turn per block.
+/// The same world-space hash is used by depth, albedo, and PBR sampling.
+fn block_texture_uv(uv: vec2<f32>, world_pos: vec3<f32>, normal_index: u32, tex_index: u32) -> vec2<f32> {
+    let tile_uv = fract(uv);
+    if tex_index > 2u {
+        return tile_uv;
+    }
+
+    let normal = NORMALS[normal_index];
+    let cell = vec3<i32>(floor(world_pos - normal * 0.01));
+    var hash = (bitcast<u32>(cell.x) * 0x8da6b343u)
+        ^ (bitcast<u32>(cell.y) * 0xd8163841u)
+        ^ (bitcast<u32>(cell.z) * 0xcb1ab31fu)
+        ^ (tex_index * 0x9e3779b9u);
+    hash ^= hash >> 16u;
+    hash *= 0x7feb352du;
+    hash ^= hash >> 15u;
+    hash *= 0x846ca68bu;
+    hash ^= hash >> 16u;
+
+    switch (hash & 3u) {
+        case 1u: { return vec2<f32>(tile_uv.y, 1.0 - tile_uv.x); }
+        case 2u: { return vec2<f32>(1.0 - tile_uv.x, 1.0 - tile_uv.y); }
+        case 3u: { return vec2<f32>(1.0 - tile_uv.y, tile_uv.x); }
+        default: { return tile_uv; }
+    }
 }
 
 /// Depth prepass of alpha-tested blocks: only the alpha test.
 @fragment
 fn fs_depth_cutout(in: DepthOutput) {
-    let alpha = textureSample(texture_atlas, texture_sampler, fract(in.uv), i32(in.tex_index)).a;
+    let uv = block_texture_uv(in.uv, in.world_pos, in.normal_index, in.tex_index);
+    let alpha = textureSample(texture_atlas, texture_sampler, uv, i32(in.tex_index)).a;
     if alpha < 0.5 { discard; }
 }
 
@@ -1132,10 +1165,16 @@ fn shade(in: VertexOutput, texel: vec3<f32>, traced: f32, pbr: vec4<f32>, gi: ve
     // Rendered faces never show their back: keep the normal in front.
     normal = normalize(normal + geo_normal * max(0.0, 0.15 - dot(normal, geo_normal)));
     let n_dot_v = clamp(dot(normal, view_dir), 0.001, 1.0);
-    // Where the sun term is off, the map still darkens crevices a little.
+    // Keep mapped detail visible in shadowed areas too: the vertex ambient
+    // term was evaluated with the geometric normal, so reweight it using the
+    // mapped normal's response to the sky/ground hemisphere.
     let cavity = mix(0.72, 1.0, clamp(dot(normal, geo_normal), 0.0, 1.0));
+    let ambient_dir = normalize(vec3<f32>(-sun_dir.x, max(sun_dir.y, 0.2), -sun_dir.z));
+    let geo_ambient = max(0.5 + 0.5 * dot(geo_normal, ambient_dir), 0.2);
+    let mapped_ambient = max(0.5 + 0.5 * dot(normal, ambient_dir), 0.2);
+    let ambient_ratio = clamp(mapped_ambient / geo_ambient, 0.8, 1.25);
 
-    var light = in.light * cavity;
+    var light = in.light * cavity * ambient_ratio;
     var sun_radiance = vec3<f32>(0.0);
     var sun_visibility = 0.0;
     var sun_glass = vec3<f32>(1.0);
@@ -1251,7 +1290,7 @@ fn shade(in: VertexOutput, texel: vec3<f32>, traced: f32, pbr: vec4<f32>, gi: ve
 /// terrain. Sun visibility comes from the deferred shadow mask.
 @fragment
 fn fs_opaque(in: VertexOutput) -> @location(0) vec4<f32> {
-    let uv = fract(in.uv);
+    let uv = block_texture_uv(in.uv, in.world_pos, in.normal_index, in.tex_index);
     let tex = textureSample(texture_atlas, texture_sampler, uv, i32(in.tex_index));
     let footprint = max(length(dpdx(in.world_pos)), length(dpdy(in.world_pos)));
     var traced = 1.0;
@@ -1275,7 +1314,7 @@ fn fs_opaque(in: VertexOutput) -> @location(0) vec4<f32> {
 /// the alpha test and trace their own shadow rays.
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let uv = fract(in.uv);
+    let uv = block_texture_uv(in.uv, in.world_pos, in.normal_index, in.tex_index);
     let tex = textureSample(texture_atlas, texture_sampler, uv, i32(in.tex_index));
     let traced = traced_visibility(in);
     if tex.a < 0.5 { discard; }

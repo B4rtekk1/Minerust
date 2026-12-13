@@ -1,8 +1,10 @@
 use std::fs;
 use std::path::Path;
 
-use crate::logger::{LogLevel, log};
-use minerust::{TEXTURE_LAYERS, TEXTURE_SIZE, generate_texture_atlas, load_texture_atlas_from_file};
+use crate::logger::{log, LogLevel};
+use minerust::{
+    generate_texture_atlas, load_texture_atlas_from_file, TEXTURE_LAYERS, TEXTURE_SIZE,
+};
 
 /// Manages a file-based cache for the texture atlas binary data.
 ///
@@ -36,8 +38,23 @@ impl TextureAtlasCache {
     /// A cache written for a different layer count (an older atlas) is
     /// ignored.
     fn load(&self) -> Option<Vec<u8>> {
-        let expected = (TEXTURE_SIZE * TEXTURE_SIZE * 4 * TEXTURE_LAYERS) as usize;
-        fs::read(&self.cache_path).ok().filter(|data| data.len() == expected)
+        let albedo = (TEXTURE_SIZE * TEXTURE_SIZE * 4 * TEXTURE_LAYERS) as usize;
+        fs::read(&self.cache_path)
+            .ok()
+            .filter(|data| data.len() == albedo)
+    }
+
+    fn write(&self, data: &[u8]) {
+        let albedo = (TEXTURE_SIZE * TEXTURE_SIZE * 4 * TEXTURE_LAYERS) as usize;
+        if data.len() != albedo {
+            return;
+        }
+        if let Err(error) = fs::write(&self.cache_path, data) {
+            log(
+                LogLevel::Warning,
+                &format!("Failed to write texture atlas cache: {error}"),
+            );
+        }
     }
 }
 
@@ -71,7 +88,9 @@ pub fn generate_texture_atlas_with_mipmaps(
     // Level 0 is the unmodified source data.
     mip_levels.push(atlas_data.to_vec());
 
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .min(8);
     for level in 1..mip_level_count {
         let src_level = level - 1;
         let src_width = (atlas_width >> src_level).max(1);
@@ -91,8 +110,9 @@ pub fn generate_texture_atlas_with_mipmaps(
                     for (i, out) in chunk.chunks_mut(dst_layer).enumerate() {
                         let layer = chunk_index * per_thread + i;
                         let pixels = &src_data[layer * src_layer..(layer + 1) * src_layer];
-                        let img = image::RgbaImage::from_raw(src_width, src_height, pixels.to_vec())
-                            .expect("Failed to create image from mipmap level");
+                        let img =
+                            image::RgbaImage::from_raw(src_width, src_height, pixels.to_vec())
+                                .expect("Failed to create image from mipmap level");
                         let resized = image::imageops::resize(
                             &img,
                             dst_width,
@@ -136,10 +156,16 @@ pub fn create_texture_atlas_optimized(
     atlas_height: u32,
 ) -> (wgpu::Texture, wgpu::TextureView) {
     let mip_level_count = (atlas_width.max(atlas_height) as f32).log2().floor() as u32 + 1;
-    // Albedo layers followed by their PBR material layers (normal,
-    // roughness, metallic) derived from them.
-    let with_pbr = minerust::texture::build_pbr_layers(atlas_data, atlas_width);
-    let atlas_data = with_pbr.as_slice();
+    let albedo_bytes = (atlas_width * atlas_height * 4 * TEXTURE_LAYERS) as usize;
+    // The Minecraft PBR loader supplies albedo and material layers directly.
+    // Plain PNG/cache/procedural inputs are augmented by the derived PBR fallback.
+    let with_pbr;
+    let atlas_data = if atlas_data.len() == albedo_bytes * 2 {
+        atlas_data
+    } else {
+        with_pbr = minerust::texture::build_pbr_layers(atlas_data, atlas_width);
+        with_pbr.as_slice()
+    };
     let total_layers = TEXTURE_LAYERS * 2;
 
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -198,11 +224,14 @@ pub fn create_texture_atlas_optimized(
 ///
 /// Resolution order for the atlas source data:
 ///
-/// 1. **Disk cache** (`assets/texture_atlas.cache`) — raw bytes written by a
-///    previous run; fastest path, skips all image decoding.
-/// 2. **PNG file** (`assets/textures.png`) — decoded on first run and used
+/// 1. **Albedo atlas** (`assets/textures.png`) combined with the Minecraft PBR
+///    pack (`assets/textures-mc`) when present. `_n` normal maps and `_s`
+///    specular maps are mapped onto the existing atlas layers.
+/// 2. **Disk cache** (`assets/texture_atlas.cache`) — raw albedo bytes from a
+///    previous run; material layers are rebuilt for the active resource pack.
+/// 3. **PNG file** (`assets/textures.png`) — decoded on first run and used
 ///    directly; dimensions are read from the file.
-/// 3. **Procedural generation** — fallback when neither asset is available;
+/// 4. **Procedural generation** — fallback when neither asset is available;
 ///    produces a [`TEXTURE_SIZE`]×[`TEXTURE_SIZE`] atlas via [`generate_texture_atlas`].
 ///
 /// After acquiring the raw pixel data the function calls
@@ -226,7 +255,49 @@ pub fn load_or_generate_atlas(
 ) -> (wgpu::Texture, wgpu::TextureView, u32, u32) {
     let cache = TextureAtlasCache::new("assets/texture_atlas.cache");
 
-    let (atlas_data, atlas_width, atlas_height) = if cache.exists() {
+    let pbr_dir = Path::new("assets/textures-mc/assets/minecraft/textures/block");
+    let (atlas_data, atlas_width, atlas_height) = if pbr_dir.is_dir() {
+        let (albedo, width, height) = match load_texture_atlas_from_file("assets/textures.png") {
+            Ok((data, width, height)) => (data, width, height),
+            Err(error) => {
+                log(
+                    LogLevel::Warning,
+                    &format!("Failed to load albedo atlas: {error}; trying cache"),
+                );
+                match cache.load() {
+                    Some(data) => (data, TEXTURE_SIZE, TEXTURE_SIZE),
+                    None => {
+                        log(
+                            LogLevel::Warning,
+                            "No cached albedo atlas available; using procedural textures",
+                        );
+                        (generate_texture_atlas(), TEXTURE_SIZE, TEXTURE_SIZE)
+                    }
+                }
+            }
+        };
+        cache.write(&albedo);
+        let atlas_data = match minerust::texture::merge_minecraft_pbr_maps(&albedo, pbr_dir, width)
+        {
+            Ok(data) => {
+                log(
+                    LogLevel::Info,
+                    &format!("Merged matching Minecraft albedo and LabPBR maps ({width}x{height})"),
+                );
+                data
+            }
+            Err(error) => {
+                log(
+                    LogLevel::Warning,
+                    &format!(
+                        "Failed to load Minecraft PBR maps: {error}; deriving material maps from albedo"
+                    ),
+                );
+                minerust::texture::build_pbr_layers(&albedo, width)
+            }
+        };
+        (atlas_data, width, height)
+    } else if cache.exists() {
         match cache.load() {
             Some(cached_data) => {
                 log(
@@ -272,6 +343,9 @@ pub fn load_or_generate_atlas(
         }
     };
 
+    if atlas_data.len() == (TEXTURE_SIZE * TEXTURE_SIZE * 4 * TEXTURE_LAYERS) as usize {
+        cache.write(&atlas_data);
+    }
     let (texture, view) =
         create_texture_atlas_optimized(device, queue, &atlas_data, atlas_width, atlas_height);
 

@@ -2,13 +2,15 @@
 
 ## Overview
 
-The `assets/` directory contains the runtime texture image, atlas metadata, menu background, and UI font. The current directory does not contain a separate Minecraft-style texture pack or per-block PNG directory.
+The `assets/` directory contains the runtime texture image, its atlas metadata, a Minecraft LabPBR resource pack used for material maps, the menu background, and UI fonts.
 
 ## Directory Structure
 
 ```
 assets/
-├── textures.png                    # Runtime texture image (2048×1536 RGBA)
+├── textures.png                    # Runtime texture image (2048×1792 RGBA)
+├── textures-mc/                    # Minecraft block albedo and LabPBR maps
+│   └── assets/minecraft/textures/block/
 ├── atlas_map_structure.json        # Texture mapping metadata
 ├── menu.png                        # Main-menu background (1918×1078 RGBA)
 └── fonts/
@@ -17,24 +19,22 @@ assets/
     └── README.txt
 ```
 
-The texture image and menu dimensions were checked from the files in the repository.
-There is no `assets/textures/`, `pack.mcmeta`, `pack.png`, or `assets/shaders/` directory;
-WGSL sources are in `src/shaders/`.
+`assets/textures.png` provides the engine's fallback albedo atlas. Matching block albedo and
+PBR maps are loaded together from `assets/textures-mc`; WGSL sources are in `src/shaders/`.
 
 ## Key Files
 
 ### `textures.png` - Texture Atlas
 **Purpose:** Source image split into equal-sized layers for a GPU `Texture2DArray`.
 
-> **Current layout:** 2048×1536 RGBA, arranged as 8 columns × 6 rows of 256×256 tiles.
-> `src/render/texture.rs` extracts the 48 tiles in row-major order; `src/app/texture_cache.rs`
-> uploads them as array layers with mipmaps. The defined block texture indices occupy
-> layers 0–41; layers 42–47 are spare.
+> **Current layout:** 2048×1792 RGBA, arranged as 8 columns × 7 rows of 256×256 tiles.
+> `src/render/texture.rs` extracts the 56 tiles in row-major order; `src/app/texture_cache.rs`
+> uploads them as array layers with mipmaps. PBR material layers follow these albedo layers.
 
 **Format & Size:**
 - Format: PNG (RGBA 8-bit)
-- Size: 2048×1536 pixels
-- Tiles: 48 square RGBA8 layers, each 256×256 pixels
+- Size: 2048×1792 pixels
+- Tiles: 56 square RGBA8 layers, each 256×256 pixels
 
 **Texture Arrangement:**
 ```
@@ -142,11 +142,18 @@ Installation:
 - Engine loads automatically at startup
 ```
 
-## Historical reference — texture-pack layout (not present or loaded)
+## Minecraft LabPBR resource pack
 
-The following legacy notes describe a proposed Minecraft-style texture pack. The current
-repository has no such directory, metadata, or pack-selection runtime; these notes are
-retained only as history and must not be used as asset instructions.
+`assets/textures-mc` contains block albedo plus OptiFine LabPBR 1.3 maps. For each mapped engine
+layer, the renderer loads `<name>.png`, `<name>_n.png`, and `<name>_s.png` as one matching set.
+Using the pack albedo prevents normal/specular details from being visibly overlaid on a different
+art pattern. If a pack albedo is missing, that layer retains the game's atlas albedo and uses its
+generated material data instead. Pack albedos replace the corresponding layers, so those blocks'
+appearance changes to match the resource pack.
+
+Grass top/side and dirt tiles receive a deterministic per-block quarter-turn rotation. The same
+world-coordinate hash rotates albedo and PBR UVs together, so patterns vary without breaking the
+normal/specular alignment or changing between frames.
 
 **Purpose:** Organized texture files compatible with Minecraft format (for compatibility and portability).
 
@@ -268,19 +275,19 @@ Cycles through frames for animated effect (water, lava).
 ```
 Texture initialization
     ↓
-Check `assets/texture_atlas.cache`
-    ├─ Valid cache → use cached layers
-    ├─ Invalid cache → procedural fallback
-    └─ No cache
-        ↓
-        Decode `assets/textures.png` into 48 array layers
-            ├─ Success → cache and use the layers
-            └─ Missing/invalid image → procedural fallback
+Decode `assets/textures.png` into 56 fallback albedo layers (cache/procedural fallback if unavailable)
+    ↓
+Replace mapped layers with matching pack albedo PNGs
+    ↓
+Build fallback material layers, then overlay matching LabPBR maps
     ↓
 Generate mip levels and upload as a D2 array texture
     ↓
 Bind texture array to the renderer
 ```
+
+The disk cache stores albedo layers only; PBR material layers are rebuilt so they always
+correspond to the active albedo and resource-pack maps.
 
 Layer indices are packed with terrain quads and sampled by the WGSL shader. The JSON file
 is not parsed by this runtime path. Font and menu resources are initialized separately by
@@ -290,9 +297,9 @@ the UI/client code.
 
 ### **GPU Memory Usage:**
 ```
-Texture array (48 × 256 × 256 × RGBA8):
-  Base level: 12 MiB
-  Full mip chain: about 16 MiB total, uncompressed
+Texture array (112 × 256 × 256 × RGBA8, 56 albedo + 56 material):
+  Base level: 28 MiB
+  Full mip chain: about 37 MiB total, uncompressed
 
 Font/UI allocations are managed separately and vary with the rendered glyph set.
 ```
@@ -306,7 +313,7 @@ filesystem for current file sizes rather than relying on estimates from the old 
 ### **Replacing Textures:**
 1. Update the source tiles and regenerate `assets/textures.png` with
    `tools/generate_block_textures.py`.
-2. Keep the 8×6, 256×256-per-tile layout expected by `src/render/texture.rs`.
+2. Keep the 8×7, 256×256-per-tile layout expected by `src/render/texture.rs`.
 3. Keep the layer IDs in `src/constants.rs`, block texture selection, and descriptive
    `atlas_map_structure.json` consistent.
 4. Restart the client to reload the image and rebuild the texture cache.
@@ -316,7 +323,8 @@ filesystem for current file sizes rather than relying on estimates from the old 
 2. Update code to load new font
 3. Use in UI rendering
 
-There is no texture-pack discovery or runtime pack-selection API at present.
+There is no texture-pack discovery or runtime pack-selection API; the bundled LabPBR pack is
+loaded from the fixed `assets/textures-mc` path.
 
 ## Licensing
 
@@ -342,14 +350,13 @@ Google Sans:
 
 At startup, texture loading:
 ```
-✓ Accepts a PNG whose dimensions form the configured 8×6 grid of square tiles
+✓ Accepts a PNG whose dimensions form the configured 8×7 grid of square tiles
 ✓ Builds a GPU texture array and mip levels
 ✓ Falls back to procedural layers if the image cannot be loaded
 ```
 
 ---
 
-**Current state:** `assets/` contains the texture-array source image, descriptive layer
-metadata, menu background and font resources. The renderer samples texture-array layers;
-there is no Minecraft-compatible pack loader.
-
+**Current state:** `assets/` contains the texture-array albedo, LabPBR material maps, descriptive
+layer metadata, menu background and font resources. The renderer samples the combined
+albedo/material texture-array layers.
