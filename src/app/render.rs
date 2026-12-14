@@ -294,7 +294,11 @@ impl State {
         let proj = Mat4::perspective_rh(self.game_options.fov_radians(), aspect, 0.1, far_plane);
         let view_mat = self.camera.view_matrix();
         // `glam`'s RH projection helpers already use WebGPU's [0, 1] depth range.
-        let view_proj = proj * view_mat;
+        // Unjittered matrix for TAA reprojection; everything that renders
+        // or reconstructs the scene uses the jittered one below.
+        let view_proj_unjittered = proj * view_mat;
+        let jitter = self.post.next_jitter(self.config.width, self.config.height);
+        let view_proj = jitter * view_proj_unjittered;
         let view_proj_array: [[f32; 4]; 4] = view_proj.to_cols_array_2d();
         self.frame_profile.camera_matrices_ms = section_start.elapsed().as_secs_f32() * 1000.0;
 
@@ -515,7 +519,15 @@ impl State {
         {
             let mut depth_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Terrain Depth Prepass"),
-                color_attachments: &[],
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.normal_target,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.depth_texture,
                     depth_ops: Some(wgpu::Operations {
@@ -615,14 +627,6 @@ impl State {
             self.hiz_valid = false;
             write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 4, 5);
             write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 6, 7);
-        }
-
-        if render_world_scene {
-            self.cloud_renderer
-                .encode_march(&mut encoder, timestamp_query_set.as_ref());
-        } else {
-            write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 16, 17);
-            write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 18, 19);
         }
 
         // ── Opaque shading pass ───────────────────────────────────────────── //
@@ -727,14 +731,6 @@ impl State {
             opaque_pass.draw_indexed(0..6, 0, 0..1);
         }
 
-        if render_world_scene {
-            self.cloud_renderer.encode_composite(
-                &mut encoder,
-                &self.msaa_texture_view,
-                (self.msaa_samples > 1).then_some(&self.ssr_color_view),
-                timestamp_query_set.as_ref(),
-            );
-        }
         self.copy_single_sample_color(&mut encoder, &self.ssr_color_view);
 
         if render_world_scene {
@@ -880,6 +876,24 @@ impl State {
 
         self.copy_single_sample_color(&mut encoder, &self.scene_color_view);
 
+        // ── TAA, bloom and auto exposure ───────────────────────────────── //
+        if render_world_scene {
+            self.post.encode(
+                &mut encoder,
+                &self.queue,
+                &super::post::PostFrame {
+                    view_proj: view_proj_unjittered,
+                    inv_view_proj_jittered: inv_view_proj,
+                    camera_pos: eye_pos,
+                    delta_time: self.frame_time_ms / 1000.0,
+                },
+                timestamp_query_set.as_ref(),
+            );
+        } else {
+            write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 16, 17);
+            write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 18, 19);
+        }
+
         // ── Composite pass (post-processing blit) ─────────────────────────── //
         // Reads from `scene_color_view` (the fully composited opaque + water
         // scene) and writes the post-processed result directly to the
@@ -912,7 +926,7 @@ impl State {
             let composite_bind_group = if menu_visible && !menu_uses_world_background {
                 &self.menu_composite_bind_group
             } else {
-                &self.composite_bind_group
+                &self.composite_bind_groups[self.post.output_index()]
             };
             composite_pass.set_bind_group(0, composite_bind_group, &[]);
             composite_pass.draw(0..3, 0..1); // full-screen triangle
@@ -1269,15 +1283,15 @@ impl State {
                 let update_children_ms = profile.update_children_ms();
                 let gpu_text = if let Some(gpu) = self.gpu_frame_profile {
                     format!(
-                        "GPU frame: {:.2} ms\n  Cull: {:.2} ms\n  Opaque: {:.2} ms\n  Clouds: {:.2} ms (march) + {:.2} ms (composite)\n  Depth resolve: {:.2} ms\n  Hi-Z: {:.2} ms\n  Water: {:.2} ms\n  Composite: {:.2} ms\n  UI: {:.2} ms\n  Text: {:.2} ms\n\n",
+                        "GPU frame: {:.2} ms\n  Cull: {:.2} ms\n  Opaque: {:.2} ms\n  Depth resolve: {:.2} ms\n  Hi-Z: {:.2} ms\n  Water: {:.2} ms\n  TAA: {:.2} ms\n  Bloom + exposure: {:.2} ms\n  Composite: {:.2} ms\n  UI: {:.2} ms\n  Text: {:.2} ms\n\n",
                         gpu.frame_ms,
                         gpu.cull_ms,
                         gpu.opaque_ms,
-                        gpu.clouds_march_ms,
-                        gpu.clouds_composite_ms,
                         gpu.depth_resolve_ms,
                         gpu.hiz_ms,
                         gpu.water_ms,
+                        gpu.taa_ms,
+                        gpu.bloom_ms,
                         gpu.composite_ms,
                         gpu.ui_ms,
                         gpu.text_ms,
@@ -1928,7 +1942,9 @@ impl State {
                 Some(MenuAction::ToggleWater) => self.graphics.water.menu_label().to_string(),
                 Some(MenuAction::CycleAntiAliasing) => {
                     let aa = self.graphics.anti_aliasing;
-                    if aa.sample_count() == self.msaa_samples {
+                    let active = aa.sample_count() == self.msaa_samples
+                        && (aa == super::graphics::AntiAliasing::Taa) == self.post.taa_enabled();
+                    if active {
                         aa.menu_label().to_string()
                     } else {
                         format!("{} (RESTART)", aa.menu_label())

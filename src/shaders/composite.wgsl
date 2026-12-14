@@ -38,6 +38,32 @@ var god_rays_texture: texture_2d<f32>;
 @group(0) @binding(4)
 var scene_depth: texture_2d<f32>;
 
+// Bloom chain (src/app/post.rs): every level added onto level 0.
+@group(0) @binding(5)
+var bloom_texture: texture_2d<f32>;
+
+@group(0) @binding(6)
+var bloom_sampler: sampler;
+
+// Auto exposure (exposure.wgsl), updated earlier this frame.
+struct ExposureState {
+    exposure: f32,
+    average_log_lum: f32,
+    target_exposure: f32,
+    /// Post-TAA sharpening strength (0 without TAA).
+    sharpen: f32,
+};
+
+@group(0) @binding(7)
+var<storage, read> exposure_state: ExposureState;
+
+/// Levels summed into the bloom result (`BLOOM_LEVELS` in post.rs).
+const BLOOM_LEVELS: f32 = 6.0;
+/// Share of the scene's light scattered into the bloom (lens and eye
+/// veiling glare). Physically based: no threshold, highlights show only
+/// because they are bright.
+const BLOOM_STRENGTH: f32 = 0.045;
+
 const GOD_RAYS_MAX_DISTANCE: f32 = 96.0;
 const GOD_RAYS_DEPTH_EXP2_SCALE: f32 = 34.617359;
 
@@ -81,13 +107,18 @@ fn luminance(color: vec3<f32>) -> f32 {
     return dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
-// The scene arrives as linear HDR (values above 1 are real highlights: the
-// sun, emissive blocks, specular glints). Bloom takes what exceeds a soft
-// threshold; tonemapping then compresses the result to the display range.
-fn bright_pass(color: vec3<f32>) -> vec3<f32> {
-    let l = luminance(color);
-    let t = clamp((l - 0.85) / 1.5, 0.0, 1.0);
-    return color * (t * t) * 1.6;
+// Unsharp mask on the 4-neighbourhood, limited to the neighbourhood's own
+// range so edges gain contrast without halos or ringing. Applied after TAA,
+// whose history resampling softens fine texture detail slightly.
+fn sharpen(uv: vec2<f32>, color: vec3<f32>, texel: vec2<f32>, strength: f32) -> vec3<f32> {
+    let n = sample_scene(uv + vec2<f32>(0.0, -texel.y));
+    let s = sample_scene(uv + vec2<f32>(0.0, texel.y));
+    let e = sample_scene(uv + vec2<f32>(texel.x, 0.0));
+    let w = sample_scene(uv + vec2<f32>(-texel.x, 0.0));
+    let lo = min(color, min(min(n, s), min(e, w)));
+    let hi = max(color, max(max(n, s), max(e, w)));
+    let blurred = (n + s + e + w) * 0.25;
+    return clamp(color + (color - blurred) * strength, lo, hi);
 }
 
 // Narkowicz's fit of the ACES filmic curve (input in linear scene units).
@@ -200,9 +231,13 @@ fn color_grade(color_in: vec3<f32>, uv: vec2<f32>, blur: f32) -> vec3<f32> {
     var color = max(color_in, vec3<f32>(0.0));
     let sun_height = normalize(uniforms.sun_position).y;
     let daylight = smoothstep(-0.10, 0.28, sun_height);
-    // Exposure before the filmic curve: brighter at night so caves and
-    // moonlit terrain stay readable, lower in full daylight.
-    let world_exposure = mix(1.65, 1.12, daylight);
+    // Exposure before the filmic curve, adapted to the scene's average
+    // brightness (post.rs, exposure.wgsl): caves and night open up, bright
+    // snow and sky are brought down, with an eye-like delay.
+    var world_exposure = exposure_state.exposure;
+    if !(world_exposure > 0.0) {
+        world_exposure = mix(1.65, 1.12, daylight);
+    }
     color *= mix(world_exposure, 1.0, blur);
     let luma = luminance(color);
 
@@ -249,6 +284,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let texel = vec2<f32>(1.0, 1.0) / max(texture_size, vec2<f32>(1.0, 1.0));
 
     var color = sample_scene(sample_uv);
+    if exposure_state.sharpen > 0.0 && blur <= 0.001 {
+        color = sharpen(sample_uv, color, texel, exposure_state.sharpen);
+    }
 
     if uniforms.is_underwater > 0.5 && blur < 0.5 {
         // Very small wavelength separation at the edge of the lens sells the
@@ -260,15 +298,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         color = mix(color, color * vec3<f32>(0.83, 0.96, 1.08), 0.28);
     }
 
-    // Compact cross-shaped bloom of the HDR highlights. Kept mild so the
-    // scene stays sharp outside of actual bright spots.
-    let bloom_radius = texel * 2.0;
-    var bloom = bright_pass(color) * 0.22;
-    bloom += bright_pass(sample_scene(sample_uv + vec2<f32>( bloom_radius.x, 0.0))) * 0.14;
-    bloom += bright_pass(sample_scene(sample_uv + vec2<f32>(-bloom_radius.x, 0.0))) * 0.14;
-    bloom += bright_pass(sample_scene(sample_uv + vec2<f32>(0.0,  bloom_radius.y))) * 0.14;
-    bloom += bright_pass(sample_scene(sample_uv + vec2<f32>(0.0, -bloom_radius.y))) * 0.14;
-    color += bloom * mix(0.10, 0.03, blur);
+    // Energy-conserving bloom: a small share of every pixel's light is
+    // replaced by the multi-scale blur of its surroundings.
+    if blur < 0.999 {
+        let bloom = textureSampleLevel(bloom_texture, bloom_sampler, uv, 0.0).rgb / BLOOM_LEVELS;
+        color = mix(color, bloom, BLOOM_STRENGTH * (1.0 - blur));
+    }
 
     if blur > 0.001 {
         var blurred = color * 0.08;

@@ -37,6 +37,10 @@ pub struct Bench {
     shadows: Option<bool>,
     start: Option<(Instant, glam::Vec3)>,
     samples: Vec<Sample>,
+    /// Camera position set for this frame, restored after the physics step
+    /// so the path does not depend on frame time (gravity acts within the
+    /// frame).
+    pose: Option<glam::Vec3>,
 }
 
 #[derive(Clone, Copy)]
@@ -93,7 +97,7 @@ impl Bench {
             .unwrap_or(20.0);
         let horizon = std::env::var("MINERUST_BENCH_VIEW").is_ok_and(|v| v == "horizon");
         let shadows = std::env::var("MINERUST_BENCH_SHADOWS").ok().map(|v| v != "off");
-        Some(Self { duration, speed, horizon, shadows, start: None, samples: Vec::new() })
+        Some(Self { duration, speed, horizon, shadows, start: None, samples: Vec::new(), pose: None })
     }
 
     fn warmup(&self) -> f32 {
@@ -156,16 +160,16 @@ impl Bench {
             let mut frame: Vec<f32> = gpu.iter().map(|p| p.frame_ms).collect();
             frame.sort_by(f32::total_cmp);
             out += &format!(
-                "\nGPU (ms, avg)  frame {:.2} (p99 {:.2})  cull {:.2}  opaque {:.2}  clouds march {:.2}  clouds composite {:.2}  depth resolve {:.2}  hi-z {:.2}  water {:.2}  composite {:.2}  ui {:.2}  text {:.2}\n",
+                "\nGPU (ms, avg)  frame {:.2} (p99 {:.2})  cull {:.2}  opaque {:.2}  depth resolve {:.2}  hi-z {:.2}  water {:.2}  taa {:.2}  bloom+exposure {:.2}  composite {:.2}  ui {:.2}  text {:.2}\n",
                 avg(|p| p.frame_ms),
                 percentile(&frame, 0.99),
                 avg(|p| p.cull_ms),
                 avg(|p| p.opaque_ms),
-                avg(|p| p.clouds_march_ms),
-                avg(|p| p.clouds_composite_ms),
                 avg(|p| p.depth_resolve_ms),
                 avg(|p| p.hiz_ms),
                 avg(|p| p.water_ms),
+                avg(|p| p.taa_ms),
+                avg(|p| p.bloom_ms),
                 avg(|p| p.composite_ms),
                 avg(|p| p.ui_ms),
                 avg(|p| p.text_ms),
@@ -226,6 +230,7 @@ impl State {
             self.camera.yaw = turn;
             self.camera.pitch = -0.12;
             self.mouse_captured = true;
+            bench.pose = Some(self.camera.position);
             return;
         }
         // A gently curving path so the view direction and the set of loaded
@@ -238,6 +243,16 @@ impl State {
         self.camera.yaw = (t * 0.25).cos() * 0.6;
         self.camera.pitch = -0.2;
         self.mouse_captured = true;
+        bench.pose = Some(self.camera.position);
+    }
+
+    /// Puts the camera back where [`Self::bench_before_frame`] placed it.
+    /// Call after `update`.
+    pub(super) fn bench_pin_camera(&mut self) {
+        if let Some(pose) = self.bench.as_ref().and_then(|bench| bench.pose) {
+            self.camera.position = pose;
+            self.camera.velocity = glam::Vec3::ZERO;
+        }
     }
 
     /// Records the finished frame; returns `true` when the run is over.

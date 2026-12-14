@@ -121,6 +121,13 @@ fn world_at(pixel: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
     return vec4<f32>(h.xyz / h.w, 1.0);
 }
 
+/// Face normals by prepass code - 1 (NORMALS in terrain.wgsl).
+const PREPASS_NORMALS = array<vec3<f32>, 6>(
+    vec3<f32>(-1.0, 0.0, 0.0), vec3<f32>(1.0, 0.0, 0.0),
+    vec3<f32>(0.0, -1.0, 0.0), vec3<f32>(0.0, 1.0, 0.0),
+    vec3<f32>(0.0, 0.0, -1.0), vec3<f32>(0.0, 0.0, 1.0),
+);
+
 struct Surface {
     pos: vec3<f32>,
     normal: vec3<f32>,
@@ -155,8 +162,16 @@ fn surface_at(pixel: vec2<i32>, size: vec2<i32>) -> Surface {
     s.dx = footprint(c.xyz, world_at(pixel - vec2<i32>(1, 0), size), world_at(pixel + vec2<i32>(1, 0), size));
     s.dy = footprint(c.xyz, world_at(pixel - vec2<i32>(0, 1), size), world_at(pixel + vec2<i32>(0, 1), size));
     let to_camera = uniforms.camera_pos - c.xyz;
-    // Every block face is axis aligned: snap the reconstructed normal to its
-    // dominant axis and point it at the camera (the visible side).
+    // The depth prepass wrote the exact face normal next to the resolved
+    // depth (0 for geometry it did not draw).
+    let code = u32(textureLoad(scene_depth, clamp(pixel, vec2<i32>(0), size - vec2<i32>(1)), 0).g);
+    if code >= 1u && code <= 6u {
+        s.normal = PREPASS_NORMALS[code - 1u];
+        s.pos += to_camera * 1e-4;
+        return s;
+    }
+    // Otherwise every block face is axis aligned: snap the reconstructed
+    // normal to its dominant axis and point it at the camera.
     var n = cross(s.dx, s.dy);
     if dot(n, n) < 1e-12 {
         n = to_camera;

@@ -36,6 +36,8 @@ pub(super) fn create_ssr_hiz_targets(
 ) -> (wgpu::Texture, wgpu::TextureView, Vec<wgpu::TextureView>, [u32; 2]) {
     let size = [config.width, config.height];
     // Water reflections only read the resolved full-resolution depth.
+    // r: nearest depth, g: that sample's face normal code (see
+    // depth_resolve.wgsl), read by the shadow mask and the GI.
     let mip_level_count = 1;
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("SSR Hi-Z Texture"),
@@ -47,7 +49,7 @@ pub(super) fn create_ssr_hiz_targets(
         mip_level_count,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::R32Float,
+        format: wgpu::TextureFormat::Rg32Float,
         usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
@@ -192,12 +194,7 @@ impl State {
         self.surface.configure(&self.device, &self.config);
         self.recreate_size_dependent_targets();
         self.recreate_ssr_hiz_targets();
-        self.cloud_renderer.resize(
-            &self.device,
-            &self.config,
-            &self.uniform_buffer,
-            &self.ssr_hiz_view,
-        );
+        self.post.resize(&self.device, &self.config, &self.scene_color_view, &self.ssr_hiz_view);
         self.viewport.update(
             &self.queue,
             Resolution {
@@ -215,6 +212,8 @@ impl State {
     fn recreate_size_dependent_targets(&mut self) {
         self.depth_texture =
             Self::create_depth_texture(&self.device, &self.config, self.msaa_samples);
+        self.normal_target =
+            Self::create_normal_target(&self.device, &self.config, self.msaa_samples);
         self.msaa_texture_view = Self::create_msaa_texture(
             &self.device,
             &self.config,
@@ -272,14 +271,6 @@ impl State {
                 wgpu::BindGroupEntry {
                     binding: 10,
                     resource: wgpu::BindingResource::Sampler(&self.ssr_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: wgpu::BindingResource::TextureView(&self.wave_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: wgpu::BindingResource::Sampler(&self.wave_sampler),
                 },
                 wgpu::BindGroupEntry {
                     binding: 13,
@@ -353,70 +344,21 @@ impl State {
         self.god_rays_size = size;
     }
 
-    fn rebuild_composite_bind_groups(&mut self) {
+    pub(super) fn rebuild_composite_bind_groups(&mut self) {
         let layout = self.composite_pipeline.get_bind_group_layout(0);
-        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("Composite Sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
-
-        self.composite_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Composite Bind Group"),
-            layout: &layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&self.scene_color_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&self.god_rays_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&self.ssr_hiz_view),
-                },
-            ],
-        });
+        let inputs = CompositeInputs {
+            uniform_buffer: &self.uniform_buffer,
+            god_rays: &self.god_rays_view,
+            resolved_depth: &self.ssr_hiz_view,
+            post: &self.post,
+        };
+        let [a, b] = self.post.scene_views(&self.scene_color_view);
+        self.composite_bind_groups = [
+            create_composite_bind_group(&self.device, &layout, a, &inputs),
+            create_composite_bind_group(&self.device, &layout, b, &inputs),
+        ];
         self.menu_composite_bind_group =
-            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Menu Composite Bind Group"),
-                layout: &layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.uniform_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.menu_background_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&self.god_rays_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&self.ssr_hiz_view),
-                    },
-                ],
-            });
+            create_composite_bind_group(&self.device, &layout, &self.menu_background_view, &inputs);
     }
 
     fn recreate_hiz_targets(&mut self) {
@@ -504,7 +446,72 @@ impl State {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(&self.ssr_hiz_mips[0]),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.normal_target),
+                },
             ],
         });
     }
+}
+
+/// Everything the composite pass reads besides the scene image.
+pub(super) struct CompositeInputs<'a> {
+    pub uniform_buffer: &'a wgpu::Buffer,
+    pub god_rays: &'a wgpu::TextureView,
+    pub resolved_depth: &'a wgpu::TextureView,
+    pub post: &'a super::post::PostFx,
+}
+
+/// Composite bind group reading `scene` (see composite.wgsl for bindings).
+pub(super) fn create_composite_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    scene: &wgpu::TextureView,
+    inputs: &CompositeInputs<'_>,
+) -> wgpu::BindGroup {
+    // Nearest keeps the 1:1 scene blit sharp; the bloom chain (half
+    // resolution and below) is upsampled bilinearly.
+    let nearest = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("Composite Sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Nearest,
+        min_filter: wgpu::FilterMode::Nearest,
+        ..Default::default()
+    });
+    let linear = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("Composite Bloom Sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Composite Bind Group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: inputs.uniform_buffer.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(scene) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&nearest) },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(inputs.god_rays),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(inputs.resolved_depth),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(inputs.post.bloom_view()),
+            },
+            wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&linear) },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: inputs.post.exposure_buffer().as_entire_binding(),
+            },
+        ],
+    })
 }

@@ -428,7 +428,7 @@ pub fn generate_texture_atlas() -> Vec<u8> {
                         )
                     }
 
-                    // --- Water: semi-transparent blue with ripple noise ---
+                    // --- Water: semi-transparent blue with subtle colour variation ---
                     5 => {
                         let noise = hash(x, y, 6) as i32 - 128;
                         let b_val = 180 + noise / 10;

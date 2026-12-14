@@ -140,7 +140,7 @@ src/
 - **`frustum.rs`** - View frustum and AABB definitions for culling
 - **`indirect.rs`** - Packed-quad GPU arenas, metadata and indirect draws
 - **`quad.rs`** - Packed quad representation and grouping
-- **`depth.rs`, `shadow_grid.rs`, `water_waves.rs`** - Rendering helpers
+- **`depth.rs`, `shadow_grid.rs`** - Rendering helpers
 
 **Key Responsibilities:**
 - Growable packed-quad buffers and indirect draw management
@@ -395,4 +395,3 @@ Each module should follow these patterns:
 **Project:** Minerust - Voxel Rendering Engine
 **Language:** Rust
 **License:** See LICENSE file
-

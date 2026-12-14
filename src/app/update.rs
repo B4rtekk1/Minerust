@@ -209,64 +209,73 @@ impl State {
     /// Does nothing if the parent chunk has been unloaded since the mesh was
     /// requested.
     pub fn update_subchunk_mesh(&mut self, result: minerust::mesh_loader::MeshResult) {
+        // Update CPU-side bookkeeping under a short write lock, then release
+        // before touching the GPU buffers to minimize lock contention.
+        let commit = Self::apply_mesh_bookkeeping(&mut self.world.write(), &result);
+        self.finish_mesh_commit(result, commit);
+    }
+
+    /// CPU-side half of a mesh commit, run under the world write lock:
+    /// checks that the result is still current and updates the subchunk's
+    /// quad counts and dirty flag. Several results share one lock window
+    /// (see the mesh upload loop in `update`).
+    fn apply_mesh_bookkeeping(
+        world: &mut minerust::World,
+        result: &minerust::mesh_loader::MeshResult,
+    ) -> MeshCommit {
+        let (cx, cz, sy) = (result.cx, result.cz, result.sy);
+        let Some(chunk) = world.chunks.get_mut(&(cx, cz)) else {
+            return MeshCommit::Unloaded; // Chunk was unloaded while the mesh was in flight.
+        };
+        let subchunk = &mut chunk.subchunks[sy as usize];
+        if subchunk.mesh_version != result.mesh_version {
+            return MeshCommit::Stale; // A newer block edit or neighbor change invalidated this mesh.
+        }
+        let aabb = subchunk.aabb;
+        let was_rendered = subchunk.num_quads > 0 || subchunk.num_water_quads > 0;
+        subchunk.num_quads = result.num_quads;
+        subchunk.num_water_quads = result.water.len() as u32;
+        subchunk.mesh_dirty = false;
+        let is_rendered = subchunk.num_quads > 0 || subchunk.num_water_quads > 0;
+        // Whether any other subchunk of the column draws something, for the
+        // rendered-column counter.
+        let column_other_rendered = chunk.subchunks.iter().enumerate().any(|(other_sy, subchunk)| {
+            other_sy != sy as usize && (subchunk.num_quads > 0 || subchunk.num_water_quads > 0)
+        });
+        MeshCommit::Applied { aabb, was_rendered, is_rendered, column_other_rendered }
+    }
+
+    /// GPU half of a mesh commit (no world lock needed).
+    fn finish_mesh_commit(&mut self, result: minerust::mesh_loader::MeshResult, commit: MeshCommit) {
         let cx = result.cx;
         let cz = result.cz;
         let sy = result.sy;
-
-        // Update CPU-side bookkeeping under a short write lock, then release
-        // before touching the GPU buffers to minimize lock contention.
-        let (aabb_copy, was_rendered, is_rendered) = {
-            let mut world = self.world.write();
-            let chunk = match world.chunks.get_mut(&(cx, cz)) {
-                Some(chunk) => chunk,
-                None => return, // Chunk was unloaded while the mesh was in flight.
-            };
-            let subchunk = &mut chunk.subchunks[sy as usize];
-            if subchunk.mesh_version != result.mesh_version {
-                drop(world);
+        let (aabb_copy, was_rendered, is_rendered, column_other_rendered) = match commit {
+            MeshCommit::Unloaded => return,
+            MeshCommit::Stale => {
                 self.enqueue_dirty_mesh(SubchunkKey {
                     chunk_x: cx,
                     chunk_z: cz,
                     subchunk_y: sy,
                 });
-                return; // A newer block edit or neighbor change invalidated this mesh.
+                return;
             }
-            let aabb = subchunk.aabb;
-            let was_rendered = subchunk.num_quads > 0 || subchunk.num_water_quads > 0;
-            subchunk.num_quads = result.num_quads;
-            subchunk.num_water_quads = result.water_detail;
-            subchunk.mesh_dirty = false;
-            let is_rendered = subchunk.num_quads > 0 || subchunk.num_water_quads > 0;
-            (aabb, was_rendered, is_rendered)
+            MeshCommit::Applied { aabb, was_rendered, is_rendered, column_other_rendered } => {
+                (aabb, was_rendered, is_rendered, column_other_rendered)
+            }
         };
 
         match (was_rendered, is_rendered) {
             (false, true) => {
                 self.subchunks_rendered += 1;
                 // A column becomes visible when its first mesh is committed.
-                let column_was_rendered = {
-                    let world = self.world.read();
-                    world.chunks[&(cx, cz)].subchunks.iter().enumerate().any(
-                        |(other_sy, subchunk)| {
-                            other_sy != sy as usize
-                                && (subchunk.num_quads > 0 || subchunk.num_water_quads > 0)
-                        },
-                    )
-                };
-                if !column_was_rendered {
+                if !column_other_rendered {
                     self.chunks_rendered += 1;
                 }
             }
             (true, false) => {
                 self.subchunks_rendered = self.subchunks_rendered.saturating_sub(1);
-                let column_still_rendered = {
-                    let world = self.world.read();
-                    world.chunks[&(cx, cz)]
-                        .subchunks
-                        .iter()
-                        .any(|subchunk| subchunk.num_quads > 0 || subchunk.num_water_quads > 0)
-                };
-                if !column_still_rendered {
+                if !column_other_rendered {
                     self.chunks_rendered = self.chunks_rendered.saturating_sub(1);
                 }
             }
@@ -288,14 +297,13 @@ impl State {
             &result.prepared_terrain,
         );
 
-        // Near water quads followed by the merged far set (already merged by
-        // the worker); the cull pass draws one range or the other by distance.
-        let water_uploaded = self.water_indirect_manager.upload_subchunk_with_detail(
+        // The worker prepares one merged water range for all distances.
+        let water_uploaded = self.water_indirect_manager.upload_subchunk(
             &self.device,
             &self.queue,
             key,
             &result.water,
-            result.water_detail,
+            &aabb_copy,
         );
 
         // Compaction relocates every live allocation in an arena. Rebuild the
@@ -776,17 +784,52 @@ impl State {
         // Workers deliver fully prepared geometry, so a commit is little more
         // than a buffer write. Keep a per-frame floor so streaming always
         // progresses, but let spare time drain a large backlog.
+        //
+        // Mesh workers read-lock the world while they copy a snapshot,
+        // usually for ~0.3 ms but occasionally for several milliseconds when
+        // a worker is descheduled. Waiting for the write lock once per result
+        // turned those into multi-millisecond frame spikes, so results are
+        // committed in small batches that share one bounded lock attempt;
+        // a batch that cannot get the lock in time waits for the next frame.
         let section_start = Instant::now();
         let mut committed = 0;
-        while committed < MAX_MESH_COMMITS_PER_FRAME_CEILING
+        let mut batch = Vec::with_capacity(MESH_COMMIT_BATCH);
+        'commit: while committed < MAX_MESH_COMMITS_PER_FRAME_CEILING
             && (committed < MAX_MESH_COMMITS_PER_FRAME
                 || section_start.elapsed() < MESH_COMMIT_BUDGET)
         {
-            let Some(result) = self.mesh_loader.poll_result() else {
+            while batch.len() < MESH_COMMIT_BATCH
+                && committed + batch.len() < MAX_MESH_COMMITS_PER_FRAME_CEILING
+            {
+                let next = self
+                    .deferred_mesh_results
+                    .pop_front()
+                    .or_else(|| self.mesh_loader.poll_result());
+                let Some(result) = next else {
+                    break;
+                };
+                batch.push(result);
+            }
+            if batch.is_empty() {
                 break;
+            }
+            let commits: Vec<MeshCommit> = {
+                let Some(mut world) = self.world.try_write_for(MESH_COMMIT_LOCK_WAIT) else {
+                    // Keep the order: these go back in front of the queue.
+                    for result in batch.drain(..).rev() {
+                        self.deferred_mesh_results.push_front(result);
+                    }
+                    break 'commit;
+                };
+                batch
+                    .iter()
+                    .map(|result| Self::apply_mesh_bookkeeping(&mut world, result))
+                    .collect()
             };
-            self.update_subchunk_mesh(result);
-            committed += 1;
+            for (result, commit) in batch.drain(..).zip(commits) {
+                self.finish_mesh_commit(result, commit);
+                committed += 1;
+            }
         }
         self.frame_profile.mesh_commit_ms = section_start.elapsed().as_secs_f32() * 1000.0;
         self.frame_profile.update_ms = update_start.elapsed().as_secs_f32() * 1000.0;
@@ -1141,6 +1184,8 @@ impl State {
             self.chunk_loader = minerust::ChunkLoader::new(seed);
             self.mesh_loader =
                 minerust::MeshLoader::new(self.world.clone(), minerust::get_mesh_worker_count());
+        self.deferred_mesh_results.clear();
+        self.post.reset_history();
             self.dirty_mesh_queue.clear();
             self.dirty_mesh_queued.clear();
             self.chunks_rendered = 0;
@@ -1168,4 +1213,24 @@ impl State {
             self.mark_block_changes_dirty(&geometry_positions, &lighting_changes);
         }
     }
+}
+
+/// Results of a mesh commit batch with more than this many entries hold the
+/// world write lock longer than a mesh worker's snapshot copy.
+const MESH_COMMIT_BATCH: usize = 8;
+/// Longest the main thread waits for the world write lock to commit meshes
+/// before deferring them to the next frame. A normal mesh snapshot (the
+/// lock's readers) takes ~0.3 ms.
+const MESH_COMMIT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_micros(600);
+
+/// Outcome of the locked half of a mesh commit.
+enum MeshCommit {
+    Unloaded,
+    Stale,
+    Applied {
+        aabb: minerust::render::frustum::AABB,
+        was_rendered: bool,
+        is_rendered: bool,
+        column_other_rendered: bool,
+    },
 }

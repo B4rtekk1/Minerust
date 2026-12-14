@@ -440,6 +440,7 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
                     // Run game logic (camera, physics, chunk uploads, networking).
                     state.bench_before_frame();
                     state.update();
+                    state.bench_pin_camera();
 
                     match state.render() {
                         Ok(_) => {}

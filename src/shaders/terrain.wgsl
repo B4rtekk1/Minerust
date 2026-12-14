@@ -23,6 +23,8 @@ struct Uniforms {
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var texture_atlas: texture_2d_array<f32>;
 @group(0) @binding(2) var texture_sampler: sampler;
+/// Bilinear at every level (mag included), for the material layers.
+@group(0) @binding(5) var material_sampler: sampler;
 
 // ── Voxel sun shadows ─────────────────────────────────────────────────────── //
 // One bit per block for a 16×16-chunk toroidal window around the camera
@@ -99,9 +101,11 @@ fn gi_cache_sample(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
 
 /// GI at a fragment: the four nearest half-resolution samples, bilinearly
 /// weighted, keeping only those on the fragment's own block face plane so
-/// light never bleeds across an edge. Zero where none match (silhouettes
-/// against the sky, geometry missing from the depth prepass).
-fn gi_sample(frag_xy: vec2<f32>, world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+/// light never bleeds across an edge. Falls back to the irradiance cache
+/// where none match (silhouettes against the sky, geometry missing from the
+/// depth prepass). Alpha: how converged the result is (0-1), which decides
+/// how much of the flood-filled block light it replaces.
+fn gi_sample(frag_xy: vec2<f32>, world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let size = vec2<i32>(textureDimensions(gi_irradiance));
     // Sample h sits at full-res pixel 2h (its centre at 2h + 0.5).
     let p = (frag_xy - vec2<f32>(0.5)) * 0.5;
@@ -110,6 +114,7 @@ fn gi_sample(frag_xy: vec2<f32>, world_pos: vec3<f32>, normal: vec3<f32>) -> vec
     let tolerance = 0.05 + 0.004 * length(world_pos - uniforms.camera_pos);
     var sum = vec3<f32>(0.0);
     var weight = 0.0;
+    var confidence = 0.0;
     for (var i = 0; i < 4; i++) {
         let o = vec2<i32>(i & 1, i >> 1);
         let q = clamp(base + o, vec2<i32>(0), size - vec2<i32>(1));
@@ -124,13 +129,14 @@ fn gi_sample(frag_xy: vec2<f32>, world_pos: vec3<f32>, normal: vec3<f32>) -> vec
         }
         let w = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1) + 1e-3;
         sum += s.rgb * w;
+        confidence += clamp(s.a, 0.0, 1.0) * w;
         weight += w;
     }
     if weight > 0.0 {
-        return sum / weight;
+        return vec4<f32>(sum / weight, confidence / weight);
     }
     let cached = gi_cache_sample(world_pos, normal);
-    return cached.rgb * cached.a;
+    return vec4<f32>(cached.rgb * cached.a, cached.a);
 }
 
 // @shadow-trace-begin (shared verbatim with shadow_mask.wgsl and god_rays.wgsl, see shadow_grid.rs)
@@ -874,6 +880,9 @@ struct VertexOutput {
     @location(7) sun: vec4<f32>,
     /// Face direction (index into NORMALS).
     @location(8) @interpolate(flat) normal_index: u32,
+    /// Flood-filled light of light-emitting blocks, per vertex. Near the
+    /// camera the GI's traced emitter light replaces it (see `shade`).
+    @location(9) block_light: vec3<f32>,
 };
 
 /// Indirect light and unshadowed direct sunlight of one vertex.
@@ -988,6 +997,7 @@ fn vs_legacy(model: LegacyVertexInput) -> VertexOutput {
         clamp(uniforms.sky_visibility, 0.0, 1.0),
     );
     out.light = lighting.ambient;
+    out.block_light = vec3<f32>(0.0);
     out.sun = lighting.sun;
     out.normal_index = n_idx % 6u;
     out.fog = aerial_fog(model.position);
@@ -1073,7 +1083,8 @@ fn pulled_vertex(vertex_id: u32, draw_instance_id: u32) -> VertexOutput {
     // depth, red first. Colored block light and emissive materials are not.
     let water_depth = max(uniforms.water_level + 1.0 - world_position.y, 0.0);
     let water_absorption = exp2(-water_depth * vec3<f32>(0.145, 0.065, 0.029));
-    out.light = lighting.ambient * water_absorption + colored_block_light;
+    out.light = lighting.ambient * water_absorption;
+    out.block_light = colored_block_light;
     out.sun = vec4<f32>(lighting.sun.rgb * water_absorption, lighting.sun.a);
     out.normal_index = n_idx % 6u;
     out.fog = aerial_fog(world_position);
@@ -1135,12 +1146,20 @@ fn block_texture_uv(uv: vec2<f32>, world_pos: vec3<f32>, normal_index: u32, tex_
     }
 }
 
-/// Depth prepass of alpha-tested blocks: only the alpha test.
+/// Depth prepass of opaque blocks: the face normal for the shadow mask and
+/// GI (1 + index into NORMALS; the target is cleared to 0).
 @fragment
-fn fs_depth_cutout(in: DepthOutput) {
+fn fs_depth_normal(in: DepthOutput) -> @location(0) u32 {
+    return in.normal_index + 1u;
+}
+
+/// Depth prepass of alpha-tested blocks: the alpha test, then the normal.
+@fragment
+fn fs_depth_cutout(in: DepthOutput) -> @location(0) u32 {
     let uv = block_texture_uv(in.uv, in.world_pos, in.normal_index, in.tex_index);
     let alpha = textureSample(texture_atlas, texture_sampler, uv, i32(in.tex_index)).a;
     if alpha < 0.5 { discard; }
+    return in.normal_index + 1u;
 }
 
 /// Recolours grass and leaves texels to the column's climate colour while
@@ -1173,6 +1192,14 @@ fn sun_trace_wanted(in: VertexOutput) -> bool {
     let params = shadow_grid.params;
     let dist = length(in.world_pos - uniforms.camera_pos);
     return wants_sun && params.x > 0.5 && uniforms.sun_dir.y > 0.0 && dist < params.y;
+}
+
+/// True when `shade` adds the deferred GI (the voxel grid is on and the
+/// fragment lies within GI_RANGE).
+fn gi_wanted(in: VertexOutput) -> bool {
+    let params = shadow_grid.params;
+    let grid_on = (params.x > 0.5 || params.w > 0.5) && uniforms.is_underwater < 0.5 && in.fog.a < 0.98;
+    return grid_on && length(in.world_pos - uniforms.camera_pos) < GI_RANGE;
 }
 
 /// Sun visibility traced in the fragment shader itself (dynamic models,
@@ -1249,10 +1276,26 @@ fn underwater_backdrop(frag_xy: vec2<f32>, world_pos: vec3<f32>) -> vec3<f32> {
     return (depth_fog + tint + light_rays) * (1.0 + caustics);
 }
 
+/// Bit mask of the atlas layers shown by light-emitting blocks, in the
+/// shadow-grid bits buffer (`emissive_layer_mask` in shadow_grid.rs).
+const EMISSIVE_LAYERS_OFFSET: u32 = 2560004u;
+
+fn layer_emits(layer: u32) -> bool {
+    if layer >= 256u {
+        return false;
+    }
+    return ((shadow_bits[EMISSIVE_LAYERS_OFFSET + (layer >> 5u)] >> (layer & 31u)) & 1u) != 0u;
+}
+
+/// Within this distance the GI traces emitter light (GI_TRACE_RANGE in
+/// gi.wgsl is 44) and may replace the flood-filled block light.
+const EMITTER_GI_RANGE: f32 = 40.0;
+
 /// Everything after the texture fetch and the shadow lookup: the tint, the
 /// lighting multiply and fog. `traced` is the sun visibility, used only
-/// where `sun_trace_wanted` holds.
-fn shade(in: VertexOutput, texel: vec3<f32>, traced: f32, pbr: vec4<f32>, emission: vec4<f32>, details: vec4<f32>, gi: vec3<f32>) -> vec4<f32> {
+/// where `sun_trace_wanted` holds. `gi` is the deferred GI with its
+/// convergence in alpha.
+fn shade(in: VertexOutput, texel: vec3<f32>, traced: f32, pbr: vec4<f32>, emission: vec4<f32>, details: vec4<f32>, gi: vec4<f32>) -> vec4<f32> {
     let wants_sun = max(in.sun.r, max(in.sun.g, in.sun.b)) > 0.01 && in.fog.a < 0.98;
     let params = shadow_grid.params;
     let to_camera = uniforms.camera_pos - in.world_pos;
@@ -1287,7 +1330,14 @@ fn shade(in: VertexOutput, texel: vec3<f32>, traced: f32, pbr: vec4<f32>, emissi
     let mapped_ambient = max(0.5 + 0.5 * dot(normal, ambient_dir), 0.2);
     let ambient_ratio = clamp(mapped_ambient / geo_ambient, 0.8, 1.25);
 
-    var light = in.light * cavity * ambient_ratio;
+    // Block light: the GI's traced emitter light (with real shadows) where
+    // it has converged near the camera, the flood fill everywhere else.
+    // Light-emitting blocks keep it on their own faces: the GI never
+    // lights a block by itself, but its glow belongs on its surface.
+    let self_lit = layer_emits(in.tex_index);
+    let traced_emitters = select(gi.a, 0.0, self_lit)
+        * (1.0 - smoothstep(EMITTER_GI_RANGE * 0.8, EMITTER_GI_RANGE, dist));
+    var light = (in.light + in.block_light * (1.0 - traced_emitters)) * cavity * ambient_ratio;
     var sun_radiance = vec3<f32>(0.0);
     var sun_visibility = 0.0;
     var sun_glass = vec3<f32>(1.0);
@@ -1316,9 +1366,9 @@ fn shade(in: VertexOutput, texel: vec3<f32>, traced: f32, pbr: vec4<f32>, emissi
     let grid_on = (params.x > 0.5 || params.w > 0.5) && uniforms.is_underwater < 0.5 && in.fog.a < 0.98;
     // World-space hash so rough-lobe jitter stays put when the camera moves.
     let noise = world_hash(in.world_pos);
-    if grid_on && dist < GI_RANGE {
+    if gi_wanted(in) {
         let fade = 1.0 - smoothstep(GI_RANGE * 0.6, GI_RANGE, dist);
-        light += gi * fade * (1.0 - metallic);
+        light += gi.rgb * fade * (1.0 - metallic);
     }
 
     var specular = vec3<f32>(0.0);
@@ -1407,24 +1457,21 @@ fn fs_opaque(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     // Bilinear PBR (normals/roughness) avoids lighting flicker under Nearest
     // albedo; at distance fall back to filtered mips (256×256 tiles → +8 LOD).
+    // One hardware-filtered fetch per layer: at LOD 0 the linear magnifier is
+    // the same bilinear blend as `sample_atlas_bilinear` (tile UVs are in
+    // [0, 1] and the sampler clamps to the edge), for a quarter of the loads.
     let uv_grad = max(dot(dpdx(uv), dpdx(uv)), dot(dpdy(uv), dpdy(uv)));
     let pbr_lod = max(0.5 * log2(max(uv_grad, 1e-12)) + 8.0, 0.0);
-    let pbr = select(
-        sample_atlas_bilinear(uv, i32(in.tex_index + PBR_LAYER_OFFSET)),
-        textureSampleLevel(texture_atlas, texture_sampler, uv, i32(in.tex_index + PBR_LAYER_OFFSET), pbr_lod),
-        pbr_lod > 0.5,
-    );
-    let emission = select(
-        sample_atlas_bilinear(uv, i32(in.tex_index + EMISSIVE_LAYER_OFFSET)),
-        textureSampleLevel(texture_atlas, texture_sampler, uv, i32(in.tex_index + EMISSIVE_LAYER_OFFSET), pbr_lod),
-        pbr_lod > 0.5,
-    );
-    let details = select(
-        sample_atlas_bilinear(uv, i32(in.tex_index + MATERIAL_DETAIL_LAYER_OFFSET)),
-        textureSampleLevel(texture_atlas, texture_sampler, uv, i32(in.tex_index + MATERIAL_DETAIL_LAYER_OFFSET), pbr_lod),
-        pbr_lod > 0.5,
-    );
-    let gi = gi_sample(in.clip_position.xy, in.world_pos, NORMALS[in.normal_index]);
+    let material_lod = select(0.0, pbr_lod, pbr_lod > 0.5);
+    let pbr = textureSampleLevel(texture_atlas, material_sampler, uv, i32(in.tex_index + PBR_LAYER_OFFSET), material_lod);
+    let emission = textureSampleLevel(texture_atlas, material_sampler, uv, i32(in.tex_index + EMISSIVE_LAYER_OFFSET), material_lod);
+    let details = textureSampleLevel(texture_atlas, material_sampler, uv, i32(in.tex_index + MATERIAL_DETAIL_LAYER_OFFSET), material_lod);
+    // `shade` only adds GI within GI_RANGE with the voxel grid on; beyond it
+    // the lookup (often the 16-fetch cache fallback) would be thrown away.
+    var gi = vec4<f32>(0.0);
+    if gi_wanted(in) {
+        gi = gi_sample(in.clip_position.xy, in.world_pos, NORMALS[in.normal_index]);
+    }
     return shade(in, tex.rgb, traced, pbr, emission, details, gi);
 }
 
@@ -1440,5 +1487,5 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let emission = sample_atlas_bilinear(uv, i32(in.tex_index + EMISSIVE_LAYER_OFFSET));
     let details = sample_atlas_bilinear(uv, i32(in.tex_index + MATERIAL_DETAIL_LAYER_OFFSET));
     // Not in the depth prepass, so the deferred GI has no samples for them.
-    return shade(in, tex.rgb, traced, pbr, emission, details, vec3<f32>(0.0));
+    return shade(in, tex.rgb, traced, pbr, emission, details, vec4<f32>(0.0));
 }

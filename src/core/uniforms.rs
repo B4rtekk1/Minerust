@@ -88,7 +88,7 @@ pub struct Uniforms {
 
     /// Elapsed time in seconds since application start.
     ///
-    /// Used for animating effects such as water waves, wind, or sky scattering.
+    /// Used for time-dependent effects such as wind and sky scattering.
     pub time: f32,
 
     /// Normalized direction vector toward the sun `[x, y, z]` in world space.
@@ -129,13 +129,13 @@ pub struct Uniforms {
     pub moon_intensity: f32,
     /// Normalized wind direction in XZ space `[x, z]`.
     pub wind_dir: [f32; 2],
-    /// Multiplier applied to the water wave phase speed.
+    /// Multiplier applied to environmental wind effects.
     pub wind_speed: f32,
 
     /// Rain intensity in the range `[0.0, 1.0]`.
     ///
     /// Used by the sky shader to desaturate the atmosphere and dim the sun
-    /// / cloud response under overcast conditions.
+    /// under overcast conditions.
     pub rain_factor: f32,
 
     /// Approximate fraction of open sky visible above the camera.

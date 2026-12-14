@@ -16,8 +16,14 @@ var msaa_depth: texture_depth_multisampled_2d;
 @group(0) @binding(1)
 var hiz_seed: texture_storage_2d<r32float, write>;
 
+/// r: nearest depth, g: the face normal code of that sample (1 + index
+/// into NORMALS of terrain.wgsl, 0 for anything but prepass terrain).
 @group(0) @binding(2)
-var resolved_depth: texture_storage_2d<r32float, write>;
+var resolved_depth: texture_storage_2d<rg32float, write>;
+
+/// Face normal codes written by the depth prepass.
+@group(0) @binding(3)
+var msaa_normal: texture_multisampled_2d<u32>;
 
 const SAMPLE_COUNT: i32 = 4;
 
@@ -25,15 +31,21 @@ const SAMPLE_COUNT: i32 = 4;
 /// nearest one into the full-resolution target.
 fn resolve_pixel(coords: vec2<i32>, src_size: vec2<i32>) -> vec2<f32> {
     let pixel = clamp(coords, vec2<i32>(0), src_size - vec2<i32>(1));
-    var near = 1.0;
+    var near = 2.0;
+    var nearest_sample = 0;
     var far = 0.0;
     for (var s = 0; s < SAMPLE_COUNT; s++) {
         let d = textureLoad(msaa_depth, pixel, s);
-        near = min(near, d);
+        if d < near {
+            near = d;
+            nearest_sample = s;
+        }
         far = max(far, d);
     }
+    near = min(near, 1.0);
     if all(coords < src_size) {
-        textureStore(resolved_depth, coords, vec4<f32>(near, 0.0, 0.0, 1.0));
+        let normal = textureLoad(msaa_normal, pixel, nearest_sample).r;
+        textureStore(resolved_depth, coords, vec4<f32>(near, f32(normal), 0.0, 1.0));
     }
     return vec2<f32>(near, far);
 }

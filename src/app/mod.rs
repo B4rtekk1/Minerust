@@ -1,5 +1,4 @@
 mod bench;
-mod clouds;
 mod game;
 mod gi;
 mod graphics;
@@ -7,6 +6,7 @@ mod init;
 mod input;
 mod keybinds;
 mod performance;
+mod post;
 mod render;
 mod resize;
 mod server;

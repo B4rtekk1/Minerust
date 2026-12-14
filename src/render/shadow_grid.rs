@@ -110,6 +110,41 @@ pub const GLASS_WORDS_PER_SLOT: usize = GLASS_PLANES * BIT_WORDS;
 /// through stained glass.
 pub const GLASS_OFFSET: usize = SDF_OFFSET + SDF_TOTAL_WORDS;
 const GLASS_TOTAL_WORDS: usize = SHADOW_SLOTS * GLASS_WORDS_PER_SLOT;
+/// Light-emitting blocks of each slot, for the GI's light sampling
+/// (`sample_lights` in gi.wgsl), listed per subchunk so the sampler only
+/// considers emitters near a surface (a cave full of glowing crystals
+/// below must not crowd out the lamp next to it): per subchunk a count
+/// followed by up to [`MAX_SUBCHUNK_LIGHTS`] packed entries (see
+/// [`pack_light`]).
+pub const LIGHT_WORDS_PER_SUBCHUNK: usize = 32;
+pub const MAX_SUBCHUNK_LIGHTS: usize = LIGHT_WORDS_PER_SUBCHUNK - 1;
+pub const LIGHT_WORDS_PER_SLOT: usize =
+    LIGHT_WORDS_PER_SUBCHUNK * (WORLD_HEIGHT / SUBCHUNK_HEIGHT) as usize;
+/// The light lists follow the glass planes in the bits buffer.
+pub const LIGHTS_OFFSET: usize = GLASS_OFFSET + GLASS_TOTAL_WORDS;
+const LIGHTS_TOTAL_WORDS: usize = SHADOW_SLOTS * LIGHT_WORDS_PER_SLOT;
+/// One bit per texture-atlas layer: set when a light-emitting block shows
+/// that layer. The terrain shader keeps the flood-filled block light on
+/// those faces (the GI never lights an emitter by itself).
+pub const EMISSIVE_LAYERS_OFFSET: usize = LIGHTS_OFFSET + LIGHTS_TOTAL_WORDS;
+const EMISSIVE_LAYER_WORDS: usize = 8;
+
+/// [`EMISSIVE_LAYERS_OFFSET`]'s bit mask.
+pub fn emissive_layer_mask() -> [u32; EMISSIVE_LAYER_WORDS] {
+    let mut mask = [0u32; EMISSIVE_LAYER_WORDS];
+    for block in BlockType::all() {
+        if block.light_emission() == 0 {
+            continue;
+        }
+        for face in 0..6 {
+            let layer = block.tex_for_face(face) as usize;
+            if layer < EMISSIVE_LAYER_WORDS * 32 {
+                mask[layer / 32] |= 1 << (layer % 32);
+            }
+        }
+    }
+    mask
+}
 /// Terrain fragments within this many chunks of the camera that the shadow
 /// mask does not describe (silhouettes, player models) trace their own
 /// exact ray; further away they take the mask as is. The mask itself
@@ -338,6 +373,75 @@ pub fn glass_planes(chunk: &Chunk) -> Option<(Vec<u32>, u32)> {
         }
     }
     words.map(|w| (w, top))
+}
+
+/// One light: local x (bits 0-3), local z (4-7), y (8-15) and the block's
+/// emitted light per channel, 0-15 (red 16-19, green 20-23, blue 24-27).
+pub fn pack_light(lx: i32, y: i32, lz: i32, color: [u8; 3]) -> u32 {
+    (lx as u32 & 15)
+        | (lz as u32 & 15) << 4
+        | (y as u32 & 255) << 8
+        | u32::from(color[0].min(15)) << 16
+        | u32::from(color[1].min(15)) << 20
+        | u32::from(color[2].min(15)) << 24
+}
+
+/// The light-emitting blocks of a chunk column, per subchunk: a count, then
+/// up to [`MAX_SUBCHUNK_LIGHTS`] packed lights (any further ones are left
+/// out).
+pub fn column_lights(chunk: &Chunk) -> Vec<u32> {
+    static EMISSION: std::sync::OnceLock<[[u8; 3]; 256]> = std::sync::OnceLock::new();
+    let emission = EMISSION.get_or_init(|| {
+        let mut table = [[0u8; 3]; 256];
+        for block in BlockType::all() {
+            table[block.index()] = block.light_emission_color();
+        }
+        table
+    });
+    let mut words = vec![0u32; LIGHT_WORDS_PER_SLOT];
+    let mut add = |lx: i32, y: i32, lz: i32, color: [u8; 3]| {
+        let base = (y / SUBCHUNK_HEIGHT) as usize * LIGHT_WORDS_PER_SUBCHUNK;
+        let count = words[base] as usize;
+        if count < MAX_SUBCHUNK_LIGHTS {
+            words[base + 1 + count] = pack_light(lx, y, lz, color);
+            words[base] += 1;
+        }
+    };
+    for (sy, sub) in chunk.subchunks.iter().enumerate() {
+        if sub.is_empty {
+            continue;
+        }
+        let base_y = sy as i32 * SUBCHUNK_HEIGHT;
+        match sub.storage() {
+            SubChunkStorage::Uniform(block) => {
+                let color = emission[block.index()];
+                if color != [0; 3] {
+                    for lx in 0..CHUNK_SIZE {
+                        for ly in 0..SUBCHUNK_HEIGHT {
+                            for lz in 0..CHUNK_SIZE {
+                                add(lx, base_y + ly, lz, color);
+                            }
+                        }
+                    }
+                }
+            }
+            SubChunkStorage::Dense(blocks) => {
+                let mut index = 0;
+                for lx in 0..CHUNK_SIZE {
+                    for ly in 0..SUBCHUNK_HEIGHT {
+                        for lz in 0..CHUNK_SIZE {
+                            let color = emission[blocks[index].index()];
+                            if color != [0; 3] {
+                                add(lx, base_y + ly, lz, color);
+                            }
+                            index += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    words
 }
 
 /// Builds the occupancy bits and height pyramid of a chunk column.
@@ -831,6 +935,8 @@ pub struct ShadowGrid {
     sdf_dirty_urgent: bool,
     sdf_dirty_deferred_since: Option<u64>,
     frame: u64,
+    /// The emissive-layer mask still has to be written to the bits buffer.
+    emissive_mask_pending: bool,
     sdf_origin_brick_xz: [i32; 2],
     far: FarGrid,
     far_clear_pending: bool,
@@ -846,8 +952,12 @@ impl ShadowGrid {
     pub fn new(device: &wgpu::Device) -> Self {
         let bits = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Shadow Grid Bits"),
-            size: ((SHADOW_SLOTS * WORDS_PER_SLOT + SDF_TOTAL_WORDS + GLASS_TOTAL_WORDS) * 4)
-                as u64,
+            size: ((SHADOW_SLOTS * WORDS_PER_SLOT
+                + SDF_TOTAL_WORDS
+                + GLASS_TOTAL_WORDS
+                + LIGHTS_TOTAL_WORDS
+                + EMISSIVE_LAYER_WORDS)
+                * 4) as u64,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
@@ -973,6 +1083,7 @@ impl ShadowGrid {
             sdf_dirty_urgent: true,
             sdf_dirty_deferred_since: None,
             frame: 0,
+            emissive_mask_pending: true,
             sdf_origin_brick_xz: [i32::MIN; 2],
             far: FarGrid::new(device),
             far_clear_pending: false,
@@ -1048,6 +1159,13 @@ impl ShadowGrid {
         reflections: bool,
     ) {
         self.frame = self.frame.saturating_add(1);
+        if std::mem::take(&mut self.emissive_mask_pending) {
+            queue.write_buffer(
+                &self.bits,
+                (EMISSIVE_LAYERS_OFFSET * 4) as u64,
+                bytemuck::cast_slice(&emissive_layer_mask()),
+            );
+        }
         let enabled = shadows || reflections;
         if world.instance_id != self.world_id {
             self.world_id = world.instance_id;
@@ -1194,6 +1312,13 @@ impl ShadowGrid {
                         0
                     }
                 };
+                // Emitters for the GI's light sampling (a few hundred bytes,
+                // always rewritten so a reused slot never keeps old lights).
+                queue.write_buffer(
+                    &self.bits,
+                    ((LIGHTS_OFFSET + index * LIGHT_WORDS_PER_SLOT) * 4) as u64,
+                    bytemuck::cast_slice(&column_lights(chunk)),
+                );
                 self.slots[index] = Slot {
                     tag: (cx, cz),
                     version,
@@ -1482,6 +1607,15 @@ mod tests {
             "const GLASS_SLOT_WORDS: u32 = {GLASS_WORDS_PER_SLOT}u;"
         )));
         assert!(shader.contains(&format!("const GLASS_PLANE_WORDS: u32 = {BIT_WORDS}u;")));
+        assert!(shader.contains(&format!(
+            "const EMISSIVE_LAYERS_OFFSET: u32 = {EMISSIVE_LAYERS_OFFSET}u;"
+        )));
+        let gi = include_str!("../shaders/gi.wgsl");
+        assert!(gi.contains(&format!("const LIGHTS_OFFSET: u32 = {LIGHTS_OFFSET}u;")));
+        assert!(gi.contains(&format!("const LIGHT_SLOT_WORDS: u32 = {LIGHT_WORDS_PER_SLOT}u;")));
+        assert!(gi.contains(&format!(
+            "const LIGHT_SUBCHUNK_WORDS: u32 = {LIGHT_WORDS_PER_SUBCHUNK}u;"
+        )));
         for shader in [
             include_str!("../shaders/terrain.wgsl"),
             include_str!("../shaders/water.wgsl"),

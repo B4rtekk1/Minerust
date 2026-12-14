@@ -499,7 +499,7 @@ struct SubchunkMeta {
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) world_pos:   vec3<f32>,
-    @location(1) wave_normal: vec3<f32>,
+    @location(1) normal: vec3<f32>,
     /// Water depth below the surface in blocks (0 at the shore, 15 = deep).
     @location(2) water_depth: f32,
     /// 1 for the top surface, 0 for side faces.
@@ -525,130 +525,12 @@ const GLASS_TINTS = array<vec3<f32>, 8>(
     vec3<f32>(1.00, 0.45, 0.78),
 );
 
-// ── Realistic water ───────────────────────────────────────────────────────── //
-// Wave shapes are baked once into tiling texture layers (see
-// `src/render/water_waves.rs`): each texel holds (value, d/du, d/dv, extra).
-// The surface is built from several samples of those layers, each rotated
-// relative to the wind, scaled to a non-harmonic tile size and scrolled at
-// its own speed, so the sum never visibly repeats. A slow macro layer warps
-// the sampling position (bent crests) and modulates amplitude (wave groups).
-//
-// Peak height: Σ swell amplitude (0.094) × 1.25 group envelope × 1.15 depth
-// scale ≈ 0.135, below WATER_LEVEL_OFFSET, so the surface never rises above
-// the block top and never pokes through the shore.
-@group(0) @binding(11) var wave_layers: texture_2d_array<f32>;
-@group(0) @binding(12) var wave_sampler: sampler;
-
-const LAYER_SWELL: i32 = 0;
-const LAYER_RIPPLES: i32 = 1;
-const LAYER_MACRO: i32 = 2;
-// (tile size [blocks], angle from the wind [rad], scroll speed [blocks/s], amplitude)
-// Two swell samples + one ripple sample + one macro sample (+ the refracted
-// scene) are all the texture reads a water pixel needs.
-const SWELLS = array<vec4<f32>, 2>(
-    vec4<f32>(104.0,  0.00, 2.2, 0.058),
-    vec4<f32>( 67.0,  0.55, 1.6, 0.036),
-);
-const RIPPLE = vec4<f32>(9.0, 0.40, 0.60, 0.034);
-const MACRO_TILE: f32 = 300.0;
-const WARP_BLOCKS: f32 = 5.0;
+// ── Static water ──────────────────────────────────────────────────────────── //
 // Per-block absorption of light travelling through water (red is lost
 // first, so shallows look turquoise and depths blue).
 const ABSORPTION = vec3<f32>(0.26, 0.075, 0.050);
 const DEEP_SCATTER = vec3<f32>(0.010, 0.070, 0.115);
 const PI: f32 = 3.14159265;
-
-fn wind_angle() -> f32 {
-    return atan2(uniforms.wind_dir_z, uniforms.wind_dir_x + 1e-4);
-}
-
-fn rotate(p: vec2<f32>, angle: f32) -> vec2<f32> {
-    let c = cos(angle);
-    let s = sin(angle);
-    return vec2<f32>(c * p.x - s * p.y, s * p.x + c * p.y);
-}
-
-fn layer_uv(p: vec2<f32>, tile: f32, angle: f32, scroll: f32) -> vec2<f32> {
-    return rotate(p, -angle) / tile + vec2<f32>(scroll / tile, 0.0);
-}
-
-/// Converts a fetched texel to (value, ∂/∂x, ∂/∂z, extra) in world units.
-fn to_world(t: vec4<f32>, tile: f32, angle: f32) -> vec4<f32> {
-    return vec4<f32>(t.x, rotate(t.yz, angle) / tile, t.w);
-}
-
-/// Fragment-stage fetch: implicit derivatives pick the mip, so this must
-/// stay in uniform control flow.
-fn fetch_fs(layer: i32, p: vec2<f32>, tile: f32, angle: f32, scroll: f32) -> vec4<f32> {
-    let t = textureSample(wave_layers, wave_sampler, layer_uv(p, tile, angle, scroll), layer);
-    return to_world(t, tile, angle);
-}
-
-/// Vertex-stage fetch from the top mip.
-fn fetch_vs(layer: i32, p: vec2<f32>, tile: f32, angle: f32, scroll: f32) -> vec4<f32> {
-    let t = textureSampleLevel(wave_layers, wave_sampler, layer_uv(p, tile, angle, scroll), layer, 0.0);
-    return to_world(t, tile, angle);
-}
-
-/// Macro texel → (warp offset xz [blocks], long-wave group, short-wave group).
-/// The warp channels come back divided by the tile size (they share the
-/// derivative slots), so they are scaled back up to blocks.
-fn macro_params(m: vec4<f32>) -> vec4<f32> {
-    return vec4<f32>(
-        m.yz * MACRO_TILE * WARP_BLOCKS,
-        0.65 + 0.6 * smoothstep(-0.45, 0.45, m.x),
-        0.65 + 0.6 * smoothstep(-0.45, 0.45, m.w),
-    );
-}
-
-fn macro_uv_args(time: f32) -> vec3<f32> {
-    return vec3<f32>(MACRO_TILE, 0.3, time * 0.8);
-}
-
-/// Swell (h, ∂h/∂x, ∂h/∂z) in the fragment stage.
-fn swell_fs(p: vec2<f32>, time: f32) -> vec3<f32> {
-    let a = macro_uv_args(time);
-    let m = macro_params(fetch_fs(LAYER_MACRO, p, a.x, a.y, a.z));
-    let q = p + m.xy;
-    let base = wind_angle();
-    let s0 = fetch_fs(LAYER_SWELL, q, SWELLS[0].x, base + SWELLS[0].y, time * SWELLS[0].z);
-    let s1 = fetch_fs(LAYER_SWELL, q, SWELLS[1].x, base + SWELLS[1].y, time * SWELLS[1].z);
-    return s0.xyz * SWELLS[0].w * m.z + s1.xyz * SWELLS[1].w * m.w;
-}
-
-/// Swell height in the vertex stage.
-fn swell_vs(p: vec2<f32>, time: f32) -> f32 {
-    let a = macro_uv_args(time);
-    let m = macro_params(fetch_vs(LAYER_MACRO, p, a.x, a.y, a.z));
-    let q = p + m.xy;
-    let base = wind_angle();
-    let s0 = fetch_vs(LAYER_SWELL, q, SWELLS[0].x, base + SWELLS[0].y, time * SWELLS[0].z);
-    let s1 = fetch_vs(LAYER_SWELL, q, SWELLS[1].x, base + SWELLS[1].y, time * SWELLS[1].z);
-    return s0.x * SWELLS[0].w * m.z + s1.x * SWELLS[1].w * m.w;
-}
-
-/// Ripples: (h, ∂h/∂x, ∂h/∂z, foam noise). The layer already holds three
-/// baked octaves, so a single fetch suffices.
-fn ripples(p: vec2<f32>, time: f32) -> vec4<f32> {
-    let r = fetch_fs(LAYER_RIPPLES, p, RIPPLE.x, wind_angle() + RIPPLE.y, time * RIPPLE.z);
-    return vec4<f32>(r.xyz * RIPPLE.w, r.w);
-}
-
-/// Wave amplitude scale for a given water depth: calm in the shallows so
-/// the surface hugs the shore, fuller over open water.
-fn depth_wave_scale(depth: f32) -> f32 {
-    return smoothstep(0.4, 4.0, depth) * mix(0.85, 1.15, smoothstep(6.0, 14.0, depth));
-}
-
-/// Breaking-surf foam: irregular bands rolling towards the shore, torn up
-/// by the ripple foam noise. Returns coverage 0..1.
-fn shore_foam(depth: f32, time: f32, noise: f32, wobble: f32) -> f32 {
-    let near_shore = 1.0 - smoothstep(0.35, 2.4, depth);
-    let bands = sin(depth * 3.6 + time * 1.4 + wobble * 5.0) * 0.5 + 0.5;
-    let edge = 1.0 - smoothstep(0.0, 0.6, depth + noise * 0.4);
-    let coverage = near_shore * (bands * 0.6 + 0.4) * (0.55 + noise) + edge * 0.6;
-    return smoothstep(0.45, 0.8, coverage);
-}
 
 /// GGX normal distribution for the sun highlight.
 fn ggx(n_dot_h: f32, roughness: f32) -> f32 {
@@ -664,18 +546,6 @@ fn face_normal(index: u32) -> vec3<f32> {
         vec3<f32>(0.0, 0.0, -1.0), vec3<f32>(0.0, 0.0, 1.0)
     );
     return normals[index % 6u];
-}
-
-fn cheap_water_normal(world_xz: vec2<f32>, time: f32) -> vec3<f32> {
-    let wind = normalize(vec2<f32>(uniforms.wind_dir_x, uniforms.wind_dir_z) + vec2<f32>(0.001, 0.001));
-    let cross_wind = vec2<f32>(-wind.y, wind.x);
-    let speed = max(uniforms.wind_speed, 0.15);
-
-    let phase_a = dot(world_xz, wind) * 0.55 - time * speed * 0.70;
-    let phase_b = dot(world_xz, cross_wind) * 1.15 + time * speed * 0.42;
-    let slope = wind * (cos(phase_a) * 0.115) + cross_wind * (cos(phase_b) * 0.045);
-
-    return normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
 }
 
 @vertex
@@ -711,21 +581,11 @@ fn vs_water(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) subc
     }
     if normal_index == 3u && !is_glass {
         pos.y -= max(WATER_LEVEL_OFFSET, drop);
-        normal = cheap_water_normal(pos.xz, uniforms.time);
-        if uniforms.water_quality > 0.5 {
-            // Displace by the swell; the exact per-pixel normal is computed
-            // in the fragment shader.
-            // Distant water only needs normals; skip displacement there.
-            let fade = 1.0 - smoothstep(64.0, 160.0, length(pos.xz - uniforms.camera_pos.xz));
-            if fade > 0.0 {
-                pos.y += swell_vs(pos.xz, uniforms.time) * depth_wave_scale(depth) * fade;
-            }
-        }
     }
 
     out.clip_position = uniforms.view_proj * vec4<f32>(pos, 1.0);
     out.world_pos = pos;
-    out.wave_normal = normal;
+    out.normal = normal;
     out.water_depth = depth;
     out.is_surface = select(0u, 1u, normal_index == 3u);
     out.material = material;
@@ -790,24 +650,13 @@ fn aerial_perspective(color: vec3<f32>, world_pos: vec3<f32>, sun_dir: vec3<f32>
 }
 
 fn realistic_water(in: VertexOutput) -> vec4<f32> {
-    let time = uniforms.time;
     let to_camera = uniforms.camera_pos - in.world_pos;
     let dist = max(length(to_camera), 0.001);
     let view_dir = to_camera / dist;
     let sun_dir = normalize(uniforms.sun_position);
     let day = smoothstep(-0.08, 0.24, sun_dir.y);
     let depth = max(in.water_depth, 0.0);
-    let wave_scale = depth_wave_scale(depth);
-
-    // Surface normal straight from the baked slopes. Mipmapping already
-    // smooths distant ripples; the extra fade keeps them from shimmering.
-    let p = in.world_pos.xz;
-    let ripple_amount = (1.0 - smoothstep(30.0, 110.0, dist)) * mix(0.35, 1.0, smoothstep(0.2, 2.0, depth));
-    let sw = swell_fs(p, time) * wave_scale;
-    let rp = ripples(p, time);
-    let slope = sw.yz + rp.yz * ripple_amount;
-    let h0 = sw.x + rp.x * ripple_amount;
-    let normal = normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
+    let normal = normalize(in.normal);
 
     let n_dot_v = clamp(dot(normal, view_dir), 0.0, 1.0);
     let fresnel = schlick_fresnel(n_dot_v);
@@ -827,12 +676,6 @@ fn realistic_water(in: VertexOutput) -> vec4<f32> {
     let light_level = mix(0.18, 1.0, day) + uniforms.moon_intensity * 0.12;
     let inscatter = DEEP_SCATTER * light_level;
     var refracted = behind * transmittance + inscatter * (vec3<f32>(1.0) - transmittance);
-
-    // Light scattered inside wave crests facing away from the sun.
-    let crest = clamp(h0 / 0.08, 0.0, 1.0);
-    let sun_flat = normalize(vec3<f32>(sun_dir.x, 0.0, sun_dir.z) + vec3<f32>(1e-4, 0.0, 0.0));
-    let backlit = pow(max(dot(-view_dir, sun_flat), 0.0) * 0.5 + 0.5, 4.0);
-    refracted += vec3<f32>(0.05, 0.22, 0.20) * crest * backlit * day * 0.6;
 
     // Reflection of the sky.
     let refl_dir = normalize(reflect(-view_dir, normal));
@@ -856,8 +699,7 @@ fn realistic_water(in: VertexOutput) -> vec4<f32> {
     let reflectance = mix(fresnel, max(fresnel, SSR_MIN_REFLECTANCE), ssr.a);
     var color = mix(refracted, reflected, reflectance);
 
-    // Sun glitter: a GGX highlight that broadens with distance so far waves
-    // keep a soft sheen instead of aliasing into noise.
+    // A stable GGX highlight on the flat surface.
     if sun_dir.y > -0.05 {
         let half_dir = normalize(sun_dir + view_dir);
         let roughness = mix(0.07, 0.22, smoothstep(20.0, 220.0, dist));
@@ -867,14 +709,6 @@ fn realistic_water(in: VertexOutput) -> vec4<f32> {
         let sun_color = mix(vec3<f32>(1.0, 0.62, 0.32), vec3<f32>(1.0, 0.95, 0.86), smoothstep(0.0, 0.35, sun_dir.y));
         color += sun_color * min(spec, 60.0) * 0.30 * day;
     }
-
-    // Foam along the shore and on the steepest crests.
-    let foam = max(
-        shore_foam(depth, time, rp.w, sw.x * 8.0),
-        smoothstep(0.8, 1.0, crest) * smoothstep(0.1, 0.5, rp.w) * 0.7,
-    );
-    let foam_light = mix(0.12, 0.95, day) * mix(0.55, 1.0, max(normal.y, 0.0));
-    color = mix(color, vec3<f32>(0.92, 0.96, 0.98) * foam_light, foam * 0.9);
 
     color = aerial_perspective(color, in.world_pos, sun_dir);
     // The refracted scene is composited here, so the result is opaque.
@@ -928,7 +762,7 @@ fn fs_water(in: VertexOutput) -> @location(0) vec4<f32> {
     let to_camera = uniforms.camera_pos - in.world_pos;
     let dist = max(length(to_camera), 0.001);
     let view_dir = to_camera / dist;
-    let normal = normalize(in.wave_normal);
+    let normal = normalize(in.normal);
     let sun_dir = normalize(uniforms.sun_position);
     let day = smoothstep(-0.08, 0.24, sun_dir.y);
 

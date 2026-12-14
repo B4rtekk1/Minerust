@@ -17,7 +17,6 @@ render/
 ├── quad.rs             ← Packed quad streams
 ├── shadow_grid.rs      ← Shadow-grid helper
 ├── texture.rs          ← Atlas texture loading
-└── water_waves.rs      ← Water animation helper
 ```
 
 ## Current renderer behavior
@@ -50,8 +49,8 @@ geometry uses packed quads (`quad.rs`) and GPU-managed ranges (`indirect.rs`), n
 ### `mesh_loader.rs` - Mesh Generation
 `MeshLoader` schedules bounded, deduplicated requests on background worker threads and
 returns versioned `MeshResult`s. Results contain packed near terrain, merged far terrain,
-stored 2×2×2 terrain LOD, detailed water, and merged far water quads; the app validates
-versions and handles GPU allocation/upload on the main/render side.
+stored 2×2×2 terrain LOD, and merged static-water quads; the app validates versions and
+handles GPU allocation/upload on the main/render side.
 
 ### `atlas_map.rs` - Texture Atlas
 This module contains a private helper for packing individual images into a square atlas;
@@ -118,4 +117,3 @@ is not drawn by the current culler.
 ---
 
 **Key Takeaway:** The `render/` module transforms voxel data into GPU-rendered visuals using modern rendering techniques like GPU-driven rendering and frustum culling. It's optimized for both visual quality and performance.
-

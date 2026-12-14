@@ -290,6 +290,8 @@ impl State {
             minerust::ChunkLoader::new_with_version(saved.seed, saved.generator_version);
         self.mesh_loader =
             minerust::MeshLoader::new(self.world.clone(), minerust::get_mesh_worker_count());
+        self.deferred_mesh_results.clear();
+        self.post.reset_history();
         self.chunks_rendered = 0;
         self.subchunks_rendered = 0;
         self.hiz_valid = false;
@@ -359,6 +361,8 @@ impl State {
         self.chunk_loader = minerust::ChunkLoader::new_with_config(seed, generation);
         self.mesh_loader =
             minerust::MeshLoader::new(self.world.clone(), minerust::get_mesh_worker_count());
+        self.deferred_mesh_results.clear();
+        self.post.reset_history();
         self.chunks_rendered = 0;
         self.subchunks_rendered = 0;
         self.enqueue_all_dirty_meshes();

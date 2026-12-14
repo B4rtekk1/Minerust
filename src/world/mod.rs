@@ -12,4 +12,4 @@ pub use generation::{GenerationConfig, QualityLevel, TerrainPipeline, WorldPrese
 pub use generator::{ChunkGenerator, GeneratorVersion};
 pub use item_entity::{block_for_item, drop_for_block, EntityId, ItemEntity};
 pub use loader::{ChunkGenResult, ChunkLoader};
-pub use terrain::World;
+pub use terrain::{MeshSourceRegion, World};

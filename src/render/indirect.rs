@@ -133,8 +133,8 @@ pub struct CullBounds {
 }
 
 impl CullBounds {
-    /// Bounds of a freshly meshed subchunk. Water gets a margin for its wave
-    /// displacement.
+    /// Bounds of a freshly meshed subchunk. Water gets a margin for lowered
+    /// flowing-water corners and the surface offset.
     pub fn from_mesh(
         terrain: &[PackedQuad],
         terrain_far: &[PackedQuad],
@@ -210,7 +210,7 @@ fn quad_extent(quad: &PackedQuad, margin: i32) -> ([i32; 3], [i32; 3]) {
 /// otherwise unused `w` of the AABB corners, as the mantissa of a float with
 /// a fixed exponent (a plain integer bit pattern would be a denormal) and
 /// bit 22 of the maximum set to mark the bounds valid. `groups` pairs each
-/// quad list with a safety margin in half blocks (water is displaced by waves).
+/// quad list with a safety margin in half blocks (water corners can be lowered).
 /// Returns `[0.0, 0.0]` (no bounds: the shader falls back to the full cell)
 /// when there is no geometry.
 pub fn pack_tight_bounds(groups: &[(&[PackedQuad], i32)]) -> [f32; 2] {
@@ -288,9 +288,6 @@ struct SubchunkAlloc {
     /// needs to relocate the allocation's base offset.
     far_range: Option<TerrainDrawRange>,
     lod_range: Option<TerrainDrawRange>,
-    /// Leading quads drawn near the camera; the rest (`quad_count -
-    /// detail_count`) are a merged stand-in drawn far away (water only).
-    detail_count: u32,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -1072,21 +1069,7 @@ impl IndirectManager {
         quads: &[PackedQuad],
         _aabb: &AABB,
     ) -> bool {
-        self.upload_subchunk_with_detail(device, queue, key, quads, quads.len() as u32)
-    }
-
-    /// Like [`Self::upload_subchunk`], but only the first `detail_count`
-    /// quads are drawn near the camera; the remaining quads replace them
-    /// beyond the distant-water range (see `cull.wgsl`).
-    pub fn upload_subchunk_with_detail(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        key: SubchunkKey,
-        quads: &[PackedQuad],
-        detail_count: u32,
-    ) -> bool {
-        self.upload_subchunk_internal(device, queue, key, quads, detail_count, None)
+        self.upload_subchunk_internal(device, queue, key, quads, None)
     }
 
     /// Uploads the near, merged-far and 2×2×2 LOD terrain ranges together.
@@ -1110,7 +1093,6 @@ impl IndirectManager {
             queue,
             key,
             &grouped,
-            grouped.len() as u32,
             Some(ranges),
         )
     }
@@ -1132,7 +1114,6 @@ impl IndirectManager {
             queue,
             key,
             &prepared.quads,
-            prepared.quads.len() as u32,
             Some(prepared.ranges),
         )
     }
@@ -1143,7 +1124,6 @@ impl IndirectManager {
         queue: &wgpu::Queue,
         key: SubchunkKey,
         quads: &[PackedQuad],
-        detail_count: u32,
         terrain_variants: Option<TerrainVariantRanges>,
     ) -> bool {
         // Empty geometry means the subchunk should be removed.
@@ -1225,7 +1205,6 @@ impl IndirectManager {
             groups,
             far_range: terrain_ranges.map(|ranges| ranges.far),
             lod_range: terrain_ranges.map(|ranges| ranges.lod),
-            detail_count: detail_count.min(quad_count),
         };
 
         let quad_byte_offset = alloc.quad_offset as u64 * size_of::<PackedQuad>() as u64;
@@ -1452,9 +1431,9 @@ impl IndirectManager {
             .get(&key)
             .map(|alloc| {
                 [
-                    alloc.detail_count * 6,
+                    alloc.quad_count * 6,
                     alloc.quad_offset * 6,
-                    (alloc.quad_count - alloc.detail_count) * 6,
+                    0,
                     1,
                 ]
             })
@@ -1550,9 +1529,9 @@ impl IndirectManager {
                 .get(key)
                 .map(|alloc| {
                     [
-                        alloc.detail_count * 6,
+                        alloc.quad_count * 6,
                         alloc.quad_offset * 6,
-                        (alloc.quad_count - alloc.detail_count) * 6,
+                        0,
                         1,
                     ]
                 })

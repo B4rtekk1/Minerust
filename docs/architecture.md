@@ -75,15 +75,17 @@ All passes are recorded into one command encoder in `State::render`
 |---|---|---|---|
 | 1 | Shadow grid / distance field | compute | Streams changed columns into the voxel occupancy window and rebuilds the brick distance field |
 | 2 | Culling | compute | Frustum + Hi-Z (previous frame) test per subchunk and face direction; writes indirect draw lists, sorted front to back |
-| 3 | Terrain depth prepass | render | Depth only, so shading later runs with an `Equal` test and no overdraw |
-| 4 | Depth resolve | compute | MSAA depth → single-sample depth and the Hi-Z seed |
+| 3 | Terrain depth prepass | render | Depth plus the exact face normal (R8Uint), so shading later runs with an `Equal` test and no overdraw, and the shadow mask and GI never have to guess normals from depth |
+| 4 | Depth resolve | compute | MSAA depth → single-sample nearest depth with that sample's normal code (Rg32Float) and the Hi-Z seed |
 | 5 | Hi-Z generation | compute | Depth pyramid used by next frame's culling |
 | 6 | Shadow mask | compute | Traces one sun ray per visible pixel through the voxel grid (trace, refine, rays) |
-| 6b | GI | compute | Half-resolution voxel GI: checkerboard ray tracing, material/depth-validated temporal accumulation with variance clipping, three variance-guided à-trous passes and a dynamic world-space irradiance cache (`src/shaders/gi.wgsl`) |
+| 6b | GI | compute | Half-resolution voxel GI: checkerboard ray tracing plus emitter light sampling (RIS over the light-emitting blocks of the 3×3×3 surrounding subchunks, one shadow ray), material/depth-validated temporal accumulation with variance clipping, three variance-guided à-trous passes and a dynamic world-space irradiance cache (`src/shaders/gi.wgsl`). Near the camera the traced emitter light replaces the flood-filled vertex block light |
 | 7 | Opaque | render | Terrain shading (PBR, ray-marched reflections, upsampled GI), dropped items and remote players, sky, sun/moon |
 | 8 | God rays + denoise | compute | Quarter-resolution ray-marched light shafts |
-| 9 | Transparent | render | Water (reflection, refraction, foam) and the targeted-block outline; resolves MSAA |
-| 10 | Composite | render | Tonemapping, underwater grading, god-ray upsampling, vignette, menu blur |
+| 9 | Transparent | render | Static water (reflection and refraction) and the targeted-block outline; resolves MSAA |
+| 9b | TAA | compute | With `anti_aliasing = "taa"` the scene is drawn with a Halton sub-pixel jitter; the resolve reprojects the history with dilated depth, samples it with Catmull-Rom, rejects it by stored distance and YCoCg variance clipping, and blends on reversibly tonemapped colour (`src/shaders/taa.wgsl`, `src/app/post.rs`) |
+| 9c | Bloom + auto exposure | render + compute | Physically based bloom mip chain (13-tap downsample with Karis average, tent upsample) and a log-luminance histogram with percentile averaging and eye-like adaptation (`bloom.wgsl`, `exposure.wgsl`) |
+| 10 | Composite | render | Exposure, bloom, ACES tonemapping, post-TAA sharpening, underwater grading, god-ray upsampling, vignette, menu blur |
 | 11 | UI + text | render | Crosshair, hotbar, inventory, menus, glyphon text |
 
 When the adapter supports `MULTI_DRAW_INDIRECT_COUNT`, the GPU also decides

@@ -6,11 +6,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WaterQuality {
-    /// The original lightweight water: gentle ripples and a flat tint.
+    /// Lightweight water shading with a flat surface.
     #[default]
     Classic,
-    /// Animated waves, depth-based colour and clarity, sun glitter, crest
-    /// scattering and shoreline foam.
+    /// Physically shaded flat water with depth-based colour and reflections.
     Realistic,
 }
 
@@ -45,12 +44,17 @@ impl WaterQuality {
     }
 }
 
-/// Edge anti-aliasing. Changing it rebuilds every render pipeline, so the
+/// Anti-aliasing. Changing it rebuilds every render pipeline, so the
 /// choice is saved and applied at the next start.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AntiAliasing {
-    /// 4× MSAA: smoothest edges, highest raster and memory cost.
+    /// Temporal anti-aliasing (src/app/post.rs): jittered single-sample
+    /// rendering accumulated over frames. Smooths every kind of aliasing
+    /// (edges, textures, shading, specular) and costs less than MSAA.
     #[default]
+    #[serde(rename = "taa")]
+    Taa,
+    /// 4× MSAA: smooth geometry edges, highest raster and memory cost.
     #[serde(rename = "4x")]
     Msaa4,
     /// 2× MSAA: roughly half the multisample cost.
@@ -64,9 +68,10 @@ pub enum AntiAliasing {
 impl AntiAliasing {
     pub fn next(self) -> Self {
         match self {
+            Self::Taa => Self::Msaa4,
             Self::Msaa4 => Self::Msaa2,
             Self::Msaa2 => Self::Off,
-            Self::Off => Self::Msaa4,
+            Self::Off => Self::Taa,
         }
     }
 
@@ -74,12 +79,13 @@ impl AntiAliasing {
         match self {
             Self::Msaa4 => 4,
             Self::Msaa2 => 2,
-            Self::Off => 1,
+            Self::Taa | Self::Off => 1,
         }
     }
 
     pub fn menu_label(self) -> &'static str {
         match self {
+            Self::Taa => "ANTI-ALIASING: TAA",
             Self::Msaa4 => "ANTI-ALIASING: 4X",
             Self::Msaa2 => "ANTI-ALIASING: 2X",
             Self::Off => "ANTI-ALIASING: OFF",
@@ -88,10 +94,20 @@ impl AntiAliasing {
 
     fn key(self) -> &'static str {
         match self {
+            Self::Taa => "taa",
             Self::Msaa4 => "4x",
             Self::Msaa2 => "2x",
             Self::Off => "off",
         }
+    }
+
+    /// `MINERUST_AA=taa|4x|2x|off` overrides the saved choice for this run
+    /// (benchmarks and A/B comparisons).
+    pub fn from_env() -> Option<Self> {
+        let value = std::env::var("MINERUST_AA").ok()?;
+        [Self::Taa, Self::Msaa4, Self::Msaa2, Self::Off]
+            .into_iter()
+            .find(|aa| aa.key() == value)
     }
 }
 
@@ -136,7 +152,12 @@ impl GraphicsOptions {
                 }
                 ("shadows", v) => options.shadows = v != "off",
                 ("aa", v) => {
-                    for aa in [AntiAliasing::Msaa4, AntiAliasing::Msaa2, AntiAliasing::Off] {
+                    for aa in [
+                        AntiAliasing::Taa,
+                        AntiAliasing::Msaa4,
+                        AntiAliasing::Msaa2,
+                        AntiAliasing::Off,
+                    ] {
                         if v == aa.key() {
                             options.anti_aliasing = aa;
                         }
@@ -170,7 +191,9 @@ mod tests {
         let off = GraphicsOptions::parse("water=classic\naa=off\n");
         assert_eq!(off.anti_aliasing, AntiAliasing::Off);
         assert_eq!(off.anti_aliasing.sample_count(), 1);
-        assert_eq!(AntiAliasing::Off.next(), AntiAliasing::Msaa4);
+        assert_eq!(AntiAliasing::Off.next(), AntiAliasing::Taa);
+        assert_eq!(AntiAliasing::Taa.next(), AntiAliasing::Msaa4);
+        assert_eq!(AntiAliasing::Taa.sample_count(), 1);
         assert_eq!(GraphicsOptions::parse("water=classic"), GraphicsOptions::default());
         assert_eq!(GraphicsOptions::parse("garbage"), GraphicsOptions::default());
         assert!(GraphicsOptions::default().shadows);

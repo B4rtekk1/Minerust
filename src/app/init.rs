@@ -302,7 +302,10 @@ impl State {
         // Player settings (`settings.toml`). The render distance must be set
         // before the world and chunk loader are created below.
         let settings = super::settings::Settings::load();
-        let graphics = settings.graphics;
+        let mut graphics = settings.graphics;
+        if let Some(aa) = super::graphics::AntiAliasing::from_env() {
+            graphics.anti_aliasing = aa;
+        }
         let game_options = settings.game;
         minerust::set_render_distance(game_options.render_distance);
         let keybinds = super::keybinds::Keybinds::load();
@@ -336,6 +339,7 @@ impl State {
         // is used for SSR so that the water shader can sample the opaque scene
         // depth at full precision.
         let depth_texture = Self::create_depth_texture(&device, &config, msaa_sample_count);
+        let normal_target = Self::create_normal_target(&device, &config, msaa_sample_count);
         let msaa_texture_view =
             Self::create_msaa_texture(&device, &config, hdr_format, msaa_sample_count);
 
@@ -360,8 +364,7 @@ impl State {
         });
         let water_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Water Shader"),
-            // Translucent water pass: SSR reflection, refraction, foam edge
-            // detection, Fresnel blend.
+            // Translucent water pass: SSR, refraction and Fresnel blend.
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/water.wgsl").into()),
         });
         let ui_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -447,6 +450,20 @@ impl State {
             anisotropy_clamp: 1,
             ..Default::default()
         });
+        // Bilinear at every level: material layers (normals, roughness,
+        // emission, details) must not snap between texels like the albedo.
+        // One filtered fetch replaces four `textureLoad`s and a manual lerp.
+        let material_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Material Sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 1,
+            ..Default::default()
+        });
 
         // ------------------------------------------------------------------ //
         // Bind group layouts
@@ -511,6 +528,13 @@ impl State {
                         },
                         count: None,
                     },
+                    // 5 – Bilinear material sampler (fragment)
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
                 ],
             });
         let shadow_grid = minerust::render::shadow_grid::ShadowGrid::new(&device);
@@ -558,68 +582,13 @@ impl State {
             ..Default::default()
         });
 
-        // Baked, tiling wave layers for the realistic water shader (see
-        // `minerust::render::water_waves`). Uploaded once with full mips.
-        let wave_mips = minerust::render::water_waves::bake_wave_textures(0x77a7e5);
-        let wave_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Water Wave Textures"),
-            size: wgpu::Extent3d {
-                width: minerust::render::water_waves::WAVE_TEXTURE_SIZE,
-                height: minerust::render::water_waves::WAVE_TEXTURE_SIZE,
-                depth_or_array_layers: minerust::render::water_waves::WAVE_LAYER_COUNT,
-            },
-            mip_level_count: wave_mips.len() as u32,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        for (level, mip) in wave_mips.iter().enumerate() {
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &wave_texture,
-                    mip_level: level as u32,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &minerust::render::water_waves::to_rgba16f_bytes(&mip.texels),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(mip.size * 8),
-                    rows_per_image: Some(mip.size),
-                },
-                wgpu::Extent3d {
-                    width: mip.size,
-                    height: mip.size,
-                    depth_or_array_layers: minerust::render::water_waves::WAVE_LAYER_COUNT,
-                },
-            );
-        }
-        let wave_view = wave_texture.create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
-        let wave_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("Water Wave Sampler"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            address_mode_w: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            ..Default::default()
-        });
-
         // ------------------------------------------------------------------ //
         // Water bind group layout & bind group
         // ------------------------------------------------------------------ //
 
-        // Extends the base uniform/atlas layout with SSR and flow-map bindings:
+        // Extends the base uniform/atlas layout with SSR bindings:
         //   8 – SSR color texture (fragment)
         //   10 – SSR sampler       (fragment)
-        //   11 – baked wave layers (vertex + fragment)
-        //   12 – wave sampler, repeating with mips (vertex + fragment)
         //   13 – full-resolution non-filterable scene depth (fragment)
         //   14 – voxel occupancy bits for reflection rays (fragment)
         //   15 – voxel grid header / slot table (fragment)
@@ -670,22 +639,6 @@ impl State {
                     wgpu::BindGroupLayoutEntry {
                         binding: 10,
                         visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 11,
-                        visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2Array,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 12,
-                        visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
@@ -766,14 +719,6 @@ impl State {
                     resource: wgpu::BindingResource::Sampler(&ssr_sampler),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: wgpu::BindingResource::TextureView(&wave_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: wgpu::BindingResource::Sampler(&wave_sampler),
-                },
-                wgpu::BindGroupEntry {
                     binding: 13,
                     resource: wgpu::BindingResource::TextureView(&ssr_hiz_view),
                 },
@@ -819,6 +764,10 @@ impl State {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: shadow_grid.header_buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&material_sampler),
                 },
             ],
             label: Some("uniform_bind_group"),
@@ -899,10 +848,10 @@ impl State {
         // ------------------------------------------------------------------ //
 
         // --- Terrain depth prepass ---
-        // Depth only, so the shadow mask can be traced for exactly the visible
-        // pixels before shading. Opaque blocks need no fragment shader at
-        // all; alpha-tested blocks run only the alpha test.
-        let make_terrain_depth_pipeline = |label: &str, fragment_entry: Option<&str>| {
+        // Depth and face normal, so the shadow mask and GI can be traced for
+        // exactly the visible pixels before shading. Opaque blocks only write
+        // their normal; alpha-tested blocks also run the alpha test.
+        let make_terrain_depth_pipeline = |label: &str, fragment_entry: &str| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&terrain_depth_pipeline_layout),
@@ -913,11 +862,15 @@ impl State {
                     compilation_options: Default::default(),
                     buffers: &[],
                 },
-                fragment: fragment_entry.map(|entry| wgpu::FragmentState {
+                fragment: Some(wgpu::FragmentState {
                     module: &terrain_shader,
-                    entry_point: Some(entry),
+                    entry_point: Some(fragment_entry),
                     compilation_options: Default::default(),
-                    targets: &[],
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::R8Uint,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
                 }),
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
@@ -940,9 +893,10 @@ impl State {
                 multiview_mask: None,
             })
         };
-        let terrain_depth_pipeline = make_terrain_depth_pipeline("Terrain Depth Prepass Pipeline", None);
+        let terrain_depth_pipeline =
+            make_terrain_depth_pipeline("Terrain Depth Prepass Pipeline", "fs_depth_normal");
         let terrain_depth_cutout_pipeline =
-            make_terrain_depth_pipeline("Terrain Cutout Depth Prepass Pipeline", Some("fs_depth_cutout"));
+            make_terrain_depth_pipeline("Terrain Cutout Depth Prepass Pipeline", "fs_depth_cutout");
 
         // --- Terrain shading ---
         // Runs after the depth prepass with an `Equal` test and no depth
@@ -1432,13 +1386,24 @@ impl State {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("Depth Resolve Bind Group Layout"),
                 entries: &[
-                    // 2 – full-resolution nearest depth (`ssr_hiz` texture)
+                    // 2 – full-resolution nearest depth and its face normal
+                    //     (`ssr_hiz` texture)
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Uint,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: msaa_sample_count > 1,
+                        },
+                        count: None,
+                    },
                     wgpu::BindGroupLayoutEntry {
                         binding: 2,
                         visibility: wgpu::ShaderStages::COMPUTE,
                         ty: wgpu::BindingType::StorageTexture {
                             access: wgpu::StorageTextureAccess::WriteOnly,
-                            format: wgpu::TextureFormat::R32Float,
+                            format: wgpu::TextureFormat::Rg32Float,
                             view_dimension: wgpu::TextureViewDimension::D2,
                         },
                         count: None,
@@ -1582,15 +1547,6 @@ impl State {
             &god_rays_view,
         );
 
-        let cloud_renderer = super::clouds::CloudRenderer::new(
-            &device,
-            &config,
-            &uniform_buffer,
-            &ssr_hiz_view,
-            hdr_format,
-            msaa_sample_count,
-        );
-
         // ------------------------------------------------------------------ //
         // Composite pipeline (post-processing blit)
         // ------------------------------------------------------------------ //
@@ -1680,70 +1636,64 @@ impl State {
                         },
                         count: None,
                     },
+                    // Bloom result (post.rs).
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 6,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    // Auto exposure state (post.rs).
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 7,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             });
-        // Nearest keeps the 1:1 scene blit sharp; bloom offsets still read
-        // adjacent texels explicitly in the shader.
-        let composite_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("Composite Sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
+        let post = super::post::PostFx::new(
+            &device,
+            &config,
+            &scene_color_view,
+            &ssr_hiz_view,
+            graphics.anti_aliasing == super::graphics::AntiAliasing::Taa,
+        );
+        let composite_inputs = super::resize::CompositeInputs {
+            uniform_buffer: &uniform_buffer,
+            god_rays: &god_rays_view,
+            resolved_depth: &ssr_hiz_view,
+            post: &post,
+        };
+        let [scene_a, scene_b] = post.scene_views(&scene_color_view);
+        let composite_bind_groups = [scene_a, scene_b].map(|scene| {
+            super::resize::create_composite_bind_group(
+                &device,
+                &composite_bind_group_layout,
+                scene,
+                &composite_inputs,
+            )
         });
-        let composite_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Composite Bind Group"),
-            layout: &composite_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&scene_color_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&composite_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&god_rays_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&ssr_hiz_view),
-                },
-            ],
-        });
-        let menu_composite_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Menu Composite Bind Group"),
-            layout: &composite_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&menu_background_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&composite_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&god_rays_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&ssr_hiz_view),
-                },
-            ],
-        });
+        let menu_composite_bind_group = super::resize::create_composite_bind_group(
+            &device,
+            &composite_bind_group_layout,
+            &menu_background_view,
+            &composite_inputs,
+        );
         let composite_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Composite Pipeline Layout"),
@@ -1925,6 +1875,10 @@ impl State {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(&ssr_hiz_mips[0]),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&normal_target),
+                },
             ],
         });
 
@@ -1982,7 +1936,6 @@ impl State {
             terrain_depth_cutout_pipeline,
             shadow_mask,
             gi,
-            cloud_renderer,
             player_model_pipeline,
             water_pipeline,
             glass_pipeline,
@@ -2009,12 +1962,14 @@ impl State {
             terrain_quad_bind_group,
             water_quad_bind_group,
             depth_texture,
+            normal_target,
             msaa_texture_view,
             msaa_samples: msaa_sample_count,
             world,
             mesh_loader,
             dirty_mesh_queue: std::collections::VecDeque::new(),
             dirty_mesh_queued: rustc_hash::FxHashSet::default(),
+            deferred_mesh_results: std::collections::VecDeque::new(),
             chunk_commit_allowance: minerust::MAX_CHUNK_COMMITS_PER_FRAME,
             camera,
             highlighted_block: None,
@@ -2096,9 +2051,6 @@ impl State {
             ssr_hiz_mips,
             ssr_hiz_size,
             ssr_sampler,
-            wave_texture,
-            wave_view,
-            wave_sampler,
             water_bind_group,
             water_bind_group_layout,
             surface_format,
@@ -2121,7 +2073,8 @@ impl State {
             hotbar_count_texts: Vec::new(),
             player_label_buffers: Vec::new(),
             composite_pipeline,
-            composite_bind_group,
+            composite_bind_groups,
+            post,
             menu_composite_bind_group,
             scene_color_texture,
             scene_color_view,
@@ -2200,6 +2153,35 @@ impl State {
             view_formats: &[],
         });
         depth_texture.create_view(&wgpu::TextureViewDescriptor::default())
+    }
+
+    /// Face normal of the depth prepass (`fs_depth_normal` in terrain.wgsl:
+    /// 1 + index into NORMALS, 0 where no terrain was drawn), at the scene's
+    /// sample count. The depth resolve copies the nearest sample's code next
+    /// to the resolved depth, so the shadow mask and GI use exact normals
+    /// instead of reconstructing them from depth differences (which fails
+    /// on distant blocks only a pixel or two wide).
+    pub fn create_normal_target(
+        device: &wgpu::Device,
+        config: &wgpu::SurfaceConfiguration,
+        sample_count: u32,
+    ) -> wgpu::TextureView {
+        device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("Prepass Normal Target"),
+                size: wgpu::Extent3d {
+                    width: config.width,
+                    height: config.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Uint,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default())
     }
 
     /// Creates a multisampled color texture used as the MSAA render target.

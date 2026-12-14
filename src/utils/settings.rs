@@ -85,9 +85,6 @@ pub struct GraphicsSettings {
     /// Tone-mapping and ambient occlusion settings. Defaults silently on load if absent.
     #[serde(default)]
     pub lighting: LightingSettings,
-    /// Water rendering quality settings. Defaults silently on load if absent.
-    #[serde(default)]
-    pub water: WaterSettings,
 }
 
 impl Default for GraphicsSettings {
@@ -103,7 +100,6 @@ impl Default for GraphicsSettings {
             max_fps: 999,
             fov: 90.0,
             lighting: LightingSettings::default(),
-            water: WaterSettings::default(),
         }
     }
 }
@@ -142,23 +138,6 @@ pub enum AoMode {
     Off,
     /// Ray-traced ambient occlusion — high quality but GPU-intensive.
     Rtao,
-}
-
-/// Water surface rendering quality settings.
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct WaterSettings {
-    /// Whether procedural wave displacement (Tesla waves) is applied to water.
-    /// More visually dynamic but more expensive than flat water.
-    pub tesla_waves: bool,
-}
-
-impl Default for WaterSettings {
-    /// Disables tesla waves.
-    fn default() -> Self {
-        Self {
-            tesla_waves: false,
-        }
-    }
 }
 
 /// Volume and mute settings for all audio channels.

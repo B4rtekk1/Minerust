@@ -764,10 +764,9 @@ impl World {
 
     /// Fills `snapshot` with the mesher's padded inputs, reusing its buffers.
     ///
-    /// Mesh workers keep one snapshot alive and call this for every job, so
-    /// the three region-sized arrays are allocated once per worker instead of
-    /// once per subchunk. Returns `false` when the subchunk is gone (evicted
-    /// while the request was queued).
+    /// Returns `false` when the subchunk is gone (evicted). Mesh workers use
+    /// [`MeshSourceRegion`] directly so that only the raw copy runs under
+    /// the world lock.
     pub fn fill_mesh_snapshot(
         &self,
         chunk_x: i32,
@@ -775,150 +774,11 @@ impl World {
         subchunk_y: i32,
         snapshot: &mut SubchunkMeshSnapshot,
     ) -> bool {
-        let Some(mesh_version) = self
-            .chunks
-            .get(&(chunk_x, chunk_z))
-            .and_then(|chunk| chunk.subchunks.get(subchunk_y as usize))
-            .map(|subchunk| subchunk.mesh_version)
-        else {
-            return false;
-        };
-
-        let base_y = subchunk_y * SUBCHUNK_HEIGHT;
-
-        snapshot.chunk_x = chunk_x;
-        snapshot.chunk_z = chunk_z;
-        snapshot.subchunk_y = subchunk_y;
-        snapshot.mesh_version = mesh_version;
-        snapshot.has_blocks = false;
-        snapshot.has_partial_blocks = false;
-        snapshot.has_light_emission = false;
-        snapshot.tint_cache = [0; (CHUNK_SIZE * CHUNK_SIZE) as usize];
-        // `light_media` and `light_sky_height` are fully overwritten below;
-        // emission is sparse, so it needs an explicit reset.
-        snapshot
-            .light_media
-            .resize(skylight::LIGHT_LEN, skylight::MEDIUM_AIR);
-        snapshot.light_emission.resize(skylight::LIGHT_LEN, [0; 3]);
-        snapshot.light_emission.fill([0; 3]);
-        snapshot
-            .light_sky_height
-            .resize(skylight::LIGHT_SIZE * skylight::LIGHT_SIZE, -1);
-
-        let mut has_blocks = false;
-        let mut has_partial_blocks = false;
-        let mut has_light_emission = false;
-
-        // Resolve the nine columns once, rather than hashing for every voxel.
-        let neighbors: [[Option<&Chunk>; 3]; 3] = std::array::from_fn(|nx| {
-            std::array::from_fn(|nz| {
-                self.chunks
-                    .get(&(chunk_x + nx as i32 - 1, chunk_z + nz as i32 - 1))
-            })
-        });
-        // One pass over the padded light region fills both the light media
-        // and, for the inner one-block-padded box, the mesher's block cache.
-        let pad = skylight::LIGHT_PAD;
-        let inner = -(MESH_CACHE_PAD as i32)..(CHUNK_SIZE + MESH_CACHE_PAD as i32);
-        let inner_y = -(MESH_CACHE_PAD as i32)..(SUBCHUNK_HEIGHT + MESH_CACHE_PAD as i32);
-
-        for rx in 0..skylight::LIGHT_SIZE {
-            let x = rx as i32 - pad;
-            let nx = (x.div_euclid(CHUNK_SIZE) + 1) as usize;
-            let lx = x.rem_euclid(CHUNK_SIZE);
-            for rz in 0..skylight::LIGHT_SIZE {
-                let z = rz as i32 - pad;
-                let nz = (z.div_euclid(CHUNK_SIZE) + 1) as usize;
-                let lz = z.rem_euclid(CHUNK_SIZE);
-                let chunk = neighbors[nx][nz];
-                snapshot.light_sky_height[rx * skylight::LIGHT_SIZE + rz] =
-                    chunk.map_or(-1, |chunk| chunk.highest_opaque_y(lx, lz));
-            }
+        let mut region = MeshSourceRegion::default();
+        region.capture(self, chunk_x, chunk_z, subchunk_y) && {
+            region.fill_snapshot(snapshot);
+            true
         }
-
-        for ry in 0..skylight::LIGHT_HEIGHT {
-            let y = ry as i32 - pad;
-            let wy = base_y + y;
-            let y_in_inner = inner_y.contains(&y);
-            let y_in_subchunk = (0..SUBCHUNK_HEIGHT).contains(&y);
-            let py = (y + MESH_CACHE_PAD as i32) as usize;
-            let valid_wy = (0..WORLD_HEIGHT).contains(&wy);
-            let subchunk_idx = (wy / SUBCHUNK_HEIGHT) as usize;
-            let local_y = (wy % SUBCHUNK_HEIGHT) as usize;
-            let fallback_block = if valid_wy && wy < SEA_LEVEL {
-                BlockType::Water
-            } else {
-                BlockType::Air
-            };
-            let fallback_medium = skylight::medium(fallback_block);
-
-            for rx in 0..skylight::LIGHT_SIZE {
-                let x = rx as i32 - pad;
-                let nx = (x.div_euclid(CHUNK_SIZE) + 1) as usize;
-                let lx = x.rem_euclid(CHUNK_SIZE) as usize;
-                let x_in_inner = inner.contains(&x);
-                let x_in_subchunk = (0..CHUNK_SIZE).contains(&x);
-                let px = (x + MESH_CACHE_PAD as i32) as usize;
-
-                for rz in 0..skylight::LIGHT_SIZE {
-                    let z = rz as i32 - pad;
-                    let nz = (z.div_euclid(CHUNK_SIZE) + 1) as usize;
-                    let lz = z.rem_euclid(CHUNK_SIZE) as usize;
-
-                    let block = if !valid_wy {
-                        BlockType::Air
-                    } else if let Some(chunk) = neighbors[nx][nz] {
-                        match chunk.subchunks[subchunk_idx].storage() {
-                            crate::core::chunk::SubChunkStorage::Uniform(b) => *b,
-                            crate::core::chunk::SubChunkStorage::Dense(blocks) => {
-                                blocks[(lx * SUBCHUNK_HEIGHT as usize + local_y)
-                                    * CHUNK_SIZE as usize
-                                    + lz]
-                            }
-                        }
-                    } else {
-                        fallback_block
-                    };
-                    let light_index = skylight::light_index(rx, ry, rz);
-                    if !valid_wy || neighbors[nx][nz].is_none() {
-                        snapshot.light_media[light_index] = fallback_medium;
-                    } else {
-                        snapshot.light_media[light_index] = skylight::medium(block);
-                        let em = block.light_emission_color();
-                        if em != [0; 3] {
-                            snapshot.light_emission[light_index] = em;
-                            has_light_emission = true;
-                        }
-                    }
-                    if !(x_in_inner && y_in_inner && inner.contains(&z)) {
-                        continue;
-                    }
-                    let pz = (z + MESH_CACHE_PAD as i32) as usize;
-                    if x_in_subchunk
-                        && y_in_subchunk
-                        && (0..CHUNK_SIZE).contains(&z)
-                        && block != BlockType::Air
-                    {
-                        has_blocks = true;
-                    }
-                    has_partial_blocks |= block.is_partial();
-                    snapshot.block_cache[(px * MESH_CACHE_HEIGHT + py) * MESH_CACHE_SIZE + pz] =
-                        block;
-                }
-            }
-        }
-        if let Some(chunk) = neighbors[1][1] {
-            for x in 0..CHUNK_SIZE {
-                for z in 0..CHUNK_SIZE {
-                    snapshot.tint_cache[(x * CHUNK_SIZE + z) as usize] = chunk.column_tint(x, z);
-                }
-            }
-        }
-
-        snapshot.has_blocks = has_blocks;
-        snapshot.has_partial_blocks = has_partial_blocks;
-        snapshot.has_light_emission = has_light_emission;
-        true
     }
 
     pub fn build_subchunk_mesh(
@@ -1491,10 +1351,8 @@ impl World {
                         let world_z = base_z + lz;
                         let block = get_block_world(world_x, y, world_z);
 
-                        // Water top faces are vertex-displaced in the shader.
-                        // Keep them as 1x1 quads so the wave deformation has
-                        // enough tessellation and does not produce large planar
-                        // facets across merged surfaces.
+                        // Build a merged water surface; only flowing corners
+                        // need an individual quad to preserve their static slope.
                         if block.is_water() && face_dir == 3 {
                             let neighbor = get_block_world(world_x, y + 1, world_z);
                             // A lowered flowing surface also shows under
@@ -1504,9 +1362,7 @@ impl World {
                             if visible {
                                 // Water quads carry the water depth below each
                                 // corner (in the light slot), averaged over the
-                                // four columns touching it. Shores average in
-                                // dry land as depth 0, so the realistic water
-                                // shader gets smooth shallows and foam lines.
+                                // four columns touching it.
                                 let corner_depth = |cx: i32, cz: i32| -> u8 {
                                     let mut sum = 0u32;
                                     for (dx, dz) in [(-1, -1), (0, -1), (-1, 0), (0, 0)] {
@@ -1529,32 +1385,30 @@ impl World {
                                     water_corner_drop(world_x + 1, y, world_z),
                                 ];
                                 let sloped = drops != [0; 4];
-                                emit_packed_quad(
-                                    &mut water_quads,
-                                    subchunk_origin,
-                                    [world_x as f32, (y + 1) as f32, world_z as f32],
-                                    3,
-                                    2,
-                                    2,
-                                    block.tex_for_face(3) as u8,
-                                    [7, 7, 7],
-                                    [3; 4],
-                                    depths,
-                                    drops.map(|drop| [drop, 0, 0]),
-                                    0,
-                                );
                                 if sloped {
                                     // Split the sloped quad along the diagonal
                                     // whose corners differ least, so the
                                     // surface folds with the flow.
-                                    let quad = water_quads.last_mut().unwrap();
+                                    let quad_index = water_far_quads.len();
+                                    emit_packed_quad(
+                                        &mut water_far_quads,
+                                        subchunk_origin,
+                                        [world_x as f32, (y + 1) as f32, world_z as f32],
+                                        3,
+                                        2,
+                                        2,
+                                        block.tex_for_face(3) as u8,
+                                        [7; 3],
+                                        [3; 4],
+                                        depths,
+                                        drops.map(|drop| [drop, 0, 0]),
+                                        0,
+                                    );
+                                    let quad = &mut water_far_quads[quad_index];
                                     let along_02 =
                                         drops[0].abs_diff(drops[2]) <= drops[1].abs_diff(drops[3]);
                                     quad.origin_and_face = (quad.origin_and_face & !(1 << 30))
                                         | (u32::from(!along_02) << 30);
-                                    // Sloped streams keep their exact shape
-                                    // in the distant set too.
-                                    water_far_quads.push(*water_quads.last().unwrap());
                                 } else {
                                     // Y slices: d1 = x, d2 = z.
                                     water_far_mask[(d1 * dim2_size + d2) as usize] =
@@ -2309,12 +2163,255 @@ pub struct SubchunkMeshes {
     pub terrain_far: Vec<PackedQuad>,
     /// A 2×2×2 voxel aggregation for the furthest terrain ring.
     pub terrain_lod: Vec<PackedQuad>,
-    /// Water near the camera: 1×1 surface quads (the wave displacement
-    /// needs the vertices) plus any water side faces.
+    /// Fine water surface quads and side faces, used as a fallback if the
+    /// merged representation is empty.
     pub water: Vec<PackedQuad>,
-    /// The same water merged into large quads (plus the side faces), drawn
-    /// instead of `water` for subchunks beyond the wave-displacement range.
+    /// Water merged into large quads (plus side faces), drawn at every
+    /// distance now that the surface is static.
     pub water_far: Vec<PackedQuad>,
+}
+
+
+/// One subchunk's worth of blocks copied out of the world.
+enum RegionLayer {
+    Uniform(BlockType),
+    Dense(Box<[BlockType; crate::core::chunk::SUBCHUNK_BLOCK_COUNT]>),
+}
+
+/// Raw block data a mesh snapshot reads: the 3×3 chunk columns around a
+/// subchunk, three subchunks high (below, the subchunk, above), plus their
+/// height maps and the centre column's tints.
+///
+/// [`Self::capture`] only copies (a few dozen 4 KiB block arrays), so mesh
+/// workers hold the world read lock for microseconds; building the padded
+/// light and block caches from it ([`Self::fill_snapshot`]) runs unlocked.
+/// Holding the lock for the whole fill (~0.3 ms) made the main thread's
+/// write lock wait whenever a worker was descheduled mid-copy.
+pub struct MeshSourceRegion {
+    chunk_x: i32,
+    chunk_z: i32,
+    subchunk_y: i32,
+    mesh_version: u64,
+    present: [[bool; 3]; 3],
+    layers: [[[RegionLayer; 3]; 3]; 3],
+    highest_opaque_y: Box<[[[[i16; CHUNK_SIZE as usize]; CHUNK_SIZE as usize]; 3]; 3]>,
+    tint: [[u8; CHUNK_SIZE as usize]; CHUNK_SIZE as usize],
+}
+
+impl Default for MeshSourceRegion {
+    fn default() -> Self {
+        Self {
+            chunk_x: 0,
+            chunk_z: 0,
+            subchunk_y: 0,
+            mesh_version: 0,
+            present: [[false; 3]; 3],
+            layers: std::array::from_fn(|_| {
+                std::array::from_fn(|_| std::array::from_fn(|_| RegionLayer::Uniform(BlockType::Air)))
+            }),
+            highest_opaque_y: Box::new([[[[-1; CHUNK_SIZE as usize]; CHUNK_SIZE as usize]; 3]; 3]),
+            tint: [[0; CHUNK_SIZE as usize]; CHUNK_SIZE as usize],
+        }
+    }
+}
+
+impl MeshSourceRegion {
+    /// Copies everything the snapshot of subchunk `(chunk_x, chunk_z,
+    /// subchunk_y)` needs. Returns `false` when that subchunk is not loaded.
+    /// Dense block buffers are reused between calls.
+    pub fn capture(&mut self, world: &World, chunk_x: i32, chunk_z: i32, subchunk_y: i32) -> bool {
+        use crate::core::chunk::SubChunkStorage;
+        let Some(mesh_version) = world
+            .chunks
+            .get(&(chunk_x, chunk_z))
+            .and_then(|chunk| chunk.subchunks.get(subchunk_y as usize))
+            .map(|subchunk| subchunk.mesh_version)
+        else {
+            return false;
+        };
+        self.chunk_x = chunk_x;
+        self.chunk_z = chunk_z;
+        self.subchunk_y = subchunk_y;
+        self.mesh_version = mesh_version;
+        for nx in 0..3 {
+            for nz in 0..3 {
+                let chunk = world.chunks.get(&(chunk_x + nx as i32 - 1, chunk_z + nz as i32 - 1));
+                self.present[nx][nz] = chunk.is_some();
+                let Some(chunk) = chunk else {
+                    continue;
+                };
+                for x in 0..CHUNK_SIZE {
+                    for z in 0..CHUNK_SIZE {
+                        self.highest_opaque_y[nx][nz][x as usize][z as usize] =
+                            chunk.highest_opaque_y(x, z);
+                    }
+                }
+                for layer in 0..3 {
+                    let index = subchunk_y + layer as i32 - 1;
+                    let target = &mut self.layers[nx][nz][layer];
+                    let Some(subchunk) = (index >= 0)
+                        .then(|| chunk.subchunks.get(index as usize))
+                        .flatten()
+                    else {
+                        // Outside the world: never read (`valid_wy` is false).
+                        *target = RegionLayer::Uniform(BlockType::Air);
+                        continue;
+                    };
+                    match subchunk.storage() {
+                        SubChunkStorage::Uniform(block) => *target = RegionLayer::Uniform(*block),
+                        SubChunkStorage::Dense(blocks) => match target {
+                            RegionLayer::Dense(buffer) => buffer.copy_from_slice(&blocks[..]),
+                            RegionLayer::Uniform(_) => *target = RegionLayer::Dense(blocks.clone()),
+                        },
+                    }
+                }
+            }
+        }
+        if let Some(chunk) = world.chunks.get(&(chunk_x, chunk_z)) {
+            for x in 0..CHUNK_SIZE {
+                for z in 0..CHUNK_SIZE {
+                    self.tint[x as usize][z as usize] = chunk.column_tint(x, z);
+                }
+            }
+        }
+        true
+    }
+
+    /// Builds the mesher's padded inputs from the captured data, reusing the
+    /// snapshot's buffers.
+    pub fn fill_snapshot(&self, snapshot: &mut SubchunkMeshSnapshot) {
+        let (chunk_x, chunk_z, subchunk_y) = (self.chunk_x, self.chunk_z, self.subchunk_y);
+        let mesh_version = self.mesh_version;
+        let base_y = subchunk_y * SUBCHUNK_HEIGHT;
+
+        snapshot.chunk_x = chunk_x;
+        snapshot.chunk_z = chunk_z;
+        snapshot.subchunk_y = subchunk_y;
+        snapshot.mesh_version = mesh_version;
+        snapshot.has_blocks = false;
+        snapshot.has_partial_blocks = false;
+        snapshot.has_light_emission = false;
+        snapshot.tint_cache = [0; (CHUNK_SIZE * CHUNK_SIZE) as usize];
+        // `light_media` and `light_sky_height` are fully overwritten below;
+        // emission is sparse, so it needs an explicit reset.
+        snapshot
+            .light_media
+            .resize(skylight::LIGHT_LEN, skylight::MEDIUM_AIR);
+        snapshot.light_emission.resize(skylight::LIGHT_LEN, [0; 3]);
+        snapshot.light_emission.fill([0; 3]);
+        snapshot
+            .light_sky_height
+            .resize(skylight::LIGHT_SIZE * skylight::LIGHT_SIZE, -1);
+
+        let mut has_blocks = false;
+        let mut has_partial_blocks = false;
+        let mut has_light_emission = false;
+
+        let present = self.present;
+        // One pass over the padded light region fills both the light media
+        // and, for the inner one-block-padded box, the mesher's block cache.
+        let pad = skylight::LIGHT_PAD;
+        let inner = -(MESH_CACHE_PAD as i32)..(CHUNK_SIZE + MESH_CACHE_PAD as i32);
+        let inner_y = -(MESH_CACHE_PAD as i32)..(SUBCHUNK_HEIGHT + MESH_CACHE_PAD as i32);
+
+        for rx in 0..skylight::LIGHT_SIZE {
+            let x = rx as i32 - pad;
+            let nx = (x.div_euclid(CHUNK_SIZE) + 1) as usize;
+            let lx = x.rem_euclid(CHUNK_SIZE);
+            for rz in 0..skylight::LIGHT_SIZE {
+                let z = rz as i32 - pad;
+                let nz = (z.div_euclid(CHUNK_SIZE) + 1) as usize;
+                let lz = z.rem_euclid(CHUNK_SIZE);
+                snapshot.light_sky_height[rx * skylight::LIGHT_SIZE + rz] = if present[nx][nz] {
+                    self.highest_opaque_y[nx][nz][lx as usize][lz as usize]
+                } else {
+                    -1
+                };
+            }
+        }
+
+        for ry in 0..skylight::LIGHT_HEIGHT {
+            let y = ry as i32 - pad;
+            let wy = base_y + y;
+            let y_in_inner = inner_y.contains(&y);
+            let y_in_subchunk = (0..SUBCHUNK_HEIGHT).contains(&y);
+            let py = (y + MESH_CACHE_PAD as i32) as usize;
+            let valid_wy = (0..WORLD_HEIGHT).contains(&wy);
+            // Layer 0..3 = subchunk below, this one, above.
+            let layer = (wy.div_euclid(SUBCHUNK_HEIGHT) - subchunk_y + 1).clamp(0, 2) as usize;
+            let local_y = (wy % SUBCHUNK_HEIGHT) as usize;
+            let fallback_block = if valid_wy && wy < SEA_LEVEL {
+                BlockType::Water
+            } else {
+                BlockType::Air
+            };
+            let fallback_medium = skylight::medium(fallback_block);
+
+            for rx in 0..skylight::LIGHT_SIZE {
+                let x = rx as i32 - pad;
+                let nx = (x.div_euclid(CHUNK_SIZE) + 1) as usize;
+                let lx = x.rem_euclid(CHUNK_SIZE) as usize;
+                let x_in_inner = inner.contains(&x);
+                let x_in_subchunk = (0..CHUNK_SIZE).contains(&x);
+                let px = (x + MESH_CACHE_PAD as i32) as usize;
+
+                for rz in 0..skylight::LIGHT_SIZE {
+                    let z = rz as i32 - pad;
+                    let nz = (z.div_euclid(CHUNK_SIZE) + 1) as usize;
+                    let lz = z.rem_euclid(CHUNK_SIZE) as usize;
+
+                    let block = if !valid_wy {
+                        BlockType::Air
+                    } else if present[nx][nz] {
+                        match &self.layers[nx][nz][layer] {
+                            RegionLayer::Uniform(b) => *b,
+                            RegionLayer::Dense(blocks) => {
+                                blocks[(lx * SUBCHUNK_HEIGHT as usize + local_y)
+                                    * CHUNK_SIZE as usize
+                                    + lz]
+                            }
+                        }
+                    } else {
+                        fallback_block
+                    };
+                    let light_index = skylight::light_index(rx, ry, rz);
+                    if !valid_wy || !present[nx][nz] {
+                        snapshot.light_media[light_index] = fallback_medium;
+                    } else {
+                        snapshot.light_media[light_index] = skylight::medium(block);
+                        let em = block.light_emission_color();
+                        if em != [0; 3] {
+                            snapshot.light_emission[light_index] = em;
+                            has_light_emission = true;
+                        }
+                    }
+                    if !(x_in_inner && y_in_inner && inner.contains(&z)) {
+                        continue;
+                    }
+                    let pz = (z + MESH_CACHE_PAD as i32) as usize;
+                    if x_in_subchunk
+                        && y_in_subchunk
+                        && (0..CHUNK_SIZE).contains(&z)
+                        && block != BlockType::Air
+                    {
+                        has_blocks = true;
+                    }
+                    has_partial_blocks |= block.is_partial();
+                    snapshot.block_cache[(px * MESH_CACHE_HEIGHT + py) * MESH_CACHE_SIZE + pz] =
+                        block;
+                }
+            }
+        }
+        for x in 0..CHUNK_SIZE as usize {
+            for z in 0..CHUNK_SIZE as usize {
+                snapshot.tint_cache[x * CHUNK_SIZE as usize + z] = self.tint[x][z];
+            }
+        }
+
+        snapshot.has_blocks = has_blocks;
+        snapshot.has_partial_blocks = has_partial_blocks;
+        snapshot.has_light_emission = has_light_emission;
+    }
 }
 
 #[cfg(test)]
@@ -2583,7 +2680,10 @@ mod tests {
             }
         }
         let meshes = world.build_subchunk_mesh(0, 0, (SEA_LEVEL - 1) / SUBCHUNK_HEIGHT);
-        assert_eq!(meshes.water.len(), 256, "near water keeps 1×1 wave tiles");
+        assert!(
+            meshes.water.is_empty(),
+            "flat water is not tessellated per block"
+        );
         assert_eq!(
             meshes.water_far.len(),
             1,

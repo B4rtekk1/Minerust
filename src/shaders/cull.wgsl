@@ -225,9 +225,6 @@ fn is_occlusion_visible(aabb_min: vec3<f32>, aabb_max: vec3<f32>) -> bool {
     return nearest_z <= occluder_z + 0.0001;
 }
 
-/// Beyond this horizontal distance (blocks) water waves are no longer
-/// displaced (`vs_water` fades them out between 64 and 160 blocks).
-const WATER_DETAIL_DISTANCE: f32 = 160.0;
 /// Distance at which AO/light-tolerant terrain replaces the detailed mesh.
 const TERRAIN_FAR_DISTANCE: f32 = 160.0;
 /// Distance at which the 2×2×2 voxel LOD replaces the far terrain mesh.
@@ -355,20 +352,10 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
     }
     if subchunk.water_draw_data.w != 0u {
-        // Water is stored as near quads (1×1 surface tiles the waves
-        // displace) followed by a merged copy (`.z` vertices). Waves fade
-        // out by WATER_DETAIL_DISTANCE, so subchunks entirely beyond it draw
-        // the merged copy: identical, with a fraction of the vertices.
-        var vertex_count = subchunk.water_draw_data.x;
-        var first_vertex = subchunk.water_draw_data.y;
-        if subchunk.water_draw_data.z != 0u && terrain_distance > WATER_DETAIL_DISTANCE {
-            first_vertex += vertex_count;
-            vertex_count = subchunk.water_draw_data.z;
-        }
         let slot = atomicAdd(&water_visible_count, 1u);
-        water_draw_commands[slot].vertex_count   = vertex_count;
+        water_draw_commands[slot].vertex_count   = subchunk.water_draw_data.x;
         water_draw_commands[slot].instance_count = 1u;
-        water_draw_commands[slot].first_vertex   = first_vertex;
+        water_draw_commands[slot].first_vertex   = subchunk.water_draw_data.y;
         water_draw_commands[slot].first_instance = idx;
     }
 }

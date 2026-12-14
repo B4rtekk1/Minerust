@@ -119,10 +119,6 @@ fn fbm(p: vec2<f32>) -> f32 {
     return v;
 }
 
-/// Two octaves: enough for the light-direction tap of the cloud shading.
-fn fbm_lite(p: vec2<f32>) -> f32 {
-    return 0.6667 * value_noise(p) + 0.3333 * value_noise(p * 2.03 + vec2<f32>(5.2, 1.3));
-}
 
 // ---------------------------------------------------------------------------
 // Analytic sky dome: a three-state gradient (day / dusk / night) instead of a

@@ -39,7 +39,9 @@ pub(super) fn depth_resolve_source(samples: u32) -> String {
     if samples > 1 {
         source
     } else {
-        source.replace("texture_depth_multisampled_2d", "texture_depth_2d")
+        source
+            .replace("texture_depth_multisampled_2d", "texture_depth_2d")
+            .replace("texture_multisampled_2d<u32>", "texture_2d<u32>")
     }
 }
 
@@ -101,9 +103,11 @@ pub struct GpuFrameProfile {
     pub opaque_ms: f32,
     pub depth_resolve_ms: f32,
     pub hiz_ms: f32,
-    pub clouds_march_ms: f32,
-    pub clouds_composite_ms: f32,
     pub water_ms: f32,
+    /// Temporal anti-aliasing resolve.
+    pub taa_ms: f32,
+    /// Bloom chain and auto exposure.
+    pub bloom_ms: f32,
     pub composite_ms: f32,
     pub ui_ms: f32,
     pub text_ms: f32,
@@ -141,9 +145,9 @@ impl GpuProfileLog {
         s.opaque_ms += p.opaque_ms;
         s.depth_resolve_ms += p.depth_resolve_ms;
         s.hiz_ms += p.hiz_ms;
-        s.clouds_march_ms += p.clouds_march_ms;
-        s.clouds_composite_ms += p.clouds_composite_ms;
         s.water_ms += p.water_ms;
+        s.taa_ms += p.taa_ms;
+        s.bloom_ms += p.bloom_ms;
         s.composite_ms += p.composite_ms;
         s.ui_ms += p.ui_ms;
         s.text_ms += p.text_ms;
@@ -155,13 +159,13 @@ impl GpuProfileLog {
         crate::logger::log(
             crate::logger::LogLevel::Info,
             &format!(
-                "GPU avg over {} frames: frame {:.3} ms, opaque {:.3}, clouds {:.3} march + {:.3} composite, water {:.3}, composite {:.3}, cull {:.3}, hiz {:.3}",
+                "GPU avg over {} frames: frame {:.3} ms, opaque {:.3}, water {:.3}, taa {:.3}, bloom+exposure {:.3}, composite {:.3}, cull {:.3}, hiz {:.3}",
                 self.frames,
                 s.frame_ms / n,
                 s.opaque_ms / n,
-                s.clouds_march_ms / n,
-                s.clouds_composite_ms / n,
                 s.water_ms / n,
+                s.taa_ms / n,
+                s.bloom_ms / n,
                 s.composite_ms / n,
                 s.cull_ms / n,
                 s.hiz_ms / n,
@@ -293,9 +297,9 @@ impl GpuTimestampProfiler {
                         opaque_ms: ms(2, 3) as f32,
                         depth_resolve_ms: ms(4, 5) as f32,
                         hiz_ms: ms(6, 7) as f32,
-                        clouds_march_ms: ms(16, 17) as f32,
-                        clouds_composite_ms: ms(18, 19) as f32,
                         water_ms: ms(8, 9) as f32,
+                        taa_ms: ms(16, 17) as f32,
+                        bloom_ms: ms(18, 19) as f32,
                         composite_ms: ms(10, 11) as f32,
                         ui_ms: ms(12, 13) as f32,
                         text_ms: ms(14, 15) as f32,
@@ -376,8 +380,6 @@ pub struct State {
     pub shadow_mask: super::shadow_mask::ShadowMask,
     /// Deferred, denoised one-bounce GI (group 3 of the terrain pipelines).
     pub gi: super::gi::Gi,
-    /// Quarter-resolution volumetric clouds and their depth-aware compositor.
-    pub cloud_renderer: super::clouds::CloudRenderer,
     /// Legacy vertex-input pipeline used only by dynamic player models.
     pub player_model_pipeline: wgpu::RenderPipeline,
     /// Water-only translucent pipeline (writes depth; glass is discarded).
@@ -450,7 +452,10 @@ pub struct State {
     /// when the window resizes.
     pub water_bind_group_layout: wgpu::BindGroupLayout,
     /// Bind group for the composite pass (scene color + SSR resources).
-    pub composite_bind_group: wgpu::BindGroup,
+    /// One per TAA history parity (`PostFx::output_index`).
+    pub composite_bind_groups: [wgpu::BindGroup; 2],
+    /// TAA, bloom and auto exposure.
+    pub post: super::post::PostFx,
     /// Bind group for the main-menu background image composite pass.
     pub menu_composite_bind_group: wgpu::BindGroup,
     /// Bind group for the depth-resolve compute pass.
@@ -461,6 +466,8 @@ pub struct State {
     // -------------------------------------------------------------------------
     /// Non-linear (sRGB) depth buffer view used by the main render pass.
     pub depth_texture: wgpu::TextureView,
+    /// Prepass face normals (`State::create_normal_target`).
+    pub normal_target: wgpu::TextureView,
     /// MSAA resolve target view (matches the surface format).
     pub msaa_texture_view: wgpu::TextureView,
     /// Samples per pixel of the main color/depth targets, fixed at startup
@@ -513,15 +520,6 @@ pub struct State {
     /// Kept alive by the bind group; annotated `#[allow(dead_code)]`.
     #[allow(dead_code)]
     pub texture_sampler: wgpu::Sampler,
-    /// Baked wave layers sampled by the realistic water shader.
-    /// Owned by `State` so the texture stays alive as long as the view.
-    #[allow(dead_code)]
-    pub wave_texture: wgpu::Texture,
-    /// 2-D array view of `wave_texture`.
-    pub wave_view: wgpu::TextureView,
-    /// Repeating, mipmapped sampler for `wave_view`.
-    pub wave_sampler: wgpu::Sampler,
-
     // -------------------------------------------------------------------------
     // Hi-Z (hierarchical depth) occlusion culling
     // -------------------------------------------------------------------------
@@ -635,6 +633,9 @@ pub struct State {
     /// Keys already present in `dirty_mesh_queue`, used to coalesce repeated
     /// edits to the same subchunk while it awaits processing.
     pub dirty_mesh_queued: FxHashSet<SubchunkKey>,
+    /// Finished meshes whose commit was deferred because the world write
+    /// lock was busy; committed first on the next frame.
+    pub deferred_mesh_results: VecDeque<minerust::mesh_loader::MeshResult>,
     /// Adaptive number of finished chunk columns the next update may commit.
     /// Grows while the commit window is cheap and shrinks when it gets
     /// expensive (see `State::adapt_chunk_commit_allowance`).
@@ -907,18 +908,6 @@ mod depth_resolve_tests {
         let source = minerust::render::shadow_grid::god_rays_source();
         let module =
             wgpu::naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{e:?}"));
-        wgpu::naga::valid::Validator::new(
-            wgpu::naga::valid::ValidationFlags::all(),
-            wgpu::naga::valid::Capabilities::all(),
-        )
-        .validate(&module)
-        .unwrap_or_else(|e| panic!("{e:?}"));
-    }
-
-    #[test]
-    fn clouds_shader_parses_and_validates() {
-        let source = include_str!("../shaders/clouds.wgsl");
-        let module = wgpu::naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{e:?}"));
         wgpu::naga::valid::Validator::new(
             wgpu::naga::valid::ValidationFlags::all(),
             wgpu::naga::valid::Capabilities::all(),

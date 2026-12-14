@@ -16,6 +16,14 @@
 // 4. `update_cache` — refreshes a snapped world-space irradiance grid from
 //                     visible surfaces and preserves/decays unseen cells.
 //
+// Direct light from light-emitting blocks is added in `trace` too: each
+// traced sample picks one emitter by resampled importance sampling (RIS)
+// among a few random candidates from the 3×3 chunk columns around it and
+// traces one shadow ray to it (`sample_lights`). The terrain shader
+// replaces its flood-filled vertex block light by this wherever the GI has
+// converged, so emitters cast real, colour-correct shadows; their light
+// also reaches further bounces through the irradiance cache.
+//
 // The terrain shader upsamples the result with the same plane test
 // (`gi_sample` in terrain.wgsl). Hits are lit with a jittered voxel probe
 // towards the sun (`sun_probe`) rather than a full shadow ray. The tracing
@@ -115,6 +123,21 @@ const GI_TRACE_RANGE: f32 = 44.0;
 const CACHE_RANGE: f32 = 60.0;
 const CACHE_DECAY: f32 = 0.97;
 
+// Light lists in the shadow-grid bits buffer (`column_lights` in
+// src/render/shadow_grid.rs): per slot a count, then packed lights.
+const LIGHTS_OFFSET: u32 = 2428932u;
+const LIGHT_SLOT_WORDS: u32 = 512u;
+const LIGHT_SUBCHUNK_WORDS: u32 = 32u;
+/// Candidates per sample for the resampled light choice.
+const LIGHT_CANDIDATES: i32 = 6;
+/// Radiant intensity of a level-15 emitter (radiance × area of a block
+/// face), in the units of the terrain's vertex lighting.
+const LIGHT_INTENSITY: f32 = 8.0;
+/// Emitters reach this many blocks per light level (the window ends the
+/// inverse-square tail smoothly, like the flood fill's falloff).
+const LIGHT_REACH_PER_LEVEL: f32 = 1.2;
+const LIGHT_SHADOW_STEPS: i32 = 48;
+
 const AXIS_NORMALS = array<vec3<f32>, 6>(
     vec3<f32>(-1.0, 0.0, 0.0), vec3<f32>(1.0, 0.0, 0.0),
     vec3<f32>(0.0, -1.0, 0.0), vec3<f32>(0.0, 1.0, 0.0),
@@ -174,9 +197,15 @@ fn surface_at(pixel: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
     if c.w < 0.5 {
         return vec4<f32>(0.0);
     }
+    let to_camera = uniforms.camera_pos - c.xyz;
+    // Exact face normal from the depth prepass (same code as w below);
+    // reconstruct it from depth differences only where it is missing.
+    let code = textureLoad(scene_depth, clamp(pixel, vec2<i32>(0), size - vec2<i32>(1)), 0).g;
+    if code >= 0.5 && code <= 6.5 {
+        return vec4<f32>(c.xyz + to_camera * 1e-4, round(code));
+    }
     let dx = footprint(c.xyz, world_at(pixel - vec2<i32>(1, 0), size), world_at(pixel + vec2<i32>(1, 0), size));
     let dy = footprint(c.xyz, world_at(pixel - vec2<i32>(0, 1), size), world_at(pixel + vec2<i32>(0, 1), size));
-    let to_camera = uniforms.camera_pos - c.xyz;
     var n = cross(dx, dy);
     if dot(n, n) < 1e-12 {
         n = to_camera;
@@ -375,6 +404,145 @@ fn gi_hit_radiance(hit: VoxelHit, origin: vec3<f32>, dir: vec3<f32>, jitter: f32
 
 /// Noisy irradiance at one surface (`GI_RAYS` rays), already scaled like
 /// the former in-shader estimate (0.8 × mean radiance).
+// ── Emitter light sampling ──────────────────────────────────────────── //
+
+/// PCG hash (Jarzynski and Olano 2020).
+fn pcg(v: u32) -> u32 {
+    let state = v * 747796405u + 2891336453u;
+    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+fn unit_float(v: u32) -> f32 {
+    return f32(v >> 8u) * (1.0 / 16777216.0);
+}
+
+struct LightSample {
+    /// Unshadowed irradiance at the surface.
+    irradiance: vec3<f32>,
+    /// Point on the emitting block the shadow ray aims at.
+    position: vec3<f32>,
+};
+
+/// Packed light `word` of chunk column `chunk` (see `pack_light` in
+/// shadow_grid.rs), seen from `pos` on a face with normal `normal`. The
+/// emitter is a glowing cube: `jitter` picks a point inside it, so the
+/// temporal accumulation integrates its whole extent (soft shadows and a
+/// correct near field instead of a point light's singularity).
+fn light_at(chunk: vec2<i32>, word: u32, pos: vec3<f32>, normal: vec3<f32>, jitter: vec3<f32>) -> LightSample {
+    var sample: LightSample;
+    let local = vec3<i32>(i32(word & 15u), i32((word >> 8u) & 255u), i32((word >> 4u) & 15u));
+    let color = vec3<f32>(
+        f32((word >> 16u) & 15u),
+        f32((word >> 20u) & 15u),
+        f32((word >> 24u) & 15u),
+    ) / 15.0;
+    sample.position = vec3<f32>(f32(chunk.x * 16 + local.x), f32(local.y), f32(chunk.y * 16 + local.z))
+        + vec3<f32>(0.5) + (jitter - vec3<f32>(0.5)) * 0.9;
+    let to_light = sample.position - pos;
+    let dist2 = dot(to_light, to_light);
+    let dist = sqrt(dist2);
+    let cos_theta = dot(normal, to_light) / max(dist, 1e-4);
+    let level = max(color.r, max(color.g, color.b)) * 15.0;
+    let reach = max(level * LIGHT_REACH_PER_LEVEL, 1.0);
+    let x = dist / reach;
+    let window = clamp(1.0 - x * x * x * x, 0.0, 1.0);
+    sample.irradiance = color * (LIGHT_INTENSITY * max(cos_theta, 0.0) * window * window / max(dist2, 0.5));
+    return sample;
+}
+
+/// Shadowed emitter irradiance at a surface. Candidates are drawn uniformly
+/// among all emitters of the 3×3×3 subchunks around the surface; one is
+/// kept by resampled importance sampling (RIS) with its unshadowed
+/// contribution as the target, then a single shadow ray decides its
+/// visibility.
+fn sample_lights(pos: vec3<f32>, normal: vec3<f32>, seed: u32) -> vec3<f32> {
+    let home = vec3<i32>(
+        i32(floor(pos.x)) >> 4u,
+        i32(floor(pos.y)) >> 4u,
+        i32(floor(pos.z)) >> 4u,
+    );
+    // Non-empty neighbouring subchunks (most are empty): list base, count
+    // and column, compacted so each candidate draw walks only these.
+    var bases: array<u32, 27>;
+    var counts: array<u32, 27>;
+    var chunks: array<vec2<i32>, 27>;
+    var cells = 0;
+    var total = 0u;
+    for (var c = 0; c < 27; c++) {
+        let cell = home + vec3<i32>(c % 3 - 1, (c / 3) % 3 - 1, c / 9 - 1);
+        if cell.y < 0 || cell.y >= 16 {
+            continue;
+        }
+        let index = (cell.x & 15) + (cell.z & 15) * 16;
+        let slot = shadow_grid.slots[index];
+        if slot.x != cell.x || slot.y != cell.z {
+            continue;
+        }
+        let base = LIGHTS_OFFSET + u32(index) * LIGHT_SLOT_WORDS + u32(cell.y) * LIGHT_SUBCHUNK_WORDS;
+        let count = shadow_bits[base];
+        if count == 0u {
+            continue;
+        }
+        bases[cells] = base;
+        counts[cells] = count;
+        chunks[cells] = cell.xz;
+        cells++;
+        total += count;
+    }
+    if total == 0u {
+        return vec3<f32>(0.0);
+    }
+    var rng = seed;
+    var chosen: LightSample;
+    var chosen_target = 0.0;
+    var weight_sum = 0.0;
+    for (var k = 0; k < LIGHT_CANDIDATES; k++) {
+        rng = pcg(rng);
+        var pick = rng % total;
+        var c = 0;
+        while c + 1 < cells && pick >= counts[c] {
+            pick -= counts[c];
+            c++;
+        }
+        let word = shadow_bits[bases[c] + 1u + pick];
+        let chunk = chunks[c];
+        rng = pcg(rng);
+        let jx = unit_float(rng);
+        rng = pcg(rng);
+        let jy = unit_float(rng);
+        rng = pcg(rng);
+        let jz = unit_float(rng);
+        let candidate = light_at(chunk, word, pos, normal, vec3<f32>(jx, jy, jz));
+        // Target: unshadowed luminance; source pdf: 1 / total.
+        let target_pdf = dot(candidate.irradiance, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let weight = target_pdf * f32(total);
+        weight_sum += weight;
+        rng = pcg(rng);
+        if weight > 0.0 && unit_float(rng) * weight_sum < weight {
+            chosen = candidate;
+            chosen_target = target_pdf;
+        }
+    }
+    if chosen_target <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    // Shadow ray to the chosen point; reaching the emitter's own block
+    // counts as lit (it is itself in the occupancy grid).
+    let origin = pos + normal * 0.03;
+    let to_light = chosen.position - origin;
+    let dist = length(to_light);
+    let dir = to_light / dist;
+    let hit = trace_voxel(origin, dir, dist, LIGHT_SHADOW_STEPS);
+    if hit.found {
+        let cell = vec3<i32>(floor(origin + dir * (hit.t + 1e-3)));
+        if any(cell != vec3<i32>(floor(chosen.position))) {
+            return vec3<f32>(0.0);
+        }
+    }
+    return chosen.irradiance * (weight_sum / (f32(LIGHT_CANDIDATES) * chosen_target));
+}
+
 fn trace_sample(surface: vec4<f32>, h: vec2<i32>) -> vec3<f32> {
     let ni = u32(surface.w) - 1u;
     let normal = AXIS_NORMALS[ni];
@@ -399,7 +567,8 @@ fn trace_sample(surface: vec4<f32>, h: vec2<i32>) -> vec3<f32> {
             irradiance += gi_hit_radiance(hit, origin, dir, fract(n1 * 3.7 + n2)) * fade;
         }
     }
-    return irradiance * (0.8 / f32(GI_RAYS));
+    let seed = pcg(u32(h.x) * 73856093u ^ u32(h.y) * 19349663u ^ gi.frame * 83492791u);
+    return irradiance * (0.8 / f32(GI_RAYS)) + sample_lights(surface.xyz, normal, seed);
 }
 
 /// Surface of half-resolution sample `h`, or none (w = 0) where GI is off

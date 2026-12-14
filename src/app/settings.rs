@@ -19,7 +19,7 @@ const HEADER: &str = "\
 #
 # [graphics]
 #   water          = \"realistic\" | \"classic\"
-#   anti_aliasing  = \"4x\" | \"2x\" | \"off\"
+#   anti_aliasing  = \"taa\" | \"4x\" | \"2x\" | \"off\"
 #   shadows        = true | false
 # [game]
 #   render_distance   = 4..32 chunks
