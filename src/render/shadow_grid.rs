@@ -185,14 +185,23 @@ const FAR_SLOTS_OFFSET: usize = 16;
 const FAR_HEIGHTS_OFFSET: usize = FAR_SLOTS_OFFSET + FAR_SLOTS * 16;
 /// Tag of a slot that holds no column.
 const EMPTY_TAG: i32 = i32::MIN;
-/// Mask of the height in a column word.
-pub const COLUMN_HEIGHT_MASK: u32 = 0xffff;
+/// Mask of the height in a column word (`WORLD_HEIGHT` fits in 9 bits).
+pub const COLUMN_HEIGHT_MASK: u32 = 0x1ff;
+/// Bit offset of the cave atlas layer (7 bits) in a column word: the side
+/// texture of the ceiling of the highest cave below the surface, which a
+/// reflected or bounced ray hitting the column deep underground sees.
+pub const COLUMN_CAVE_SHIFT: u32 = 9;
 /// Bit offset of the top-surface atlas layer in a column word.
 pub const COLUMN_TOP_SHIFT: u32 = 16;
 /// Bit offset of the wall atlas layer in a column word.
 pub const COLUMN_WALL_SHIFT: u32 = 24;
 /// Blocks below the top whose side texture stands for the column's walls.
 const WALL_DEPTH: i32 = 4;
+/// A ceiling at least this far below the top counts as a cave (mirrors
+/// `CAVE_DEPTH` in the WGSL consumers): shallower gaps are overhangs.
+const CAVE_DEPTH: i32 = 8;
+const _: () = assert!(WORLD_HEIGHT as u32 <= COLUMN_HEIGHT_MASK);
+const _: () = assert!(crate::constants::TEXTURE_LAYERS <= 128);
 /// Step limit of a shadow ray (mirrors `SHADOW_MAX_ITERATIONS` in WGSL).
 #[cfg(test)]
 const SHADOW_MAX_ITERATIONS: usize = 128;
@@ -495,7 +504,9 @@ pub fn column_bits(chunk: &Chunk) -> ColumnBits {
     for lz in 0..CHUNK_SIZE {
         for lx in 0..CHUNK_SIZE {
             let column = column_index(lx, lz);
-            let bits = &words[column * COLUMN_WORDS..(column + 1) * COLUMN_WORDS];
+            let bits: [u32; COLUMN_WORDS] = words[column * COLUMN_WORDS..(column + 1) * COLUMN_WORDS]
+                .try_into()
+                .expect("column words");
             let height = bits
                 .iter()
                 .enumerate()
@@ -515,8 +526,16 @@ pub fn column_bits(chunk: &Chunk) -> ColumnBits {
                     block if casts_shadow(block) => block,
                     _ => top,
                 };
+                // The highest cave ceiling: a caster with open space below,
+                // deep enough under the top not to be an overhang.
+                let occupied = |y: i32| (bits[(y / 32) as usize] >> (y % 32)) & 1 != 0;
+                let cave = (1..height as i32 - CAVE_DEPTH)
+                    .rev()
+                    .find(|&y| occupied(y) && !occupied(y - 1))
+                    .map_or(wall, |y| chunk.get_block(lx, y, lz));
                 materials = (top.tex_top() as u32) << COLUMN_TOP_SHIFT
-                    | (wall.tex_side() as u32) << COLUMN_WALL_SHIFT;
+                    | (wall.tex_side() as u32) << COLUMN_WALL_SHIFT
+                    | (cave.tex_side() as u32) << COLUMN_CAVE_SHIFT;
             }
             words[BIT_WORDS + column] = height | materials;
         }
@@ -1517,6 +1536,29 @@ mod tests {
         );
         assert_eq!(bits.words[BIT_WORDS + COLUMNS + tile_index(3, 5)], 71);
         assert_eq!(bits.words[BIT_WORDS + COLUMNS + tile_index(1, 1)], 3);
+    }
+
+    #[test]
+    fn column_bits_store_the_cave_ceiling_material() {
+        let mut chunk = Chunk::new(0, 0);
+        // Stone from 0 to 70 with a cave (air) at 30..40 under an obsidian
+        // ceiling at 40.
+        for y in 0..=70 {
+            chunk.set_block_raw(2, y, 2, BlockType::Stone);
+        }
+        for y in 30..40 {
+            chunk.set_block_raw(2, y, 2, BlockType::Air);
+        }
+        chunk.set_block_raw(2, 40, 2, BlockType::Obsidian);
+        // A plain column has no cave: its cave layer is its wall layer.
+        chunk.set_block_raw(5, 10, 5, BlockType::Stone);
+        chunk.rebuild_metadata();
+        let bits = column_bits(&chunk);
+        let column = |lx, lz| bits.words[BIT_WORDS + column_index(lx, lz)];
+        assert_eq!(column(2, 2) & COLUMN_HEIGHT_MASK, 71);
+        assert_eq!(column(2, 2) >> COLUMN_CAVE_SHIFT & 0x7f, crate::constants::TEX_OBSIDIAN as u32);
+        assert_eq!(column(2, 2) >> COLUMN_WALL_SHIFT, crate::constants::TEX_STONE as u32);
+        assert_eq!(column(5, 5) >> COLUMN_CAVE_SHIFT & 0x7f, crate::constants::TEX_STONE as u32);
     }
 
     #[test]

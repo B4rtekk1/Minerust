@@ -738,6 +738,15 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
                                 );
                             }
 
+                            Action::ToggleInstantBreak if pressed && !repeat => {
+                                state.digging.instant_break = !state.digging.instant_break;
+                                state.digging.target = None;
+                                state.digging.progress = 0.0;
+                                let state_name =
+                                    if state.digging.instant_break { "On" } else { "Off" };
+                                log(LogLevel::Info, &format!("Instant block breaking: {}", state_name));
+                            }
+
                             Action::SaveWorld if pressed => {
                                 state.save_world_to_disk();
                             }

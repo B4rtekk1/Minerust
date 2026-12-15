@@ -6,6 +6,8 @@
 //!
 //! Writes `<prefix>_vertical.png` (an X/Y cut through `center_z`, 512 blocks
 //! wide) and `<prefix>_horizontal.png` (a 512×512 X/Z cut at height `y`).
+//! Set `MINERUST_WORLD_PRESET` (e.g. `continents`) to slice a Realms world
+//! with its mines and deep cities instead of the Vista generator.
 
 use minerust::{BlockType, CHUNK_SIZE, Chunk, ChunkGenerator};
 use std::collections::HashMap;
@@ -37,7 +39,16 @@ fn main() {
     let cx: i32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
     let cz: i32 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
     let slice_y: i32 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(30);
-    let generator = ChunkGenerator::new(seed);
+    let generator = match std::env::var("MINERUST_WORLD_PRESET")
+        .ok()
+        .and_then(|name| minerust::WorldPreset::from_name(&name))
+    {
+        Some(preset) => ChunkGenerator::with_config(
+            seed,
+            minerust::GenerationConfig::for_preset(preset, Default::default()),
+        ),
+        None => ChunkGenerator::new(seed),
+    };
     let mut chunks: HashMap<(i32, i32), Chunk> = HashMap::new();
     let mut block = |x: i32, y: i32, z: i32| {
         let key = (x.div_euclid(CHUNK_SIZE), z.div_euclid(CHUNK_SIZE));

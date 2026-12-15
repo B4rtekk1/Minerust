@@ -130,6 +130,8 @@ pub(super) struct PostFx {
     output: usize,
     /// Jitter of the frame being drawn, in pixels (image space, y down).
     jitter_px: Vec2,
+    /// Holds the current exposure (benchmark image comparisons).
+    pub(super) exposure_frozen: bool,
 }
 
 fn halton(mut index: u32, base: u32) -> f32 {
@@ -181,6 +183,7 @@ impl PostFx {
             frame: 0,
             output: 0,
             jitter_px: Vec2::ZERO,
+            exposure_frozen: false,
         };
         post.rebuild_bloom_sources(device, scene_color);
         post
@@ -384,8 +387,8 @@ impl PostFx {
             key: EXPOSURE_KEY,
             min_exposure: MIN_EXPOSURE,
             max_exposure: MAX_EXPOSURE,
-            speed_brighten: ADAPT_BRIGHTEN,
-            speed_darken: ADAPT_DARKEN,
+            speed_brighten: if self.exposure_frozen { 0.0 } else { ADAPT_BRIGHTEN },
+            speed_darken: if self.exposure_frozen { 0.0 } else { ADAPT_DARKEN },
             low_percentile: LOW_PERCENTILE,
             high_percentile: HIGH_PERCENTILE,
             sharpen: if self.taa.is_some() { TAA_SHARPEN } else { 0.0 },

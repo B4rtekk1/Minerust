@@ -21,6 +21,7 @@ const HEADER: &str = "\
 #   water          = \"realistic\" | \"classic\"
 #   anti_aliasing  = \"taa\" | \"4x\" | \"2x\" | \"off\"
 #   shadows        = true | false
+#   god_rays       = \"quarter\" | \"half\" | \"full\" (resolution of the light shafts)
 # [game]
 #   render_distance   = 4..32 chunks
 #   fog               = true | false
@@ -173,6 +174,7 @@ mod tests {
                 water: WaterQuality::Realistic,
                 anti_aliasing: AntiAliasing::Msaa2,
                 shadows: false,
+                god_rays: crate::app::graphics::GodRaysResolution::Half,
             },
             game: GameOptions { render_distance: 12, fog: true, full_reflection_distance: false, fov: 90.0, mouse_sensitivity: 1.5 },
         };

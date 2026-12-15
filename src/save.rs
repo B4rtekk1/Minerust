@@ -181,7 +181,7 @@ pub fn save_world<P: AsRef<Path>>(path: P, world: &SavedWorld) -> Result<(), Str
     let mut output = Vec::with_capacity(SAVE_MAGIC.len() + 4 + encoded.len());
     output.extend_from_slice(SAVE_MAGIC);
     output.push(world.generator_version as u8);
-    if world.generator_version == GeneratorVersion::Atlas {
+    if world.generator_version.uses_atlas() {
         // Atlas saves append the preset and quality so loading restores the
         // exact terrain. Older versions use the original one-byte header.
         output.push(world.generation.preset.as_u8());
@@ -204,7 +204,7 @@ pub fn load_world<P: AsRef<Path>>(path: P) -> Result<SavedWorld, String> {
         let version_byte = encoded[SAVE_MAGIC.len()];
         let version = GeneratorVersion::from_u8(version_byte)
             .ok_or_else(|| format!("Unsupported generator version {version_byte}"))?;
-        if version == GeneratorVersion::Atlas {
+        if version.uses_atlas() {
             if encoded.len() < SAVE_MAGIC.len() + 3 {
                 return Err("Save file header is truncated".to_owned());
             }
@@ -313,6 +313,19 @@ mod tests {
             assert_eq!(loaded.seed, 42);
             std::fs::remove_file(path).unwrap();
         }
+    }
+
+    #[test]
+    fn realms_saves_keep_their_preset() {
+        let path = temporary_save_path();
+        let mut world = sample_saved_world(GeneratorVersion::Realms);
+        world.generation = GenerationConfig::for_preset(WorldPreset::Alpine, QualityLevel::High);
+        save_world(&path, &world).unwrap();
+        let loaded = load_world(&path).unwrap();
+        assert_eq!(loaded.generator_version, GeneratorVersion::Realms);
+        assert_eq!(loaded.generation.preset, WorldPreset::Alpine);
+        assert_eq!(loaded.generation.quality, QualityLevel::High);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

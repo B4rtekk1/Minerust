@@ -14,10 +14,32 @@ world/
 ├── loader.rs           ← Chunk loading/unloading system
 ├── skylight.rs         ← Sky-light propagation
 ├── item_entity.rs      ← Dropped item entities
-└── structures/         ← Procedural structure generation
-    ├── mod.rs
-    ├── structure.rs
-    └── house.rs
+└── structures/         ← Realms structures (generator version 5)
+    ├── mod.rs          ← grids, plan cache, clipped canvas, frames, spiral stairs
+    ├── deep.rs         ← deep cities and grand caverns
+    ├── mine.rs         ← abandoned mineshafts and headframes
+    ├── village.rs      ← biome-styled villages
+    └── landmarks.rs    ← watchtowers, pyramids, temples, stone circles, huts,
+                          lighthouses, fossils, cenotes
+```
+
+## Realms structures
+
+New worlds use `GeneratorVersion::Realms`: Atlas terrain plus an adventure
+layer. Older saves keep their version and generate exactly as before.
+
+| Layer | Structures |
+|---|---|
+| Deep (y≈16–60) | Deep cities in vaulted domes (walled street grid, ziggurat, houses, towers, temples, gardens, markets, pillars) joined by a tunnel and a spiral staircase to a mine and the surface; grand caverns with lakes, giant pillars and glowing mushrooms; crystal grottos |
+| Mines | Timbered corridors, crossings, stairways and rooms; most have a headframe over a spiral-stair shaft |
+| Surface | Villages (oak, northern, savanna, desert styles), watchtowers and ruins, pyramids with a hidden vault, jungle temples, stone circles, witch huts, lighthouses, fossils, cenotes |
+
+Plans are pure functions of `(seed, grid cell)` and are drawn clipped to each
+chunk, so structures continue seamlessly across chunk borders. To find them:
+
+```text
+cargo run --release --example find_structures -- [seed] [radius] [x] [z] [preset]
+MINERUST_WORLD_PRESET=continents cargo run --release --example cave_slice -- [seed] [prefix] [x] [z] [y]
 ```
 
 ## Current terrain mesh variants

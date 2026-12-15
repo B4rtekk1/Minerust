@@ -1,6 +1,7 @@
 mod bench;
 mod game;
 mod gi;
+mod god_rays;
 mod graphics;
 mod init;
 mod input;

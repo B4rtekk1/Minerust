@@ -111,6 +111,45 @@ impl AntiAliasing {
     }
 }
 
+/// Resolution of the volumetric light shafts (`src/app/god_rays.rs`) per
+/// axis, relative to the screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GodRaysResolution {
+    Full,
+    Half,
+    #[default]
+    Quarter,
+}
+
+impl GodRaysResolution {
+    pub const ALL: [Self; 3] = [Self::Full, Self::Half, Self::Quarter];
+
+    /// Screen pixels per god-rays texel along each axis.
+    pub fn divisor(self) -> u32 {
+        match self {
+            Self::Full => 1,
+            Self::Half => 2,
+            Self::Quarter => 4,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Half => "half",
+            Self::Quarter => "quarter",
+        }
+    }
+
+    /// `MINERUST_GOD_RAYS=full|half|quarter` overrides the saved choice for
+    /// this run (benchmarks and A/B comparisons).
+    pub fn from_env() -> Option<Self> {
+        let value = std::env::var("MINERUST_GOD_RAYS").ok()?;
+        Self::ALL.into_iter().find(|r| r.key() == value)
+    }
+}
+
 /// Graphics options chosen in the main menu; the `[graphics]` section of
 /// `settings.toml`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +159,8 @@ pub struct GraphicsOptions {
     pub anti_aliasing: AntiAliasing,
     /// Ray-marched voxel sun shadows (toggled in game with F7).
     pub shadows: bool,
+    /// Resolution of the volumetric light shafts.
+    pub god_rays: GodRaysResolution,
 }
 
 impl Default for GraphicsOptions {
@@ -128,6 +169,7 @@ impl Default for GraphicsOptions {
             water: WaterQuality::default(),
             anti_aliasing: AntiAliasing::default(),
             shadows: true,
+            god_rays: GodRaysResolution::default(),
         }
     }
 }

@@ -79,9 +79,9 @@ All passes are recorded into one command encoder in `State::render`
 | 4 | Depth resolve | compute | MSAA depth → single-sample nearest depth with that sample's normal code (Rg32Float) and the Hi-Z seed |
 | 5 | Hi-Z generation | compute | Depth pyramid used by next frame's culling |
 | 6 | Shadow mask | compute | Traces one sun ray per visible pixel through the voxel grid (trace, refine, rays) |
-| 6b | GI | compute | Half-resolution voxel GI: checkerboard ray tracing plus emitter light sampling (RIS over the light-emitting blocks of the 3×3×3 surrounding subchunks, one shadow ray), material/depth-validated temporal accumulation with variance clipping, three variance-guided à-trous passes and a dynamic world-space irradiance cache (`src/shaders/gi.wgsl`). Near the camera the traced emitter light replaces the flood-filled vertex block light |
+| 6b | GI | compute | Half-resolution voxel GI: checkerboard ray tracing plus emitter light by ReSTIR DI (per-sample reservoirs from RIS candidates over the light-emitting blocks of the 3×3×3 surrounding subchunks with visibility reuse, temporal reuse and two spatial reuse passes, one shadow ray to shade), material/depth-validated temporal accumulation with variance clipping, three variance-guided à-trous passes and a dynamic world-space irradiance cache (`src/shaders/gi.wgsl`). Near the camera the traced emitter light replaces the flood-filled vertex block light |
 | 7 | Opaque | render | Terrain shading (PBR, ray-marched reflections, upsampled GI), dropped items and remote players, sky, sun/moon |
-| 8 | God rays + denoise | compute | Quarter-resolution ray-marched light shafts |
+| 8 | God rays + temporal + denoise | compute | Ray-marched volumetric light shafts at quarter (default), half or full resolution (`god_rays.wgsl`, `src/app/god_rays.rs`, `[graphics] god_rays`). 12 jittered steps per texel trace the sun through the shadow grid; lit air scatters with a forward Mie lobe plus an isotropic part. Lit air with something above it within 24 blocks (roof, canopy, cave ceiling) is "covered" and dusty, so beams through windows and leaves stand out; open lit air keeps a faint, distance-faded haze since terrain already applies aerial perspective. The output is relative to the sun irradiance the terrain uses; the composite tints it. Animated IGN jitter, a temporal pass reprojecting the history through the march distance with variance clipping, then a 3×3 depth-aware blur |
 | 9 | Transparent | render | Static water (reflection and refraction) and the targeted-block outline; resolves MSAA |
 | 9b | TAA | compute | With `anti_aliasing = "taa"` the scene is drawn with a Halton sub-pixel jitter; the resolve reprojects the history with dilated depth, samples it with Catmull-Rom, rejects it by stored distance and YCoCg variance clipping, and blends on reversibly tonemapped colour (`src/shaders/taa.wgsl`, `src/app/post.rs`) |
 | 9c | Bloom + auto exposure | render + compute | Physically based bloom mip chain (13-tap downsample with Karis average, tent upsample) and a log-luminance histogram with percentile averaging and eye-like adaptation (`bloom.wgsl`, `exposure.wgsl`) |
@@ -120,7 +120,10 @@ ray footprint. The 224-layer texture array stores 56 albedo layers followed by
 PBR, emissive, and material-detail layers. LabPBR `_s` maps provide perceptual
 smoothness, metal classification, porosity/subsurface, and emissive strength;
 alpha 255 is treated as the no-emission sentinel. `_n` maps provide tangent
-normals; their AO and height channels are not currently used. Material emission
+normals, AO and height. Material AO darkens indirect light and reflections
+(not the ray-traced sun); height drives parallax occlusion mapping in
+`fs_opaque` (up to 24 steps, 0.25-block depth, fading out with the material
+LOD, skipped for cut-out layers whose alpha test runs on the flat UV). Material emission
 is sampled per texel by terrain shading, reflections, and GI, while block RGB
 emission supplies the fallback when no emissive map is present; its strength is
 masked by albedo brightness so only luminous-looking texels emit. LabPBR alpha
@@ -145,7 +148,7 @@ sample, extending indirect lighting slightly beyond the direct ray range.
 
 The texture array is arranged in four 56-layer groups: albedo, PBR (tangent
 normal XY, roughness, metallic), emissive (linear RGB color and strength), and
-material detail (porosity and subsurface strength). The Minecraft texture loader
+material detail (porosity, subsurface strength, AO, height). The Minecraft texture loader
 matches each albedo tile with its `_n.png` and `_s.png` maps before generating
 mip levels. LabPBR smoothness is converted to squared roughness; the green
 channel's metal values (230–255) map to metallic, and blue values encode either

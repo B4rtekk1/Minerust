@@ -29,7 +29,7 @@ var scene_texture: texture_2d<f32>;
 @group(0) @binding(2)
 var composite_sampler: sampler;
 
-// Quarter-resolution ray-marched light shafts written by god_rays.wgsl.
+// Ray-marched light shafts written by god_rays.wgsl (reduced resolution).
 @group(0) @binding(3)
 var god_rays_texture: texture_2d<f32>;
 
@@ -158,8 +158,8 @@ fn load_god_rays(pixel: vec2<i32>, size: vec2<u32>) -> vec4<f32> {
     return textureLoad(god_rays_texture, clamped_pixel, 0);
 }
 
-// Quarter-resolution light shafts (already denoised), upsampled with a
-// depth-aware 2×2 filter.
+// Light shafts at full, half or quarter resolution (already accumulated and
+// denoised), upsampled with a depth-aware 2×2 filter.
 fn god_rays(uv: vec2<f32>, blur: f32) -> vec3<f32> {
     if uniforms.is_underwater > 0.5 || blur >= 0.999 {
         return vec3<f32>(0.0);
@@ -168,15 +168,9 @@ fn god_rays(uv: vec2<f32>, blur: f32) -> vec3<f32> {
     let sun_dir = normalize(uniforms.sun_position);
     let use_moon = sun_dir.y <= 0.02;
     let light_dir = select(sun_dir, normalize(uniforms.moon_position), use_moon);
+    // The march already scales by the light's strength (god_rays.wgsl
+    // `shaft_light`) and writes zero when there is no light.
     if light_dir.y <= 0.02 {
-        return vec3<f32>(0.0);
-    }
-    let sun_strength = smoothstep(0.02, 0.12, sun_dir.y)
-        * mix(1.0, 0.75, smoothstep(0.35, 0.9, sun_dir.y));
-    let moon_strength = clamp(uniforms.moon_intensity, 0.0, 1.0) * 0.25;
-    let rain = clamp(uniforms.rain_factor, 0.0, 1.0);
-    let light_strength = select(sun_strength, moon_strength, use_moon) * (1.0 - 0.65 * rain);
-    if light_strength <= 0.001 {
         return vec3<f32>(0.0);
     }
 
@@ -221,10 +215,19 @@ fn god_rays(uv: vec2<f32>, blur: f32) -> vec3<f32> {
         bilinear_rays += ray.rgb * (wx * wy);
     }
 
+    // god_rays.wgsl stores in-scattering relative to the light's irradiance;
+    // scale it by the direct light the terrain is lit with (terrain.wgsl
+    // `vertex_lighting`), so a shaft matches the sunlit patch it ends on.
+    let day_factor = clamp(sun_dir.y, 0.0, 1.0);
+    let sun_irradiance = mix(vec3<f32>(1.0, 0.78, 0.52), vec3<f32>(1.0, 0.96, 0.86), day_factor)
+        * 0.62 * day_factor;
+    // Dust scatters the long wavelengths slightly more: a warm, golden beam.
+    let dust_tint = vec3<f32>(1.0, 0.90, 0.74);
+    let light_color = select(sun_irradiance * dust_tint, vec3<f32>(0.48, 0.62, 1.0) * 0.12, use_moon);
     if weight_sum > 1e-4 {
-        return weighted_rays / weight_sum * (1.0 - blur);
+        return light_color * weighted_rays / weight_sum * (1.0 - blur);
     }
-    return bilinear_rays * (1.0 - blur);
+    return light_color * bilinear_rays * (1.0 - blur);
 }
 
 fn color_grade(color_in: vec3<f32>, uv: vec2<f32>, blur: f32) -> vec3<f32> {

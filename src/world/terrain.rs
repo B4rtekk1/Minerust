@@ -167,7 +167,7 @@ impl World {
     /// Creates an empty world using the modular Atlas pipeline and the given
     /// preset/quality configuration.
     pub fn new_empty_with_config(seed: u32, config: GenerationConfig) -> Self {
-        Self::new_empty_with_config_and_version(seed, GeneratorVersion::Atlas, config)
+        Self::new_empty_with_config_and_version(seed, GeneratorVersion::Realms, config)
     }
 
     /// Creates an empty world with an explicit generator version and config.

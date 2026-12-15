@@ -172,7 +172,7 @@ impl ChunkLoader {
         Self::with_worker_count_and_version_and_config(
             num_workers,
             seed,
-            GeneratorVersion::Atlas,
+            GeneratorVersion::Realms,
             config,
         )
     }

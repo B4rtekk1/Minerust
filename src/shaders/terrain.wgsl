@@ -133,7 +133,10 @@ fn gi_sample(frag_xy: vec2<f32>, world_pos: vec3<f32>, normal: vec3<f32>) -> vec
         weight += w;
     }
     if weight > 0.0 {
-        return vec4<f32>(sum / weight, confidence / weight);
+        // Any estimate replaces the flood-filled block light in full: a
+        // partial, confidence-weighted mix swaps between two differently
+        // bright light models whenever history is lost (fast movement).
+        return vec4<f32>(sum / weight, 1.0);
     }
     let cached = gi_cache_sample(world_pos, normal);
     return vec4<f32>(cached.rgb * cached.a, cached.a);
@@ -488,13 +491,13 @@ fn fast_global_illumination(
 
 // ── Physically based shading, ray-marched reflections and GI ──────────────── //
 // After albedo: PBR (normal xy, roughness, metallic), emissive (RGB + strength),
-// then detail (porosity, subsurface).
+// then detail (porosity, subsurface, AO, height).
 const PBR_LAYER_OFFSET: u32 = 56u;
 const EMISSIVE_LAYER_OFFSET: u32 = 112u;
 const MATERIAL_DETAIL_LAYER_OFFSET: u32 = 168u;
 /// Pixels further than this (blocks) get no traced reflection / bounce.
 const REFLECTION_RANGE: f32 = 80.0;
-const GI_RANGE: f32 = 60.0;
+const GI_RANGE: f32 = 112.0;
 const REFLECTION_STEPS: i32 = 56;
 /// Surfaces at least this rough (most of the terrain) trace only a short
 /// reflection ray: their blurred reflection shows no distant detail, but
@@ -614,11 +617,16 @@ fn trace_voxel(origin: vec3<f32>, dir: vec3<f32>, max_t: f32, max_steps: i32) ->
             let word = shadow_bits[slot_base + column * SHADOW_COLUMN_WORDS + u32(cell.y >> 5u)];
             if ((word >> (u32(cell.y) & 31u)) & 1u) != 0u {
                 let materials = shadow_bits[slot_base + SHADOW_BIT_WORDS + column];
-                let near_top = u32(cell.y) + 2u >= (materials & 0xffffu);
+                let height = materials & 0x1ffu;
+                let near_top = u32(cell.y) + 2u >= height;
+                let underground = u32(cell.y) + 8u < height;
                 hit.found = true;
                 hit.t = t;
                 hit.normal = normal;
-                hit.layer = select((materials >> 24u) & 0xffu, (materials >> 16u) & 0xffu, near_top || normal.y > 0.5);
+                // Top near the column's top, wall below it, the cave
+                // ceiling deep underground (`column_bits` in shadow_grid.rs).
+                hit.layer = select(select((materials >> 24u) & 0xffu, (materials >> 9u) & 0x7fu, underground),
+                    (materials >> 16u) & 0xffu, near_top || (normal.y > 0.5 && !underground));
                 return hit;
             }
         }
@@ -1288,8 +1296,8 @@ fn layer_emits(layer: u32) -> bool {
 }
 
 /// Within this distance the GI traces emitter light (GI_TRACE_RANGE in
-/// gi.wgsl is 44) and may replace the flood-filled block light.
-const EMITTER_GI_RANGE: f32 = 40.0;
+/// gi.wgsl is 96) and may replace the flood-filled block light.
+const EMITTER_GI_RANGE: f32 = 92.0;
 
 /// Everything after the texture fetch and the shadow lookup: the tint, the
 /// lighting multiply and fog. `traced` is the sun visibility, used only
@@ -1337,7 +1345,10 @@ fn shade(in: VertexOutput, texel: vec3<f32>, traced: f32, pbr: vec4<f32>, emissi
     let self_lit = layer_emits(in.tex_index);
     let traced_emitters = select(gi.a, 0.0, self_lit)
         * (1.0 - smoothstep(EMITTER_GI_RANGE * 0.8, EMITTER_GI_RANGE, dist));
-    var light = (in.light + in.block_light * (1.0 - traced_emitters)) * cavity * ambient_ratio;
+    // Baked material AO (LabPBR `_n` blue; 1 for generated materials)
+    // darkens crevices for indirect light only: the sun is shadowed by rays.
+    let material_ao = details.b;
+    var light = (in.light + in.block_light * (1.0 - traced_emitters)) * cavity * ambient_ratio * material_ao;
     var sun_radiance = vec3<f32>(0.0);
     var sun_visibility = 0.0;
     var sun_glass = vec3<f32>(1.0);
@@ -1368,7 +1379,7 @@ fn shade(in: VertexOutput, texel: vec3<f32>, traced: f32, pbr: vec4<f32>, emissi
     let noise = world_hash(in.world_pos);
     if gi_wanted(in) {
         let fade = 1.0 - smoothstep(GI_RANGE * 0.6, GI_RANGE, dist);
-        light += gi.rgb * fade * (1.0 - metallic);
+        light += gi.rgb * fade * (1.0 - metallic) * material_ao;
     }
 
     var specular = vec3<f32>(0.0);
@@ -1418,7 +1429,7 @@ fn shade(in: VertexOutput, texel: vec3<f32>, traced: f32, pbr: vec4<f32>, emissi
             // Fade the traced result back into the sky at the range's edge.
             env = mix(sky_color(refl_dir) * sky_vis, env, 1.0 - smoothstep(REFLECTION_RANGE * 0.7, REFLECTION_RANGE, dist));
         }
-        specular += env * fresnel_env * gloss;
+        specular += env * fresnel_env * gloss * material_ao;
     }
 
     // Light reflected off the surface does not also enter it.
@@ -1442,14 +1453,78 @@ fn shade(in: VertexOutput, texel: vec3<f32>, traced: f32, pbr: vec4<f32>, emissi
     return vec4<f32>(color, 1.0);
 }
 
+// ── Parallax occlusion mapping ────────────────────────────────────────── //
+/// Depth of a texel with height 0, in blocks (a tile spans one block).
+const POM_DEPTH: f32 = 0.25;
+const POM_MIN_STEPS: f32 = 8.0;
+const POM_MAX_STEPS: f32 = 24.0;
+/// Parallax fades out between these material LODs (distance / grazing
+/// minification), where the relief is smaller than a pixel anyway.
+const POM_LOD_FADE_START: f32 = 1.0;
+const POM_LOD_FADE_END: f32 = 2.5;
+
+fn pom_depth(raw_uv: vec2<f32>, in: VertexOutput, lod: f32) -> f32 {
+    let uv = block_texture_uv(raw_uv, in.world_pos, in.normal_index, in.tex_index);
+    let layer = i32(in.tex_index + MATERIAL_DETAIL_LAYER_OFFSET);
+    return 1.0 - textureSampleLevel(texture_atlas, material_sampler, uv, layer, lod).a;
+}
+
+/// Steps the view ray down into the height field stored in the material
+/// detail layer's alpha (LabPBR `_n` alpha, 1 = top) and returns the raw
+/// face UV where it hits. Flat materials stop at the first sample. The
+/// depth buffer keeps the flat face, so silhouettes are unchanged.
+fn parallax_uv(in: VertexOutput, view_dir: vec3<f32>, lod: f32) -> vec2<f32> {
+    let fade = 1.0 - smoothstep(POM_LOD_FADE_START, POM_LOD_FADE_END, lod);
+    if fade <= 0.0 || uniforms.is_underwater > 0.5 {
+        return in.uv;
+    }
+    let geo_normal = NORMALS[in.normal_index];
+    // UV x runs along TANGENT_U and UV y against TANGENT_V (see corner_uv).
+    let view_ts = vec3<f32>(
+        dot(view_dir, TANGENT_U[in.normal_index]),
+        -dot(view_dir, TANGENT_V[in.normal_index]),
+        dot(view_dir, geo_normal),
+    );
+    let n_dot_v = max(view_ts.z, 0.0);
+    let steps = mix(POM_MAX_STEPS, POM_MIN_STEPS, n_dot_v);
+    let layer_step = 1.0 / steps;
+    // Grazing views are clamped so the offset stays within about a block.
+    let uv_step = -view_ts.xy / max(n_dot_v, 0.25) * (POM_DEPTH * fade) * layer_step;
+
+    var uv = in.uv;
+    var ray_depth = 0.0;
+    var surface_depth = pom_depth(uv, in, lod);
+    var prev_uv = uv;
+    var prev_gap = -surface_depth;
+    for (var i = 0; i < i32(POM_MAX_STEPS); i++) {
+        if ray_depth >= surface_depth || f32(i) >= steps {
+            break;
+        }
+        prev_uv = uv;
+        prev_gap = ray_depth - surface_depth;
+        uv += uv_step;
+        ray_depth += layer_step;
+        surface_depth = pom_depth(uv, in, lod);
+    }
+    // Refine between the last step above the surface and the first below.
+    let gap = ray_depth - surface_depth;
+    if gap > 0.0 && prev_gap < 0.0 {
+        return mix(prev_uv, uv, -prev_gap / (gap - prev_gap));
+    }
+    return uv;
+}
+
 /// Terrain shading pass. Runs after the depth prepass with an `Equal` depth
 /// test, so alpha-tested blocks need no `discard` here (their cut-out texels
 /// never reached the depth buffer) and early depth testing stays on for all
 /// terrain. Sun visibility comes from the deferred shadow mask.
 @fragment
 fn fs_opaque(in: VertexOutput) -> @location(0) vec4<f32> {
-    let uv = block_texture_uv(in.uv, in.world_pos, in.normal_index, in.tex_index);
-    let tex = textureSample(texture_atlas, texture_sampler, uv, i32(in.tex_index));
+    let flat_uv = block_texture_uv(in.uv, in.world_pos, in.normal_index, in.tex_index);
+    // Derivatives of the flat face: parallax-shifted UVs jump between steps
+    // and would pick wrong mips.
+    let uv_dx = dpdx(flat_uv);
+    let uv_dy = dpdy(flat_uv);
     let footprint = max(length(dpdx(in.world_pos)), length(dpdy(in.world_pos)));
     var traced = 1.0;
     if sun_trace_wanted(in) {
@@ -1460,9 +1535,12 @@ fn fs_opaque(in: VertexOutput) -> @location(0) vec4<f32> {
     // One hardware-filtered fetch per layer: at LOD 0 the linear magnifier is
     // the same bilinear blend as `sample_atlas_bilinear` (tile UVs are in
     // [0, 1] and the sampler clamps to the edge), for a quarter of the loads.
-    let uv_grad = max(dot(dpdx(uv), dpdx(uv)), dot(dpdy(uv), dpdy(uv)));
+    let uv_grad = max(dot(uv_dx, uv_dx), dot(uv_dy, uv_dy));
     let pbr_lod = max(0.5 * log2(max(uv_grad, 1e-12)) + 8.0, 0.0);
     let material_lod = select(0.0, pbr_lod, pbr_lod > 0.5);
+    let view_dir = normalize(uniforms.camera_pos - in.world_pos);
+    let uv = block_texture_uv(parallax_uv(in, view_dir, material_lod), in.world_pos, in.normal_index, in.tex_index);
+    let tex = textureSampleGrad(texture_atlas, texture_sampler, uv, i32(in.tex_index), uv_dx, uv_dy);
     let pbr = textureSampleLevel(texture_atlas, material_sampler, uv, i32(in.tex_index + PBR_LAYER_OFFSET), material_lod);
     let emission = textureSampleLevel(texture_atlas, material_sampler, uv, i32(in.tex_index + EMISSIVE_LAYER_OFFSET), material_lod);
     let details = textureSampleLevel(texture_atlas, material_sampler, uv, i32(in.tex_index + MATERIAL_DETAIL_LAYER_OFFSET), material_lod);

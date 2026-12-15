@@ -6,9 +6,10 @@
 //! cargo run --release --example world_map -- [seed] [radius_chunks] [out.png] [center_x] [center_z] [preset] [quality]
 //! ```
 //!
-//! `preset` selects the modular Atlas pipeline (`alpine`, `continents`,
-//! `desert`, `volcanic`, `forest`, `fantasy`); `quality` is `low`, `medium`,
-//! `high` or `ultra`. Omitting both keeps the original Vista generator.
+//! `preset` selects the Realms generator (Atlas terrain plus structures:
+//! `alpine`, `continents`, `desert`, `volcanic`, `forest`, `fantasy`);
+//! `quality` is `low`, `medium`, `high` or `ultra`. Omitting both keeps the
+//! original Vista generator.
 //!
 //! Each pixel is one block column: the colour of the highest visible block
 //! (taken from the real texture atlas, with biome tint applied), lit by a

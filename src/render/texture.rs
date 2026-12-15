@@ -139,7 +139,8 @@ pub fn load_texture_atlas_from_file<P: AsRef<Path>>(
 /// Albedo, normal, and specular maps are loaded as a set so their pixel
 /// patterns stay aligned. LabPBR `_s` maps provide smoothness, metal
 /// classification, porosity/subsurface, and emissive strength. `_n` supplies
-/// tangent-space normals; its AO and height channels are not currently used.
+/// tangent-space normals, AO (detail layer blue) and height (detail layer
+/// alpha, used for parallax occlusion mapping).
 /// Layers without a matching pack albedo retain generated material data.
 pub fn merge_minecraft_pbr_maps<P: AsRef<Path>>(
     albedo: &[u8],
@@ -219,18 +220,29 @@ pub fn merge_minecraft_pbr_maps<P: AsRef<Path>>(
             continue;
         }
 
+        // Cut-out layers are alpha tested in the depth prepass with the
+        // unshifted UV, so parallax must not move their texels.
+        // A height channel that is 0 everywhere is a pack without height data.
+        let parallax = !crate::render::quad::is_cutout_material(layer as u8)
+            && normal
+                .as_ref()
+                .is_some_and(|normal| normal.pixels().any(|pixel| pixel[3] > 0));
         let pbr_start = pbr_offset + layer * fallback_layer_bytes;
         for pixel in 0..(size * size) as usize {
             let dst = pbr_start + pixel * 4;
+            let detail_dst = subsurface_offset + layer * fallback_layer_bytes + pixel * 4;
             if let Some(ref normal) = normal {
                 let src = normal.as_raw()[pixel * 4..pixel * 4 + 4]
                     .try_into()
                     .unwrap();
-                let [r, g, _, _] = src;
+                let [r, g, ao, height] = src;
                 let nx = r as f32 / 255.0 * 2.0 - 1.0;
                 let ny = g as f32 / 255.0 * 2.0 - 1.0;
                 out[dst] = srgb_encode(nx * 0.5 + 0.5);
                 out[dst + 1] = srgb_encode(ny * 0.5 + 0.5);
+                // LabPBR: blue is linear AO, alpha the height (255 = top).
+                out[detail_dst + 2] = srgb_encode(f32::from(ao) / 255.0);
+                out[detail_dst + 3] = if parallax { height } else { 255 };
             }
             if let Some(ref specular) = specular {
                 let src = specular.as_raw()[pixel * 4..pixel * 4 + 4]
@@ -241,7 +253,6 @@ pub fn merge_minecraft_pbr_maps<P: AsRef<Path>>(
                 out[dst + 2] = srgb_encode(roughness);
                 out[dst + 3] = labpbr_metallic(metal_f0);
                 let auxiliary_dst = auxiliary_offset + layer * fallback_layer_bytes + pixel * 4;
-                let detail_dst = subsurface_offset + layer * fallback_layer_bytes + pixel * 4;
                 out[detail_dst] = srgb_encode(labpbr_porosity(porosity_subsurface));
                 out[detail_dst + 1] = srgb_encode(labpbr_subsurface(porosity_subsurface));
                 if emission == 255 {
@@ -767,6 +778,9 @@ pub fn build_pbr_layers(albedo: &[u8], size: u32) -> Vec<u8> {
             emissive[3] = (strength.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             let subsurface = &mut auxiliary[albedo.len() + offset..albedo.len() + offset + 4];
             subsurface[1] = srgb_encode(material.subsurface);
+            // No baked AO, flat height: parallax mapping leaves these alone.
+            subsurface[2] = 255;
+            subsurface[3] = 255;
         }
     }
     out

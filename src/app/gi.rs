@@ -2,7 +2,10 @@
 //! (see `src/shaders/gi.wgsl`).
 //!
 //! After the depth resolve, at half resolution: `trace` (1 noisy ray per
-//! sample, half of the samples per frame in a checkerboard), `temporal`
+//! sample, half of the samples per frame in a checkerboard, plus ReSTIR
+//! initial candidates and temporal reuse for emitter light on every
+//! sample), two ReSTIR spatial reuse passes that also shade the emitter
+//! light, `temporal`
 //! (material/depth-validated reprojection with variance clipping), three
 //! variance-guided `atrous` passes, and a camera-following irradiance cache
 //! update. The terrain shading pass reads the result and cache through
@@ -18,8 +21,12 @@ const WORKGROUP: u32 = 8;
 /// Face plane, depth and material layer per sample.
 const GEOMETRY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// ReSTIR reservoir: emitter point and contribution weight W.
+const RESERVOIR_POINT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
+/// ReSTIR reservoir: emitter colour and sample count M, packed.
+const RESERVOIR_META_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 const CACHE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const CACHE_SIZE: [u32; 3] = [48, 24, 48];
+const CACHE_SIZE: [u32; 3] = [96, 32, 96];
 const CACHE_SPACING: f32 = 2.0;
 const CACHE_WORKGROUP: u32 = 4;
 /// À-trous steps (half-resolution pixels), one pass each.
@@ -45,6 +52,8 @@ struct GiParams {
 /// no texture is copied between frames.
 struct ParityGroups {
     trace: wgpu::BindGroup,
+    restir_spatial: wgpu::BindGroup,
+    restir_final: wgpu::BindGroup,
     temporal: wgpu::BindGroup,
     atrous: Vec<wgpu::BindGroup>,
     cache_update: wgpu::BindGroup,
@@ -59,6 +68,8 @@ struct Targets {
 
 pub struct Gi {
     trace_pipeline: wgpu::ComputePipeline,
+    restir_spatial_pipeline: wgpu::ComputePipeline,
+    restir_final_pipeline: wgpu::ComputePipeline,
     temporal_pipeline: wgpu::ComputePipeline,
     atrous_pipeline: wgpu::ComputePipeline,
     cache_pipeline: wgpu::ComputePipeline,
@@ -178,6 +189,8 @@ impl Gi {
             })
         };
         let trace_pipeline = pipeline("GI Trace Pipeline", "trace");
+        let restir_spatial_pipeline = pipeline("GI ReSTIR Spatial Pipeline", "restir_spatial");
+        let restir_final_pipeline = pipeline("GI ReSTIR Final Pipeline", "restir_final");
         let temporal_pipeline = pipeline("GI Temporal Pipeline", "temporal");
         let atrous_pipeline = pipeline("GI A-Trous Pipeline", "atrous");
         let cache_pipeline = pipeline("GI Irradiance Cache Pipeline", "update_cache");
@@ -235,6 +248,8 @@ impl Gi {
             &params,
             [
                 &trace_pipeline,
+                &restir_spatial_pipeline,
+                &restir_final_pipeline,
                 &temporal_pipeline,
                 &atrous_pipeline,
                 &cache_pipeline,
@@ -243,6 +258,8 @@ impl Gi {
         );
         Self {
             trace_pipeline,
+            restir_spatial_pipeline,
+            restir_final_pipeline,
             temporal_pipeline,
             atrous_pipeline,
             cache_pipeline,
@@ -262,7 +279,7 @@ impl Gi {
         size: [u32; 2],
         inputs: &GiInputs,
         params: &[wgpu::Buffer],
-        [trace, temporal, atrous, cache_update]: [&wgpu::ComputePipeline; 4],
+        [trace, restir_spatial, restir_final, temporal, atrous, cache_update]: [&wgpu::ComputePipeline; 6],
         terrain_layout: &wgpu::BindGroupLayout,
     ) -> Targets {
         let geometry = [0, 1].map(|i| {
@@ -302,6 +319,15 @@ impl Gi {
             ))
         });
         let raw_v = view(&create_texture(device, "GI Raw", size, COLOR_FORMAT));
+        // Reservoirs: [0, 1] persist between frames (ping-pong), 2 and 3
+        // carry the result between the reuse passes of one frame.
+        let reservoir_point = [0, 1, 2, 3].map(|i| {
+            view(&create_texture(device, &format!("GI Reservoir Point {i}"), size, RESERVOIR_POINT_FORMAT))
+        });
+        let reservoir_meta = [0, 1, 2, 3].map(|i| {
+            view(&create_texture(device, &format!("GI Reservoir Meta {i}"), size, RESERVOIR_META_FORMAT))
+        });
+        let direct_v = view(&create_texture(device, "GI ReSTIR Direct", size, COLOR_FORMAT));
         let filter_a_v = view(&create_texture(device, "GI Filter A", size, COLOR_FORMAT));
         let filter_b_v = view(&create_texture(device, "GI Filter B", size, COLOR_FORMAT));
 
@@ -345,21 +371,54 @@ impl Gi {
             let trace_group = bind(
                 "GI Trace Bind Group",
                 trace,
-                &[0, 1, 2, 3, 4, 5, 6, 7, 10, 18, 20],
+                &[0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 18, 20, 25, 26, 27, 28],
                 vec![
                     (7, tv(geometry_v)),
+                    (9, tv(geometry_prev_v)),
                     (10, tv(&raw_v)),
                     (18, tv(&cache[1 - p])),
                     (20, tv(&cache_direction[1 - p])),
+                    (25, tv(&reservoir_point[1 - p])),
+                    (26, tv(&reservoir_meta[1 - p])),
+                    (27, tv(&reservoir_point[2])),
+                    (28, tv(&reservoir_meta[2])),
+                ],
+                &params[0],
+            );
+            let restir_spatial_group = bind(
+                "GI ReSTIR Spatial Bind Group",
+                restir_spatial,
+                &[0, 1, 6, 8, 27, 28, 29, 30],
+                vec![
+                    (8, tv(geometry_v)),
+                    (27, tv(&reservoir_point[3])),
+                    (28, tv(&reservoir_meta[3])),
+                    (29, tv(&reservoir_point[2])),
+                    (30, tv(&reservoir_meta[2])),
+                ],
+                &params[0],
+            );
+            let restir_final_group = bind(
+                "GI ReSTIR Final Bind Group",
+                restir_final,
+                &[0, 1, 2, 3, 6, 8, 27, 28, 29, 30, 31],
+                vec![
+                    (8, tv(geometry_v)),
+                    (27, tv(&reservoir_point[p])),
+                    (28, tv(&reservoir_meta[p])),
+                    (29, tv(&reservoir_point[3])),
+                    (30, tv(&reservoir_meta[3])),
+                    (31, tv(&direct_v)),
                 ],
                 &params[0],
             );
             let temporal_group = bind(
                 "GI Temporal Bind Group",
                 temporal,
-                &[0, 1, 6, 8, 9, 11, 12, 13, 16, 17],
+                &[0, 1, 6, 8, 9, 11, 12, 13, 16, 17, 32],
                 vec![
                     (8, tv(geometry_v)),
+                    (32, tv(&direct_v)),
                     (9, tv(geometry_prev_v)),
                     (11, tv(&raw_v)),
                     (12, tv(history_prev_v)),
@@ -436,6 +495,8 @@ impl Gi {
             });
             ParityGroups {
                 trace: trace_group,
+                restir_spatial: restir_spatial_group,
+                restir_final: restir_final_group,
                 temporal: temporal_group,
                 atrous: atrous_groups,
                 cache_update: cache_update_group,
@@ -460,6 +521,8 @@ impl Gi {
             &self.params,
             [
                 &self.trace_pipeline,
+                &self.restir_spatial_pipeline,
+                &self.restir_final_pipeline,
                 &self.temporal_pipeline,
                 &self.atrous_pipeline,
                 &self.cache_pipeline,
@@ -550,6 +613,20 @@ impl Gi {
             &self.trace_pipeline,
             &set.trace,
             trace_groups,
+        );
+        run(
+            encoder,
+            "GI ReSTIR Spatial",
+            &self.restir_spatial_pipeline,
+            &set.restir_spatial,
+            groups,
+        );
+        run(
+            encoder,
+            "GI ReSTIR Final",
+            &self.restir_final_pipeline,
+            &set.restir_final,
+            groups,
         );
         run(
             encoder,

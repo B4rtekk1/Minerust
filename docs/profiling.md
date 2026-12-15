@@ -25,11 +25,37 @@ MINERUST_AUTOSTART=12345 MINERUST_BENCH=30 cargo run --release
 | `MINERUST_BENCH=<seconds>` | Runs the benchmark for this long, then prints the report and exits |
 | `MINERUST_BENCH_SPEED=<blocks/s>` | Flight speed of the default scenario (default 20), which keeps streaming and meshing busy |
 | `MINERUST_BENCH_VIEW=horizon` | Hovers above spawn and slowly turns looking at the horizon: rendering cost without streaming |
+| `MINERUST_BENCH_VIEW=path` + `MINERUST_BENCH_PATH=x0,y0,z0,x1,y1,z1` | GI stability test, see below |
+| `MINERUST_BENCH_VIEW=room` | Builds a closed plank room with a window towards the sun near spawn and looks at the light shaft (god-rays test; pair with `MINERUST_SUN_ANGLE`, held still during the run). `MINERUST_BENCH_ROOM_CAM=dx,dz,yaw_deg,pitch_deg` moves the camera within the room, e.g. `-1.2,3.0,80,20` stands in the beam looking at the window |
+| `MINERUST_BENCH_VIEW=pose` + `MINERUST_BENCH_POSE=x,y,z,yaw_deg,pitch_deg` | Fixed camera (negative `y` stands on the terrain), e.g. `60,-1,-10,80,8` with `MINERUST_SUN_ANGLE=0.25` for shafts through trees on seed 12345 |
+| `MINERUST_GOD_RAYS=quarter\|half\|full` | Overrides the saved god-rays resolution for this run |
 | `MINERUST_BENCH_SHADOWS=off` | Disables sun shadows for the run without saving the setting |
 | `MINERUST_AA=taa\|4x\|2x\|off` | Overrides the saved anti-aliasing for this run (A/B comparisons) |
 
 For a reliable A/B comparison run each variant at least twice: run-to-run
 noise is around 0.2 ms, and laptop GPUs drift with temperature.
+
+## GI stability test (sprinting)
+
+Measures how much the GI shimmers or lags while the player sprints, by
+comparing frames taken from exactly the same pose: once after standing still
+(converged) and again on every pass while running back and forth.
+
+```bash
+cargo run --release --example find_crystal_path -- 12345   # prints a MINERUST_BENCH_PATH
+MINERUST_AUTOSTART=12345 MINERUST_BENCH=40 MINERUST_BENCH_VIEW=path \
+  MINERUST_BENCH_PATH=244,44,18,244,44,34 MINERUST_CAPTURE_DIR=/tmp/gi \
+  cargo run --release
+python3 tools/gi_stability.py /tmp/gi --sheet /tmp/gi/sheet.png
+```
+
+The path test runs at `MINERUST_BENCH_SPEED` (default 16, sprinting) with
+time counted in frames of `MINERUST_BENCH_FPS` (default 60), hides the debug
+overlay and holds the exposure once the references are taken. Lower scores
+are better; `ref_a` is the noise floor of a standing camera. Run with
+`MINERUST_AA=off` to keep TAA out of the comparison. Seed 12345 reference
+paths: crystal grotto `244,44,18,244,44,34`; deep-city street with long
+views `237,24,298,237,24,366` (use `MINERUST_BENCH=60`).
 
 ## Other switches
 
@@ -38,6 +64,7 @@ noise is around 0.2 ms, and laptop GPUs drift with temperature.
 | `MINERUST_GPU_LOG=1` | Logs averaged GPU pass times every 5 seconds |
 | `MINERUST_CAPTURE=6,9` | Saves the frame as `capture_N.png` at these seconds after start (for before/after screenshots) |
 | `MINERUST_CAPTURE_DIR=<dir>` | Output folder for the captures (default: current directory) |
+| `MINERUST_SUN_ANGLE=0.35` | Start time of day as the sun angle in radians (0 = sunrise, π/2 = noon), for repeatable captures |
 | `MINERUST_FAR_SHADOWS=off` | Disables the far shadow field (A/B tests) |
 | `WGPU_DEBUG=1` | Enables wgpu debug labels so passes are named in external profilers |
 | `MINERUST_WAYLAND=1` | Linux: use native Wayland even on NVIDIA, where XWayland is picked by default |
@@ -52,6 +79,7 @@ can be changed in the menu (anti-aliasing applies at the next start).
 |---|---|---|
 | `anti_aliasing` | `taa`, `4x`, `2x`, `off` | `taa` (default): temporal AA, ~0.6–0.7 ms at 1080p on an RTX 3050 Laptop, smooths texture and shading aliasing too; MSAA 4× costs roughly 1.4 ms and 2× roughly 0.7 ms and only smooths geometry edges |
 | `shadows` | `on`, `off` | Ray-traced sun shadows (shadow mask pass) |
+| `god_rays` | `quarter`, `half`, `full` | Resolution of the volumetric light shafts. On an RTX 3050 Laptop at 1080p: quarter (default) 0.8 ms in a room / 1.7 ms looking at the sun through trees; half 2.8 / 6.1 ms; full 13 / 24 ms. Half and full are only marginally sharper |
 | `water` | `realistic`, `classic` | `realistic` traces water reflections and keeps the voxel grid streamed for terrain reflections and GI |
 
 ## Nsight Graphics GPU Trace (NVIDIA, Linux)

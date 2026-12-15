@@ -190,7 +190,7 @@ impl State {
 
     pub fn save_world_to_disk(&mut self) -> bool {
         let world = self.world.read();
-        let saved = minerust::SavedWorld::from_world_with_generator_version(
+        let saved = minerust::SavedWorld::from_world_with_config_and_version(
             &world.chunks,
             world.seed,
             (
@@ -201,6 +201,7 @@ impl State {
             (self.camera.yaw, self.camera.pitch),
             &self.inventory,
             world.generator_version,
+            world.generation,
         );
         match save_world(DEFAULT_WORLD_FILE, &saved) {
             Ok(()) => {
@@ -238,7 +239,13 @@ impl State {
         );
         {
             let mut world = self.world.write();
-            *world = World::new_with_seed_and_version(saved.seed, saved.generator_version);
+            // Restore the saved preset too: Atlas/Realms terrain depends on it.
+            *world = World::new_empty_with_config_and_version(
+                saved.seed,
+                saved.generator_version,
+                saved.generation,
+            );
+            world.generate_chunks_in_radius(0, 0, minerust::render_distance());
         }
         self.indirect_manager.clear();
         self.water_indirect_manager.clear();
@@ -286,8 +293,12 @@ impl State {
             }
         }
 
-        self.chunk_loader =
-            minerust::ChunkLoader::new_with_version(saved.seed, saved.generator_version);
+        self.chunk_loader = minerust::ChunkLoader::with_worker_count_and_version_and_config(
+            minerust::get_chunk_worker_count(),
+            saved.seed,
+            saved.generator_version,
+            saved.generation,
+        );
         self.mesh_loader =
             minerust::MeshLoader::new(self.world.clone(), minerust::get_mesh_worker_count());
         self.deferred_mesh_results.clear();

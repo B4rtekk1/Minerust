@@ -734,31 +734,15 @@ impl State {
         self.copy_single_sample_color(&mut encoder, &self.ssr_color_view);
 
         if render_world_scene {
-            // Quarter-resolution ray-marched light shafts, denoised at that
-            // resolution, then upsampled and added by the composite pass.
-            let mut god_rays_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("God Rays Pass"),
-                timestamp_writes: None,
-            });
-            god_rays_pass.set_pipeline(&self.god_rays_pipeline);
-            god_rays_pass.set_bind_group(0, &self.god_rays_bind_group, &[]);
-            god_rays_pass.dispatch_workgroups(
-                self.god_rays_size[0].div_ceil(8),
-                self.god_rays_size[1].div_ceil(8),
-                1,
-            );
-            drop(god_rays_pass);
-
-            let mut denoise_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("God Rays Denoise Pass"),
-                timestamp_writes: None,
-            });
-            denoise_pass.set_pipeline(&self.god_rays_denoise_pipeline);
-            denoise_pass.set_bind_group(0, &self.god_rays_denoise_bind_group, &[]);
-            denoise_pass.dispatch_workgroups(
-                self.god_rays_size[0].div_ceil(8),
-                self.god_rays_size[1].div_ceil(8),
-                1,
+            // Volumetric light shafts at the chosen resolution, accumulated
+            // over frames and denoised there, then upsampled and added by
+            // the composite pass.
+            self.god_rays.encode(
+                &self.queue,
+                &mut encoder,
+                view_proj,
+                eye_pos,
+                timestamp_query_set.as_ref().map(|query_set| (query_set, 20, 21)),
             );
         }
 
@@ -1283,7 +1267,7 @@ impl State {
                 let update_children_ms = profile.update_children_ms();
                 let gpu_text = if let Some(gpu) = self.gpu_frame_profile {
                     format!(
-                        "GPU frame: {:.2} ms\n  Cull: {:.2} ms\n  Opaque: {:.2} ms\n  Depth resolve: {:.2} ms\n  Hi-Z: {:.2} ms\n  Water: {:.2} ms\n  TAA: {:.2} ms\n  Bloom + exposure: {:.2} ms\n  Composite: {:.2} ms\n  UI: {:.2} ms\n  Text: {:.2} ms\n\n",
+                        "GPU frame: {:.2} ms\n  Cull: {:.2} ms\n  Opaque: {:.2} ms\n  Depth resolve: {:.2} ms\n  Hi-Z: {:.2} ms\n  Water: {:.2} ms\n  TAA: {:.2} ms\n  Bloom + exposure: {:.2} ms\n  God rays ({}): {:.2} ms\n  Composite: {:.2} ms\n  UI: {:.2} ms\n  Text: {:.2} ms\n\n",
                         gpu.frame_ms,
                         gpu.cull_ms,
                         gpu.opaque_ms,
@@ -1292,6 +1276,8 @@ impl State {
                         gpu.water_ms,
                         gpu.taa_ms,
                         gpu.bloom_ms,
+                        self.god_rays.resolution().key(),
+                        gpu.god_rays_ms,
                         gpu.composite_ms,
                         gpu.ui_ms,
                         gpu.text_ms,
@@ -1747,8 +1733,13 @@ impl State {
                 *plan = Some((Instant::now(), times, 0));
             }
             let (start, times, next) = plan.as_mut().unwrap();
-            if *next < times.len() && start.elapsed().as_secs_f32() >= times[*next] {
-                *next += 1;
+            let bench_name = self.bench.as_mut().and_then(|bench| bench.take_capture());
+            let timed = *next < times.len() && start.elapsed().as_secs_f32() >= times[*next];
+            if timed || bench_name.is_some() {
+                let name = bench_name.unwrap_or_else(|| {
+                    *next += 1;
+                    format!("capture_{next}")
+                });
                 let w = output.texture.width();
                 let h = output.texture.height();
                 let padded = (w * 4 + 255) / 256 * 256;
@@ -1779,7 +1770,7 @@ impl State {
                         depth_or_array_layers: 1,
                     },
                 );
-                Some((buffer, w, h, padded, *next))
+                Some((buffer, w, h, padded, name))
             } else {
                 None
             }
@@ -1792,7 +1783,7 @@ impl State {
             profiler.request_readback(slot);
         }
         // TEMP-CAPTURE-BEGIN
-        if let Some((buffer, w, h, padded, index)) = capture {
+        if let Some((buffer, w, h, padded, name)) = capture {
             let (tx, rx) = std::sync::mpsc::channel();
             buffer
                 .slice(..)
@@ -1819,7 +1810,7 @@ impl State {
                     }
                 }
                 let dir = std::env::var("MINERUST_CAPTURE_DIR").unwrap_or_else(|_| ".".into());
-                let path = format!("{dir}/capture_{index}.png");
+                let path = format!("{dir}/{name}.png");
                 let _ = image::save_buffer(&path, &rgba, w, h, image::ColorType::Rgba8);
                 eprintln!("CAPTURED {path}");
             }

@@ -43,6 +43,8 @@ pub enum Action {
     DebugOverlay,
     ToggleShadows,
     ToggleOcclusionCulling,
+    /// Testing aid: break blocks instantly.
+    ToggleInstantBreak,
     SunBackward,
     SunForward,
     Fullscreen,
@@ -85,6 +87,7 @@ const DEFAULT_BINDINGS: &[(Action, KeyCode)] = &[
     (Action::DebugOverlay, KeyCode::KeyC),
     (Action::ToggleShadows, KeyCode::F7),
     (Action::ToggleOcclusionCulling, KeyCode::F4),
+    (Action::ToggleInstantBreak, KeyCode::F8),
     (Action::SunBackward, KeyCode::BracketLeft),
     (Action::SunForward, KeyCode::BracketRight),
     (Action::Fullscreen, KeyCode::F11),

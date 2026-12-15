@@ -11,6 +11,23 @@
 //! unloading busy. When the time is up the game prints per-section frame
 //! statistics and the worst frames broken down by section, then exits.
 //!
+//! `MINERUST_BENCH_VIEW=path` with `MINERUST_BENCH_PATH=x0,y0,z0,x1,y1,z1`
+//! is a GI stability test: the camera first stands still at the middle of
+//! the segment (captures `path_ref_a` and `path_ref_b` once converged),
+//! then runs back and forth along it at `MINERUST_BENCH_SPEED` (default 16,
+//! sprinting), facing `x1,y1,z1`. Each pass through the middle saves
+//! `path_fwd_N` / `path_back_N` from exactly the reference pose. Time is
+//! counted in frames of a virtual `MINERUST_BENCH_FPS` (default 60), so
+//! poses repeat exactly; compare the captures with
+//! `tools/gi_stability.py`.
+//!
+//! `MINERUST_BENCH_VIEW=room` builds a closed plank room with a small
+//! window facing the sun around the spawn and looks at the light shaft it
+//! casts (god-rays test scene; pair it with `MINERUST_SUN_ANGLE`, which the
+//! benchmark then holds still). `MINERUST_BENCH_VIEW=pose` with
+//! `MINERUST_BENCH_POSE=x,y,z,yaw_deg,pitch_deg` holds a fixed camera (a
+//! negative `y` stands on the terrain surface).
+//!
 //! `MINERUST_BENCH_VIEW=horizon` instead hovers high above the spawn and
 //! slowly turns a full circle looking at the horizon (open-landscape
 //! rendering cost, no streaming once loaded). `MINERUST_BENCH_SHADOWS=off`
@@ -18,6 +35,8 @@
 //! reported when the adapter supports timestamp queries.
 
 use std::time::Instant;
+
+use minerust::BlockType;
 
 use super::state::{FrameProfile, GpuFrameProfile, State};
 use crate::logger::{LogLevel, log};
@@ -30,10 +49,32 @@ const WARMUP_SECONDS: f32 = 2.0;
 /// The horizon view waits for the whole render distance to load.
 const HORIZON_WARMUP_SECONDS: f32 = 10.0;
 
+/// The room view builds the room after this many seconds (spawn loaded)
+/// and measures from `ROOM_WARMUP_SECONDS` (lighting and GI converged).
+const ROOM_BUILD_SECONDS: f32 = 4.0;
+const ROOM_WARMUP_SECONDS: f32 = 12.0;
+
+/// Seconds the path test stands still before running (loading, then
+/// GI convergence).
+const PATH_SETTLE_SECONDS: f32 = 20.0;
+
 pub struct Bench {
+    /// GI stability path: start and end feet positions.
+    path: Option<(glam::Vec3, glam::Vec3)>,
+    /// Frames since the run started (path test time base).
+    frame: u32,
+    fps: f32,
+    /// Capture the next presented frame under this name.
+    capture: Option<String>,
     duration: f32,
     speed: f32,
     horizon: bool,
+    /// Room test scene: the floor height once built.
+    room: Option<Option<i32>>,
+    /// Fixed camera: feet position, yaw and pitch (radians).
+    fixed_pose: Option<(glam::Vec3, f32, f32)>,
+    /// Time of day held during the run (`MINERUST_SUN_ANGLE`).
+    sun_angle: Option<f32>,
     shadows: Option<bool>,
     start: Option<(Instant, glam::Vec3)>,
     samples: Vec<Sample>,
@@ -97,11 +138,95 @@ impl Bench {
             .unwrap_or(20.0);
         let horizon = std::env::var("MINERUST_BENCH_VIEW").is_ok_and(|v| v == "horizon");
         let shadows = std::env::var("MINERUST_BENCH_SHADOWS").ok().map(|v| v != "off");
-        Some(Self { duration, speed, horizon, shadows, start: None, samples: Vec::new(), pose: None })
+        let path = std::env::var("MINERUST_BENCH_VIEW")
+            .is_ok_and(|v| v == "path")
+            .then(|| std::env::var("MINERUST_BENCH_PATH").ok())
+            .flatten()
+            .and_then(|text| {
+                let v: Vec<f32> = text.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                (v.len() == 6).then(|| (glam::Vec3::new(v[0], v[1], v[2]), glam::Vec3::new(v[3], v[4], v[5])))
+            });
+        let room = std::env::var("MINERUST_BENCH_VIEW").is_ok_and(|v| v == "room").then_some(None);
+        let fixed_pose = std::env::var("MINERUST_BENCH_VIEW")
+            .is_ok_and(|v| v == "pose")
+            .then(|| std::env::var("MINERUST_BENCH_POSE").ok())
+            .flatten()
+            .and_then(|text| {
+                let v: Vec<f32> = text.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                (v.len() == 5).then(|| (glam::Vec3::new(v[0], v[1], v[2]), v[3].to_radians(), v[4].to_radians()))
+            });
+        let sun_angle = std::env::var("MINERUST_SUN_ANGLE").ok().and_then(|s| s.parse().ok());
+        let speed = if path.is_some() && std::env::var("MINERUST_BENCH_SPEED").is_err() { 16.0 } else { speed };
+        let fps = std::env::var("MINERUST_BENCH_FPS").ok().and_then(|s| s.parse().ok()).unwrap_or(60.0);
+        Some(Self {
+            path,
+            frame: 0,
+            fps,
+            capture: None,
+            duration,
+            speed,
+            horizon,
+            room,
+            fixed_pose,
+            sun_angle,
+            shadows,
+            start: None,
+            samples: Vec::new(),
+            pose: None,
+        })
+    }
+
+    /// Name of a capture requested for the frame being rendered.
+    pub fn take_capture(&mut self) -> Option<String> {
+        self.capture.take()
     }
 
     fn warmup(&self) -> f32 {
-        if self.horizon { HORIZON_WARMUP_SECONDS } else { WARMUP_SECONDS }
+        if self.path.is_some() {
+            PATH_SETTLE_SECONDS
+        } else if self.horizon {
+            HORIZON_WARMUP_SECONDS
+        } else if self.room.is_some() || self.fixed_pose.is_some() {
+            ROOM_WARMUP_SECONDS
+        } else {
+            WARMUP_SECONDS
+        }
+    }
+
+    /// Feet position, yaw and capture name of path-test frame `frame`.
+    fn path_pose(&self, (a, b): (glam::Vec3, glam::Vec3), frame: u32) -> (glam::Vec3, f32, Option<String>) {
+        let dir = b - a;
+        let yaw = dir.z.atan2(dir.x);
+        let mid = 0.5;
+        let settle = (PATH_SETTLE_SECONDS * self.fps) as u32;
+        let (u, capture) = if frame < settle {
+            let name = if frame + 1 == settle - self.fps as u32 {
+                Some("path_ref_a".to_string())
+            } else if frame + 1 == settle {
+                Some("path_ref_b".to_string())
+            } else {
+                None
+            };
+            (mid, name)
+        } else {
+            // Triangle wave from the middle: forward to the end, back to the
+            // start, forward to the middle.
+            let half = ((dir.length() / self.speed) * self.fps).round().max(2.0) as u32;
+            let f = frame - settle;
+            let cycle = 2 * half;
+            let p = (f % cycle) as f32 / cycle as f32;
+            let u = if p < 0.25 { mid + p * 2.0 } else if p < 0.75 { 1.0 - (p - 0.25) * 2.0 } else { (p - 0.75) * 2.0 };
+            let n = f / cycle;
+            let name = if f % cycle == 0 && f > 0 {
+                Some(format!("path_fwd_{n}"))
+            } else if f % cycle == half {
+                Some(format!("path_back_{}", n + 1))
+            } else {
+                None
+            };
+            (u, name)
+        };
+        (a + dir * u, yaw, capture)
     }
 
     fn report(&self) -> String {
@@ -114,6 +239,10 @@ impl Bench {
         let spikes = cpu.iter().filter(|&&c| c > SPIKE_MS).count();
         let scenario = if self.horizon {
             "horizon view".to_string()
+        } else if self.room.is_some() {
+            "god-rays room".to_string()
+        } else if self.fixed_pose.is_some() {
+            "fixed pose".to_string()
         } else {
             format!("flight at {} blocks/s", self.speed)
         };
@@ -160,7 +289,7 @@ impl Bench {
             let mut frame: Vec<f32> = gpu.iter().map(|p| p.frame_ms).collect();
             frame.sort_by(f32::total_cmp);
             out += &format!(
-                "\nGPU (ms, avg)  frame {:.2} (p99 {:.2})  cull {:.2}  opaque {:.2}  depth resolve {:.2}  hi-z {:.2}  water {:.2}  taa {:.2}  bloom+exposure {:.2}  composite {:.2}  ui {:.2}  text {:.2}\n",
+                "\nGPU (ms, avg)  frame {:.2} (p99 {:.2})  cull {:.2}  opaque {:.2}  depth resolve {:.2}  hi-z {:.2}  water {:.2}  taa {:.2}  bloom+exposure {:.2}  god rays {:.2}  composite {:.2}  ui {:.2}  text {:.2}\n",
                 avg(|p| p.frame_ms),
                 percentile(&frame, 0.99),
                 avg(|p| p.cull_ms),
@@ -170,6 +299,7 @@ impl Bench {
                 avg(|p| p.water_ms),
                 avg(|p| p.taa_ms),
                 avg(|p| p.bloom_ms),
+                avg(|p| p.god_rays_ms),
                 avg(|p| p.composite_ms),
                 avg(|p| p.ui_ms),
                 avg(|p| p.text_ms),
@@ -217,6 +347,90 @@ impl State {
         }
         let (start, origin) = *bench.start.get_or_insert((Instant::now(), self.camera.position));
         let t = start.elapsed().as_secs_f32();
+        if let Some(angle) = bench.sun_angle {
+            self.sun_angle = angle;
+        }
+        if let Some((mut pos, yaw, pitch)) = bench.fixed_pose {
+            // A negative height stands on the generated terrain surface.
+            if pos.y < 0.0 {
+                let ground = self.world.read().get_terrain_height(pos.x.floor() as i32, pos.z.floor() as i32);
+                pos.y = (ground + 1) as f32;
+            }
+            self.camera.position = pos;
+            self.camera.velocity = glam::Vec3::ZERO;
+            self.camera.yaw = yaw;
+            self.camera.pitch = pitch;
+            self.mouse_captured = true;
+            self.show_debug_overlay = false;
+            bench.pose = Some(pos);
+            return;
+        }
+        if let Some(floor) = bench.room {
+            let (ox, oz) = (origin.x.floor() as i32, origin.z.floor() as i32);
+            let floor = match floor {
+                Some(floor) => floor,
+                None if t >= ROOM_BUILD_SECONDS => {
+                    let floor = self.build_god_rays_room(ox, oz);
+                    if let Some(bench) = self.bench.as_mut() {
+                        bench.room = Some(Some(floor));
+                    }
+                    floor
+                }
+                None => {
+                    let ground = self.world.read().get_terrain_height(ox, oz);
+                    ground.max(minerust::SEA_LEVEL) + 11
+                }
+            };
+            // `MINERUST_BENCH_ROOM_CAM=dx,dz,yaw_deg,pitch_deg` moves the
+            // camera within the room (feet on the floor).
+            let cam = std::env::var("MINERUST_BENCH_ROOM_CAM")
+                .ok()
+                .map(|text| text.split(',').filter_map(|s| s.trim().parse::<f32>().ok()).collect::<Vec<_>>())
+                .filter(|v| v.len() == 4)
+                .map(|v| (v[0], v[1], v[2].to_radians(), v[3].to_radians()))
+                .unwrap_or((3.6, -3.4, 1.0f32.atan2(-0.62), 0.08));
+            let pos = glam::Vec3::new(ox as f32 + cam.0, (floor + 1) as f32, oz as f32 + cam.1);
+            self.camera.position = pos;
+            self.camera.velocity = glam::Vec3::ZERO;
+            self.camera.yaw = cam.2;
+            self.camera.pitch = cam.3;
+            self.mouse_captured = true;
+            self.show_debug_overlay = false;
+            if let Some(bench) = self.bench.as_mut() {
+                bench.pose = Some(pos);
+            }
+            return;
+        }
+        if let Some(path) = bench.path {
+            // Exposure adapts to what was seen before; hold it once the
+            // references are taken so captures differ only in lighting.
+            self.post.exposure_frozen = bench.frame as f32 >= (PATH_SETTLE_SECONDS - 1.5) * bench.fps;
+            let (mut pos, yaw, capture) = bench.path_pose(path, bench.frame);
+            bench.frame += 1;
+            // Stand on the cave floor nearest the interpolated height.
+            {
+                let world = self.world.read();
+                let base = pos.y.round() as i32;
+                let walkable = |y: i32| {
+                    world.is_solid(pos.x.floor() as i32, y - 1, pos.z.floor() as i32)
+                        && !world.is_solid(pos.x.floor() as i32, y, pos.z.floor() as i32)
+                        && !world.is_solid(pos.x.floor() as i32, y + 1, pos.z.floor() as i32)
+                };
+                if let Some(y) = [base, base + 1, base - 1, base + 2, base - 2].into_iter().find(|&y| walkable(y)) {
+                    pos.y = y as f32;
+                }
+            }
+            self.camera.position = pos;
+            self.camera.velocity = glam::Vec3::ZERO;
+            self.camera.yaw = yaw;
+            self.camera.pitch = -0.08;
+            self.mouse_captured = true;
+            // Captures are compared pixel by pixel: no overlay text.
+            self.show_debug_overlay = false;
+            bench.capture = capture;
+            bench.pose = Some(pos);
+            return;
+        }
         if bench.horizon {
             // Hover high above the spawn and turn a full circle during the
             // measured part, looking slightly below the horizon.
@@ -246,6 +460,50 @@ impl State {
         bench.pose = Some(self.camera.position);
     }
 
+    /// Builds the god-rays test room around `(ox, oz)`: a closed 9×5×9 plank
+    /// room raised above the terrain, a 2×2 window in the +z wall (towards
+    /// the morning sun) and a plank block where the shaft lands. Returns
+    /// the floor height.
+    fn build_god_rays_room(&mut self, ox: i32, oz: i32) -> i32 {
+        let mut changes = Vec::new();
+        let floor = {
+            let mut world = self.world.write();
+            let mut top = minerust::SEA_LEVEL;
+            for dx in -5..=5 {
+                for dz in -5..=5 {
+                    top = top.max(world.get_terrain_height(ox + dx, oz + dz));
+                }
+            }
+            // Above the tree tops, so nothing outside shades the window.
+            let floor = top + 10;
+            for dx in -5..=5i32 {
+                for dz in -5..=5i32 {
+                    for dy in 0..=6 {
+                        let shell = dx.abs() == 5 || dz.abs() == 5 || dy == 0 || dy == 6;
+                        let window = dz == 5 && (-1..=0).contains(&dx) && (3..=4).contains(&dy);
+                        let table = dy == 1 && (-3..=-2).contains(&dx) && (-1..=0).contains(&dz);
+                        let block = if (shell && !window) || table {
+                            BlockType::Planks
+                        } else {
+                            BlockType::Air
+                        };
+                        let (x, y, z) = (ox + dx, floor + dy, oz + dz);
+                        let old = world.get_block(x, y, z);
+                        if old != block {
+                            world.set_block(x, y, z, block);
+                            changes.push((x, y, z, old, block));
+                        }
+                    }
+                }
+            }
+            floor
+        };
+        let positions: Vec<_> = changes.iter().map(|&(x, y, z, ..)| (x, y, z)).collect();
+        self.mark_block_changes_dirty(&positions, &changes);
+        self.rebuild_player_dirty_meshes_now(&positions);
+        floor
+    }
+
     /// Puts the camera back where [`Self::bench_before_frame`] placed it.
     /// Call after `update`.
     pub(super) fn bench_pin_camera(&mut self) {
@@ -266,7 +524,11 @@ impl State {
         let Some((start, _)) = bench.start else {
             return false;
         };
-        let time = start.elapsed().as_secs_f32();
+        let time = if bench.path.is_some() {
+            bench.frame as f32 / bench.fps
+        } else {
+            start.elapsed().as_secs_f32()
+        };
         if time >= bench.warmup() {
             bench.samples.push(Sample { time, wall_ms, profile, gpu });
         }

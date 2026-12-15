@@ -111,6 +111,8 @@ pub struct GpuFrameProfile {
     pub composite_ms: f32,
     pub ui_ms: f32,
     pub text_ms: f32,
+    /// Volumetric light shafts: march, temporal accumulation and denoise.
+    pub god_rays_ms: f32,
 }
 
 /// Optional periodic log of averaged GPU pass times, enabled with the
@@ -149,6 +151,7 @@ impl GpuProfileLog {
         s.taa_ms += p.taa_ms;
         s.bloom_ms += p.bloom_ms;
         s.composite_ms += p.composite_ms;
+        s.god_rays_ms += p.god_rays_ms;
         s.ui_ms += p.ui_ms;
         s.text_ms += p.text_ms;
         self.frames += 1;
@@ -159,7 +162,7 @@ impl GpuProfileLog {
         crate::logger::log(
             crate::logger::LogLevel::Info,
             &format!(
-                "GPU avg over {} frames: frame {:.3} ms, opaque {:.3}, water {:.3}, taa {:.3}, bloom+exposure {:.3}, composite {:.3}, cull {:.3}, hiz {:.3}",
+                "GPU avg over {} frames: frame {:.3} ms, opaque {:.3}, water {:.3}, taa {:.3}, bloom+exposure {:.3}, composite {:.3}, god rays {:.3}, cull {:.3}, hiz {:.3}",
                 self.frames,
                 s.frame_ms / n,
                 s.opaque_ms / n,
@@ -167,6 +170,7 @@ impl GpuProfileLog {
                 s.taa_ms / n,
                 s.bloom_ms / n,
                 s.composite_ms / n,
+                s.god_rays_ms / n,
                 s.cull_ms / n,
                 s.hiz_ms / n,
             ),
@@ -178,7 +182,7 @@ impl GpuProfileLog {
     }
 }
 
-const GPU_TIMESTAMP_COUNT: u32 = 20;
+const GPU_TIMESTAMP_COUNT: u32 = 22;
 const GPU_TIMESTAMP_READBACKS: usize = 4;
 
 struct GpuTimestampReadback {
@@ -303,6 +307,7 @@ impl GpuTimestampProfiler {
                         composite_ms: ms(10, 11) as f32,
                         ui_ms: ms(12, 13) as f32,
                         text_ms: ms(14, 15) as f32,
+                        god_rays_ms: ms(20, 21) as f32,
                     });
                 }
             }
@@ -494,18 +499,8 @@ pub struct State {
     pub ssr_hiz_mips: Vec<wgpu::TextureView>,
     /// Full-resolution dimensions of the SSR Hi-Z base level.
     pub ssr_hiz_size: [u32; 2],
-    /// Quarter-resolution ray-marched god rays read by the composite pass.
-    #[allow(dead_code)]
-    pub god_rays_texture: wgpu::Texture,
-    pub god_rays_view: wgpu::TextureView,
-    pub god_rays_size: [u32; 2],
-    pub god_rays_pipeline: wgpu::ComputePipeline,
-    pub god_rays_bind_group: wgpu::BindGroup,
-    /// Raw (jittered) march output, filtered into `god_rays_view`.
-    pub god_rays_raw_texture: wgpu::Texture,
-    pub god_rays_raw_view: wgpu::TextureView,
-    pub god_rays_denoise_pipeline: wgpu::ComputePipeline,
-    pub god_rays_denoise_bind_group: wgpu::BindGroup,
+    /// Volumetric light shafts, added by the composite pass.
+    pub god_rays: super::god_rays::GodRays,
     /// Sampler used when reading SSR textures in the water and composite passes.
     pub ssr_sampler: wgpu::Sampler,
     /// The 16-layer `Texture2DArray` holding all block textures.

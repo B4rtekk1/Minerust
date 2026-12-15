@@ -569,6 +569,7 @@ impl State {
         };
         let mut lighting_changes = Vec::new();
 
+        self.digging.instant_cooldown = (self.digging.instant_cooldown - dt).max(0.0);
         if self.input.left_mouse {
             if let Some(target_block) = snapshot.target_block {
                 if let Some(hit) = snapshot.raycast_result {
@@ -576,7 +577,20 @@ impl State {
                     let (bx, by, bz) = target;
                     let break_time = target_block.break_time();
 
-                    if break_time.is_finite() && break_time > 0.0 {
+                    if self.digging.instant_break {
+                        // Testing mode: break at once (never bedrock), then
+                        // wait a moment so a held button doesn't tunnel.
+                        if self.digging.instant_cooldown <= 0.0
+                            && !matches!(target_block, BlockType::Air | BlockType::Bedrock)
+                        {
+                            write_ops.block_break = Some((bx, by, bz));
+                            write_ops.mark_dirty.push((bx, by, bz));
+                            self.spawn_block_drop(target_block, bx, by, bz);
+                            self.digging.instant_cooldown = minerust::DiggingState::INSTANT_BREAK_INTERVAL;
+                        }
+                        self.digging.target = None;
+                        self.digging.progress = 0.0;
+                    } else if break_time.is_finite() && break_time > 0.0 {
                         if self.digging.target == Some(target) {
                             // Continue accumulating break progress on the same block.
                             self.digging.progress += dt;
@@ -605,6 +619,7 @@ impl State {
             // Left mouse released — cancel any in-progress dig.
             self.digging.target = None;
             self.digging.progress = 0.0;
+            self.digging.instant_cooldown = 0.0;
         }
 
         let mut placed_from_inventory = false;
@@ -941,7 +956,7 @@ impl State {
     /// block. Emission changes are bounded by the solver radius. Changes to
     /// light transport also affect the sky column below the edit, but only
     /// down to the next opaque block (plus the spread radius).
-    fn mark_block_changes_dirty(
+    pub(super) fn mark_block_changes_dirty(
         &mut self,
         geometry_positions: &[(i32, i32, i32)],
         changes: &[(i32, i32, i32, BlockType, BlockType)],
@@ -1069,7 +1084,7 @@ impl State {
         }
     }
 
-    fn rebuild_player_dirty_meshes_now(&mut self, dirty_blocks: &[(i32, i32, i32)]) {
+    pub(super) fn rebuild_player_dirty_meshes_now(&mut self, dirty_blocks: &[(i32, i32, i32)]) {
         if dirty_blocks.is_empty() {
             return;
         }

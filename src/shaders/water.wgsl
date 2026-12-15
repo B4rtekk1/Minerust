@@ -95,7 +95,13 @@ struct ReflectionHit {
     normal: vec3<f32>,
     /// Atlas layer showing what was hit.
     layer: u32,
+    /// Deep below its column's top (a cave): no sky or sun light there.
+    underground: bool,
 };
+
+/// A hit at least this far below its column's top is in a cave (mirrors
+/// `CAVE_DEPTH` in shadow_grid.rs).
+const CAVE_DEPTH: u32 = 8u;
 
 /// Cell word of a brick (see voxel_sdf.wgsl), or 0 where no field exists.
 fn grid_cell(brick: vec3<i32>, sdf_valid: bool, sdf_origin: vec2<i32>) -> u32 {
@@ -137,11 +143,24 @@ fn grid_sdf_box_exit(origin: vec3<f32>, inv_dir: vec3<f32>, positive: vec3<bool>
 }
 
 /// What a ray sees when it hits cell `hit_y` of a column: the top texture
-/// near the column's top, the wall texture further down.
+/// near the column's top, the wall texture further down and the cave
+/// ceiling texture deep underground (see `column_bits` in shadow_grid.rs).
 fn grid_hit_layer(slot_base: u32, column_id: u32, hit_y: u32) -> u32 {
     let word = shadow_bits[slot_base + GRID_BIT_WORDS + column_id];
-    let near_top = hit_y + 2u >= (word & 0xffffu);
-    return select((word >> 24u) & 0xffu, (word >> 16u) & 0xffu, near_top);
+    let height = word & 0x1ffu;
+    if hit_y + 2u >= height {
+        return (word >> 16u) & 0xffu;
+    }
+    if hit_y + CAVE_DEPTH >= height {
+        return (word >> 24u) & 0xffu;
+    }
+    return (word >> 9u) & 0x7fu;
+}
+
+/// `true` when cell `hit_y` of a column lies in a cave below its top.
+fn grid_hit_underground(slot_base: u32, column_id: u32, hit_y: u32) -> bool {
+    let height = shadow_bits[slot_base + GRID_BIT_WORDS + column_id] & 0x1ffu;
+    return hit_y + CAVE_DEPTH < height;
 }
 
 /// Traces a climbing ray through the voxel grid to its first hit: the same
@@ -152,6 +171,7 @@ fn trace_reflection_near(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> Refle
     var result: ReflectionHit;
     result.found = false;
     result.t = 0.0;
+    result.underground = false;
     // `params.w`: the grid is being streamed for reflections.
     if shadow_grid.params.w < 0.5 || dir.y <= 0.0 {
         return result;
@@ -215,7 +235,9 @@ fn trace_reflection_near(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> Refle
             result.found = true;
             result.t = t;
             result.normal = entry_normal;
-            result.layer = grid_hit_layer(slot_base, u32(local.y * 16 + local.x), u32(max(floor(entry_point.y), 0.0)));
+            let hit_y = u32(max(floor(entry_point.y), 0.0));
+            result.layer = grid_hit_layer(slot_base, u32(local.y * 16 + local.x), hit_y);
+            result.underground = grid_hit_underground(slot_base, u32(local.y * 16 + local.x), hit_y);
             return result;
         }
 
@@ -259,6 +281,7 @@ fn trace_reflection_near(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> Refle
                             result.normal = vec3<f32>(0.0, -1.0, 0.0);
                         }
                         result.layer = grid_hit_layer(slot_base, column_id, hit_y);
+                        result.underground = grid_hit_underground(slot_base, column_id, hit_y);
                         return result;
                     }
                 }
@@ -323,6 +346,7 @@ fn trace_reflection_far(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> Reflec
     result.t = max_t;
     result.normal = vec3<f32>(0.0, -1.0, 0.0);
     result.layer = 0u;
+    result.underground = false;
     if far_grid.params.y < 0.5 {
         return result;
     }
@@ -428,51 +452,168 @@ fn trace_reflection(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> Reflection
     return far;
 }
 
-/// Colour of a reflected hit: the lit scene when the point is visible on
-/// screen, otherwise the average colour of its texture with simple lighting.
-fn reflection_hit_color(hit: ReflectionHit, origin: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, day: f32) -> vec3<f32> {
-    let pos = origin + dir * hit.t;
+// ── Shading of reflected hits ─────────────────────────────────────────────── //
+// Every hit is shaded from its own texture and light (a ray traced
+// reflection, as `hit_radiance` in terrain.wgsl), so reflections do not end
+// at the screen edge. Where the hit is also visible on screen the lit scene
+// is blended in (it has the GI, block light and detail a trace lacks),
+// fading out towards the screen edges and wherever the screen shows
+// something else in front of the hit.
+
+const EMISSIVE_LAYER_OFFSET: u32 = 112u;
+const TANGENT_U = array<vec3<f32>, 6>(
+    vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 0.0, -1.0), vec3<f32>(0.0, 0.0, -1.0),
+    vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(-1.0, 0.0, 0.0), vec3<f32>(1.0, 0.0, 0.0),
+);
+const TANGENT_V = array<vec3<f32>, 6>(
+    vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0),
+    vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 1.0, 0.0),
+);
+/// Screen-space share fades out over this fraction of the screen at its edges.
+const SCREEN_EDGE_FADE: f32 = 0.12;
+/// Sun shadow ray length from a reflected hit.
+const HIT_SHADOW_DISTANCE: f32 = 64.0;
+
+fn hit_face_index(normal: vec3<f32>) -> u32 {
+    if normal.x < -0.5 { return 0u; }
+    if normal.x > 0.5 { return 1u; }
+    if normal.y < -0.5 { return 2u; }
+    if normal.y > 0.5 { return 3u; }
+    if normal.z < -0.5 { return 4u; }
+    return 5u;
+}
+
+/// Face UV of a hit with the terrain's per-block tile rotation (mirrors
+/// `hit_texture_uv` in terrain.wgsl).
+fn hit_texture_uv(pos: vec3<f32>, normal: vec3<f32>, layer: u32) -> vec2<f32> {
+    let face = hit_face_index(normal);
+    var uv = fract(vec2<f32>(dot(pos, TANGENT_U[face]), dot(pos, TANGENT_V[face])));
+    if layer > 2u { return uv; }
+    let cell = vec3<i32>(floor(pos - normal * 0.01));
+    var hash = (bitcast<u32>(cell.x) * 0x8da6b343u)
+        ^ (bitcast<u32>(cell.y) * 0xd8163841u)
+        ^ (bitcast<u32>(cell.z) * 0xcb1ab31fu)
+        ^ (layer * 0x9e3779b9u);
+    hash ^= hash >> 16u;
+    hash *= 0x7feb352du;
+    hash ^= hash >> 15u;
+    hash *= 0x846ca68bu;
+    hash ^= hash >> 16u;
+    switch hash & 3u {
+        case 1u: { uv = vec2<f32>(uv.y, 1.0 - uv.x); }
+        case 2u: { uv = vec2<f32>(1.0 - uv.x, 1.0 - uv.y); }
+        case 3u: { uv = vec2<f32>(1.0 - uv.y, uv.x); }
+        default: {}
+    }
+    return uv;
+}
+
+/// Sky and ground ambient of a surface (mirrors `fast_global_illumination`
+/// in terrain.wgsl).
+fn hit_ambient(normal: vec3<f32>, sun_dir: vec3<f32>, day_factor: f32, twilight_factor: f32, sky_exposure: f32) -> vec3<f32> {
+    let face_sky_visibility = clamp(normal.y * 0.5 + 0.5, 0.0, 1.0);
+    let cave_ambient = mix(0.06, 1.0, sky_exposure);
+    let ground_visibility = clamp(0.5 - normal.y * 0.5, 0.0, 1.0);
+    let side_visibility = 1.0 - abs(normal.y);
+    let sky_color = mix(
+        mix(vec3<f32>(0.030, 0.030, 0.034), vec3<f32>(0.50, 0.62, 0.78), day_factor),
+        vec3<f32>(0.96, 0.48, 0.24),
+        twilight_factor * 0.45,
+    );
+    let ground_color = mix(vec3<f32>(0.020, 0.018, 0.020), vec3<f32>(0.26, 0.24, 0.19), day_factor)
+        + vec3<f32>(0.08, 0.13, 0.06) * day_factor;
+    let sky_energy = mix(0.035, 0.27, day_factor) + twilight_factor * 0.08;
+    let ground_energy = mix(0.010, 0.070, day_factor) + twilight_factor * 0.020;
+    let sky_light = sky_color * sky_energy * (0.35 + 0.65 * face_sky_visibility) * cave_ambient;
+    let ground_light = ground_color * ground_energy * (ground_visibility + side_visibility * 0.35)
+        * mix(0.35, 1.0, sky_exposure);
+    let bounce_dir = normalize(vec3<f32>(-sun_dir.x, 0.32, -sun_dir.z));
+    let wrap_bounce = pow(clamp(dot(normal, bounce_dir) * 0.5 + 0.5, 0.0, 1.0), 2.0);
+    let sun_bounce = vec3<f32>(1.0, 0.78, 0.48) * wrap_bounce * side_visibility * day_factor
+        * sky_exposure * 0.045;
+    let ambient = sky_light + ground_light + sun_bounce;
+    let ambient_luma = dot(ambient, vec3<f32>(0.299, 0.587, 0.114));
+    let night_neutralize = (1.0 - day_factor) * (1.0 - twilight_factor) * 0.72;
+    return mix(ambient, vec3<f32>(ambient_luma), vec3<f32>(night_neutralize));
+}
+
+/// A reflected hit lit from its own texture: sun with a shadow ray through
+/// the voxel grid, sky/ground ambient (dark in caves) and emission.
+fn traced_hit_color(hit: ReflectionHit, pos: vec3<f32>, path_length: f32, sun_dir: vec3<f32>) -> vec3<f32> {
+    let day_factor = clamp(sun_dir.y, 0.0, 1.0);
+    let twilight = smoothstep(-0.1, 0.15, sun_dir.y) * smoothstep(0.4, 0.0, sun_dir.y);
+    let uv = hit_texture_uv(pos, hit.normal, hit.layer);
+    let tile_size = f32(textureDimensions(texture_atlas, 0).x);
+    // Mip from the whole path (camera → water → hit), as a mirror image
+    // that far away covers few pixels.
+    let lod = clamp(log2(max(path_length * tile_size * 2.0 / max(uniforms.screen_size.y, 1.0), 1.0)), 0.0, log2(tile_size));
+    let albedo = textureSampleLevel(texture_atlas, texture_sampler, uv, i32(hit.layer), lod).rgb;
+    var sun = 0.0;
+    let n_dot_l = dot(hit.normal, sun_dir);
+    if n_dot_l > 0.0 && day_factor > 0.0 && !hit.underground {
+        let shadow = trace_reflection_near(pos + hit.normal * 0.02, sun_dir, HIT_SHADOW_DISTANCE);
+        sun = select(n_dot_l, 0.0, shadow.found);
+    }
+    let sky_exposure = select(0.75, 0.0, hit.underground);
+    let ambient = hit_ambient(hit.normal, sun_dir, day_factor, twilight, sky_exposure);
+    let sun_color = mix(vec3<f32>(1.0, 0.78, 0.52), vec3<f32>(1.0, 0.96, 0.86), day_factor);
+    let lit = sun_color * (sun * 0.62 * day_factor) + ambient;
+    let emission = textureSampleLevel(texture_atlas, texture_sampler, uv,
+        i32(hit.layer + EMISSIVE_LAYER_OFFSET), lod);
+    return albedo * lit + emission.rgb * emission.a * 2.2;
+}
+
+/// Share of the on-screen scene usable for a hit at `pos` (0 when it is off
+/// screen, hidden behind something else or at the screen edge), and its
+/// screen position.
+fn screen_hit_weight(pos: vec3<f32>) -> vec3<f32> {
     let clip = uniforms.view_proj * vec4<f32>(pos, 1.0);
-    if clip.w > 0.1 {
-        let ndc = clip.xyz / clip.w;
-        let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-        if all(uv > vec2<f32>(0.002)) && all(uv < vec2<f32>(0.998)) {
-            let pixel = vec2<i32>(uv * uniforms.screen_size);
-            let scene_depth = textureLoad(ssr_hiz, pixel, 0).r;
-            let scene_h = uniforms.inv_view_proj * vec4<f32>(ndc.xy, scene_depth, 1.0);
-            let scene_world = scene_h.xyz / scene_h.w;
-            let hit_distance = length(pos - uniforms.camera_pos);
-            let scene_distance = length(scene_world - uniforms.camera_pos);
-            if abs(scene_distance - hit_distance) < 1.0 + hit_distance * 0.03 {
-                // Reject isolated reflected features (thin strips and points
-                // only a few pixels wide) to keep water reflections stable.
-                var support = 0;
-                let size = vec2<i32>(uniforms.screen_size);
-                for (var y = -1; y <= 1; y++) {
-                    for (var x = -1; x <= 1; x++) {
-                        let neighbor = clamp(pixel + vec2<i32>(x, y), vec2<i32>(0), size - vec2<i32>(1));
-                        let neighbor_depth = textureLoad(ssr_hiz, neighbor, 0).r;
-                        let offset = vec2<f32>(f32(x), f32(-y));
-                        let neighbor_h = uniforms.inv_view_proj * vec4<f32>(ndc.xy + offset * (2.0 / uniforms.screen_size), neighbor_depth, 1.0);
-                        let neighbor_world = neighbor_h.xyz / neighbor_h.w;
-                        let neighbor_distance = length(neighbor_world - uniforms.camera_pos);
-                        if neighbor_depth < 0.9999 && abs(neighbor_distance - hit_distance) < 1.0 + hit_distance * 0.03 {
-                            support += 1;
-                        }
-                    }
-                }
-                if support >= 5 {
-                return textureSampleLevel(scene_color, scene_sampler, uv, 0.0).rgb;
-                }
+    if clip.w <= 0.1 {
+        return vec3<f32>(0.0);
+    }
+    let ndc = clip.xyz / clip.w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    let edge_weight = smoothstep(0.0, SCREEN_EDGE_FADE, edge);
+    if edge_weight <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let size = vec2<i32>(uniforms.screen_size);
+    let pixel = clamp(vec2<i32>(uv * uniforms.screen_size), vec2<i32>(0), size - vec2<i32>(1));
+    let hit_distance = length(pos - uniforms.camera_pos);
+    let tolerance = 1.0 + hit_distance * 0.03;
+    // Share of a 3×3 neighbourhood that shows the hit's surface: isolated
+    // matches (thin strips, points) fade out instead of flickering.
+    var support = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let neighbor = clamp(pixel + vec2<i32>(x, y), vec2<i32>(0), size - vec2<i32>(1));
+            let neighbor_depth = textureLoad(ssr_hiz, neighbor, 0).r;
+            let offset = vec2<f32>(f32(x), f32(-y));
+            let neighbor_h = uniforms.inv_view_proj * vec4<f32>(ndc.xy + offset * (2.0 / uniforms.screen_size), neighbor_depth, 1.0);
+            let neighbor_distance = length(neighbor_h.xyz / neighbor_h.w - uniforms.camera_pos);
+            if neighbor_depth < 0.9999 && abs(neighbor_distance - hit_distance) < tolerance {
+                support += 1.0;
             }
         }
     }
-    // Hidden from the camera: the texture's average colour (its smallest
-    // mip level) lit by sky and sun.
-    let albedo = textureSampleLevel(texture_atlas, texture_sampler, vec2<f32>(0.5), i32(hit.layer), 16.0).rgb;
-    let sky = mix(0.08, 0.42, day) * (0.6 + 0.4 * max(hit.normal.y, 0.0));
-    let sun = max(dot(hit.normal, sun_dir), 0.0) * 0.75 * day;
-    return albedo * (sky + sun);
+    return vec3<f32>(edge_weight * smoothstep(4.0, 8.0, support), uv);
+}
+
+/// Colour of a reflected hit: the traced shading, with the lit scene blended
+/// in where the hit is visible on screen.
+fn reflection_hit_color(hit: ReflectionHit, origin: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>) -> vec3<f32> {
+    let pos = origin + dir * hit.t;
+    let screen = screen_hit_weight(pos);
+    var screen_color = vec3<f32>(0.0);
+    if screen.x > 0.0 {
+        screen_color = textureSampleLevel(scene_color, scene_sampler, screen.yz, 0.0).rgb;
+        if screen.x >= 0.999 {
+            return screen_color;
+        }
+    }
+    let path_length = length(origin - uniforms.camera_pos) + hit.t;
+    return mix(traced_hit_color(hit, pos, path_length, sun_dir), screen_color, screen.x);
 }
 
 struct PackedQuad { origin_and_face: u32, size_material_ao: u32, light: u32, light_rgb: u32, }
@@ -690,7 +831,7 @@ fn realistic_water(in: VertexOutput) -> vec4<f32> {
         if hit.found {
             let fade = (1.0 - smoothstep(reflection_ray_length * 0.8, reflection_ray_length, hit.t))
                 * (1.0 - smoothstep(uniforms.reflection_distance * 0.8, uniforms.reflection_distance, dist));
-            ssr = vec4<f32>(reflection_hit_color(hit, origin, refl_dir, sun_dir, day), fade);
+            ssr = vec4<f32>(reflection_hit_color(hit, origin, refl_dir, sun_dir), fade);
         }
     }
     let ssr_luma = dot(ssr.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));

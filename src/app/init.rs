@@ -303,6 +303,9 @@ impl State {
         // before the world and chunk loader are created below.
         let settings = super::settings::Settings::load();
         let mut graphics = settings.graphics;
+        if let Some(resolution) = super::graphics::GodRaysResolution::from_env() {
+            graphics.god_rays = resolution;
+        }
         if let Some(aa) = super::graphics::AntiAliasing::from_env() {
             graphics.anti_aliasing = aa;
         }
@@ -1447,104 +1450,17 @@ impl State {
             });
 
         // ------------------------------------------------------------------ //
-        // God rays: quarter-resolution volumetric light ray march
+        // God rays: volumetric light shafts (march, temporal, denoise)
         // ------------------------------------------------------------------ //
-        let god_rays_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("God Rays Shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                minerust::render::shadow_grid::god_rays_source().into(),
-            ),
-        });
-        let storage_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: true },
-                has_dynamic_offset: false,
-                min_binding_size: None,
+        let god_rays = super::god_rays::GodRays::new(
+            &device,
+            &super::god_rays::GodRaysInputs {
+                uniform_buffer: &uniform_buffer,
+                depth_view: &ssr_hiz_view,
+                shadow_grid: &shadow_grid,
             },
-            count: None,
-        };
-        let god_rays_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("God Rays Bind Group Layout"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    storage_entry(2),
-                    storage_entry(3),
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 4,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::StorageTexture {
-                            access: wgpu::StorageTextureAccess::WriteOnly,
-                            format: wgpu::TextureFormat::Rgba16Float,
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                        },
-                        count: None,
-                    },
-                ],
-            });
-        let god_rays_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("God Rays Pipeline Layout"),
-                bind_group_layouts: &[Some(&god_rays_bind_group_layout)],
-                immediate_size: 0,
-            });
-        let god_rays_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("God Rays Pipeline"),
-            layout: Some(&god_rays_pipeline_layout),
-            cache: None,
-            module: &god_rays_shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-        });
-        // The march writes the raw (jittered) result; `denoise` filters it
-        // into `god_rays_view`, which the composite pass upsamples.
-        let god_rays_denoise_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("God Rays Denoise Pipeline"),
-                layout: None,
-                cache: None,
-                module: &god_rays_shader,
-                entry_point: Some("denoise"),
-                compilation_options: Default::default(),
-            });
-        let (god_rays_texture, god_rays_view, god_rays_size) =
-            super::resize::create_god_rays_target(&device, &config);
-        let (god_rays_raw_texture, god_rays_raw_view, _) =
-            super::resize::create_god_rays_target(&device, &config);
-        let god_rays_bind_group = super::resize::create_god_rays_bind_group(
-            &device,
-            &god_rays_bind_group_layout,
-            &uniform_buffer,
-            &ssr_hiz_view,
-            &shadow_grid,
-            &god_rays_raw_view,
-        );
-        let god_rays_denoise_bind_group = super::resize::create_god_rays_denoise_bind_group(
-            &device,
-            &god_rays_denoise_pipeline,
-            &god_rays_raw_view,
-            &god_rays_view,
+            [config.width, config.height],
+            graphics.god_rays,
         );
 
         // ------------------------------------------------------------------ //
@@ -1675,7 +1591,7 @@ impl State {
         );
         let composite_inputs = super::resize::CompositeInputs {
             uniform_buffer: &uniform_buffer,
-            god_rays: &god_rays_view,
+            god_rays: god_rays.output_view(),
             resolved_depth: &ssr_hiz_view,
             post: &post,
         };
@@ -2021,7 +1937,12 @@ impl State {
             keybinds,
             shadow_grid,
             bench: super::bench::Bench::from_env(),
-            sun_angle: minerust::SUN_START_ANGLE,
+            // `MINERUST_SUN_ANGLE` (radians, 0 = sunrise) pins the start time
+            // of day for screenshots and benchmarks.
+            sun_angle: std::env::var("MINERUST_SUN_ANGLE")
+                .ok()
+                .and_then(|angle| angle.parse().ok())
+                .unwrap_or(minerust::SUN_START_ANGLE),
             sun_scrub: 0.0,
             is_underwater: 0.0,
             fluid_tick_accum: 0.0,
@@ -2092,15 +2013,7 @@ impl State {
             hiz_valid: false,
             depth_resolve_pipeline,
             depth_resolve_bind_group,
-            god_rays_texture,
-            god_rays_raw_texture,
-            god_rays_raw_view,
-            god_rays_denoise_pipeline,
-            god_rays_denoise_bind_group,
-            god_rays_view,
-            god_rays_size,
-            god_rays_pipeline,
-            god_rays_bind_group,
+            god_rays,
             supports_indirect_count,
             inventory_ui: Default::default(),
             hotbar_vertex_buffer: None,

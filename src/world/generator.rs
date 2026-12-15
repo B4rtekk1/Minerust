@@ -27,6 +27,9 @@
 //!    anchored on a global jittered grid and evaluated for every anchor within
 //!    reach of the chunk, so trees that straddle a chunk border are generated
 //!    identically from both sides instead of being cut off.
+//! 7. **Structures** ([`GeneratorVersion::Realms`] only): deep cities and
+//!    grand caverns, abandoned mineshafts with surface headframes, crystal
+//!    grottos, villages and landmarks — see [`crate::world::structures`].
 
 use fastnoise_lite::{FastNoiseLite, FractalType, NoiseType};
 
@@ -85,6 +88,12 @@ pub enum GeneratorVersion {
     /// Configurable modular pipeline driven by a
     /// [`GenerationConfig`](crate::world::generation::GenerationConfig).
     Atlas = 4,
+    /// Atlas terrain plus a hand-crafted adventure layer: abandoned
+    /// mineshafts with surface headframes, deep cities in vaulted caverns,
+    /// glowing grand caverns, crystal caves, villages, ruined watchtowers,
+    /// pyramids, jungle temples, stone circles, witch huts, lighthouses,
+    /// fossils and cenotes (see [`crate::world::structures`]).
+    Realms = 5,
 }
 
 impl GeneratorVersion {
@@ -94,8 +103,20 @@ impl GeneratorVersion {
             2 => Some(Self::Current),
             3 => Some(Self::Vista),
             4 => Some(Self::Atlas),
+            5 => Some(Self::Realms),
             _ => None,
         }
+    }
+
+    /// Uses the configurable [`TerrainPipeline`] for terrain shape, and
+    /// stores the preset in the save header.
+    pub const fn uses_atlas(self) -> bool {
+        matches!(self, Self::Atlas | Self::Realms)
+    }
+
+    /// Generates structures, mineshafts, deep cities and crystal caves.
+    pub const fn has_structures(self) -> bool {
+        matches!(self, Self::Realms)
     }
 }
 
@@ -141,11 +162,11 @@ const CONTINENT_CURVE: [(f32, f32); 11] = [
 
 /// A fully classified column: shape, slope and biome.
 #[derive(Clone, Copy, Debug)]
-struct Column {
-    sample: ColumnSample,
-    surface: i32,
-    slope: i32,
-    biome: Biome,
+pub(crate) struct Column {
+    pub(crate) sample: ColumnSample,
+    pub(crate) surface: i32,
+    pub(crate) slope: i32,
+    pub(crate) biome: Biome,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -247,8 +268,10 @@ pub struct ChunkGenerator {
     /// Preset parameters used by the modular pipeline. Legacy/Current/Vista
     /// ignore this, but it is still preserved so a save can round-trip.
     pub generation: GenerationConfig,
-    /// Advanced pipeline, built only for [`GeneratorVersion::Atlas`].
+    /// Advanced pipeline, built only for [`GeneratorVersion::uses_atlas`].
     atlas: Option<TerrainPipeline>,
+    /// Structure layouts already planned by this generator (per grid cell).
+    pub(crate) structure_cache: crate::world::structures::PlanCache,
 }
 
 impl Clone for ChunkGenerator {
@@ -264,10 +287,10 @@ impl ChunkGenerator {
 
     /// Builds a generator from an explicit preset configuration.
     ///
-    /// The resulting world uses [`GeneratorVersion::Atlas`] so that saving and
-    /// loading restores the same pipeline.
+    /// The resulting world uses [`GeneratorVersion::Realms`] (Atlas terrain
+    /// plus structures) so that saving and loading restores the same pipeline.
     pub fn with_config(seed: u32, config: GenerationConfig) -> Self {
-        Self::build(seed, GeneratorVersion::Atlas, config)
+        Self::build(seed, GeneratorVersion::Realms, config)
     }
 
     /// Builds a generator for a preset and quality level.
@@ -294,7 +317,7 @@ impl ChunkGenerator {
 
     fn build(seed: u32, version: GeneratorVersion, generation: GenerationConfig) -> Self {
         let s = |i: u32| seed.wrapping_mul(0x9e37_79b9).wrapping_add(i.wrapping_mul(0x85eb_ca6b));
-        let atlas = (version == GeneratorVersion::Atlas)
+        let atlas = version.uses_atlas()
             .then(|| TerrainPipeline::new(seed, generation));
         ChunkGenerator {
             warp_x: fbm(s(1), 0.0026, 3),
@@ -331,6 +354,7 @@ impl ChunkGenerator {
             version,
             generation,
             atlas,
+            structure_cache: Default::default(),
         }
     }
 
@@ -406,7 +430,7 @@ impl ChunkGenerator {
         (add, volcanic, crater)
     }
 
-    fn sample_column(&self, x: i32, z: i32) -> ColumnSample {
+    pub(crate) fn sample_column(&self, x: i32, z: i32) -> ColumnSample {
         if let Some(atlas) = &self.atlas {
             return atlas.sample(x, z);
         }
@@ -441,7 +465,7 @@ impl ChunkGenerator {
                     * (ridge.powf(1.05) * 0.75 + broad_peaks * 0.17 + peak_jitter * 0.08)
                     * 104.0
             }
-            GeneratorVersion::Vista | GeneratorVersion::Atlas => {
+            GeneratorVersion::Vista | GeneratorVersion::Atlas | GeneratorVersion::Realms => {
                 // Sharper crests, a little more relief and high-frequency
                 // crags concentrated on the ridge lines: snowy alpine peaks
                 // above rocky, forested lower slopes.
@@ -495,7 +519,7 @@ impl ChunkGenerator {
                 self.plateaus.get_noise_2d(fx * 4.3 + 1300.0, fz * 4.3 - 700.0),
             );
             height += match self.version {
-                GeneratorVersion::Vista | GeneratorVersion::Atlas => {
+                GeneratorVersion::Vista | GeneratorVersion::Atlas | GeneratorVersion::Realms => {
                     badlands * (mesa * 44.0 + butte * 22.0)
                 }
                 _ => badlands * mesa * 26.0,
@@ -510,7 +534,7 @@ impl ChunkGenerator {
             * smoothstep(sea + 6.0, sea + 16.0, height);
         if terrace > 0.0 {
             let (step, edge) = match self.version {
-                GeneratorVersion::Vista | GeneratorVersion::Atlas => (6.0, (0.58, 0.9)),
+                GeneratorVersion::Vista | GeneratorVersion::Atlas | GeneratorVersion::Realms => (6.0, (0.58, 0.9)),
                 _ => (7.0, (0.55, 0.85)),
             };
             let level = (height / step).floor();
@@ -577,7 +601,7 @@ impl ChunkGenerator {
         let on_land = smoothstep(-0.05, 0.08, continental);
         let river_elevation_fade = match self.version {
             GeneratorVersion::Legacy => 1.0,
-            GeneratorVersion::Current | GeneratorVersion::Vista | GeneratorVersion::Atlas => {
+            GeneratorVersion::Current | GeneratorVersion::Vista | GeneratorVersion::Atlas | GeneratorVersion::Realms => {
                 let high_elevation = smoothstep(sea + 26.0, sea + 72.0, height);
                 let mountain_factor = smoothstep(0.12, 0.45, mountain);
                 1.0 - high_elevation * mountain_factor
@@ -666,7 +690,7 @@ impl ChunkGenerator {
     }
 
     fn snow_line(&self, temperature: f32, x: i32, z: i32) -> f32 {
-        if self.version == GeneratorVersion::Atlas {
+        if self.version.uses_atlas() {
             let base = self.generation.snow_line;
             return base
                 + temperature * 26.0
@@ -735,7 +759,7 @@ impl ChunkGenerator {
             Biome::Swamp
         } else if s.badlands > 0.35
             && (t > 0.3
-                || (matches!(self.version, GeneratorVersion::Vista | GeneratorVersion::Atlas)
+                || (matches!(self.version, GeneratorVersion::Vista | GeneratorVersion::Atlas | GeneratorVersion::Realms)
                     && s.badlands > 0.55))
         {
             // Vista keeps the raised mesa tops bare terracotta even though
@@ -774,7 +798,7 @@ impl ChunkGenerator {
     }
 
     /// Samples one column plus its four neighbours to classify it.
-    fn column(&self, x: i32, z: i32) -> Column {
+    pub(crate) fn column(&self, x: i32, z: i32) -> Column {
         let sample = self.sample_column(x, z);
         let surface = sample.surface();
         let slope = [(1, 0), (-1, 0), (0, 1), (0, -1)]
@@ -803,6 +827,16 @@ impl ChunkGenerator {
 
     pub fn is_cave_entrance_pub(&self, x: i32, z: i32, surface_height: i32) -> bool {
         self.is_cave_entrance(x, z, surface_height)
+    }
+
+    /// Structures (villages, mines, deep cities, ...) anchored within
+    /// `radius` blocks of `(x, z)`, as `(name, [x, y, z])`. Empty for
+    /// generator versions without structures.
+    pub fn locate_structures(&self, x: i32, z: i32, radius: i32) -> Vec<(&'static str, [i32; 3])> {
+        if !self.version.has_structures() {
+            return Vec::new();
+        }
+        crate::world::structures::locate(self, x, z, radius)
     }
 
     pub fn position_hash_pub(&self, x: i32, z: i32) -> u32 {
@@ -1052,8 +1086,17 @@ impl ChunkGenerator {
         // Pass 5: cave biomes decorate floors and ceilings.
         self.decorate_caves(&mut chunk, base_x, base_z, &columns);
 
-        // Pass 6: features from every anchor whose reach overlaps the chunk.
-        self.place_features(&mut chunk, base_x, base_z, &columns);
+        // Pass 6: structures — deep cities, grand caverns and mineshafts
+        // underground, then villages, ruins and other landmarks on top.
+        let footprints = if self.version.has_structures() {
+            let surfaces: Vec<i32> = columns.iter().map(|c| c.surface).collect();
+            crate::world::structures::generate(self, &mut chunk, base_x, base_z, &surfaces)
+        } else {
+            Vec::new()
+        };
+
+        // Pass 7: features from every anchor whose reach overlaps the chunk.
+        self.place_features(&mut chunk, base_x, base_z, &columns, &footprints);
 
         chunk.rebuild_metadata();
         chunk
@@ -1585,6 +1628,11 @@ impl ChunkGenerator {
                 let lush = biome_n + col.sample.humidity * 0.45 > 0.3;
                 let dripstone = !lush && biome_n - col.sample.humidity * 0.3 < -0.22;
                 let volcanic = self.cave_biome.get_noise_2d(fx * 1.7 + 5000.0, fz * 1.7) > 0.2;
+                // Realms: deep crystal grottos lined with amethyst, calcite
+                // and glowing crystal spikes.
+                let crystal = self.version.has_structures()
+                    && !lush
+                    && self.cave_biome.get_noise_2d(fx * 1.3 - 9000.0, fz * 1.3 + 4000.0) > 0.38;
                 let top = col.surface - 3;
                 for y in 2..top {
                     if chunk.get_block(lx, y, lz) != BlockType::Air {
@@ -1596,6 +1644,10 @@ impl ChunkGenerator {
                     let glow_h = self.hash3(wx, y, wz, 0x1a17);
                     let floor = below.is_stone_like() || matches!(below, BlockType::Gravel | BlockType::Dirt);
                     let ceiling = above.is_stone_like();
+                    if crystal && y < 46 && (floor || ceiling) {
+                        self.decorate_crystal(chunk, lx, y, lz, h, glow_h, floor, ceiling);
+                        continue;
+                    }
                     if floor {
                         if lush {
                             let moss = if h % 6 == 0 { BlockType::MossyStone } else { BlockType::Moss };
@@ -1670,9 +1722,61 @@ impl ChunkGenerator {
         }
     }
 
+    /// One open cave cell of a crystal grotto: amethyst and calcite crusts,
+    /// with crystal spikes growing from the floor and ceiling.
+    #[allow(clippy::too_many_arguments)]
+    fn decorate_crystal(
+        &self,
+        chunk: &mut Chunk,
+        lx: i32,
+        y: i32,
+        lz: i32,
+        h: u32,
+        glow_h: u32,
+        floor: bool,
+        ceiling: bool,
+    ) {
+        if floor {
+            let crust = match h % 5 {
+                0 => BlockType::Calcite,
+                _ => BlockType::Amethyst,
+            };
+            chunk.set_block_raw(lx, y - 1, lz, crust);
+            if (h >> 8) % 9 == 0 {
+                let length = 1 + ((h >> 16) % 4) as i32;
+                grow(chunk, lx, y, lz, 1, length, BlockType::Amethyst);
+                let tip = y + length - 1;
+                if glow_h % 2 == 0 && chunk.get_block(lx, tip, lz) == BlockType::Amethyst {
+                    chunk.set_block_raw(lx, tip, lz, BlockType::GlowCrystal);
+                }
+            } else if glow_h % 19 == 0 {
+                chunk.set_block_raw(lx, y - 1, lz, BlockType::GlowCrystal);
+            }
+        }
+        if ceiling {
+            let crust = if h % 3 == 0 { BlockType::Calcite } else { BlockType::Amethyst };
+            chunk.set_block_raw(lx, y + 1, lz, crust);
+            if (h >> 4) % 8 == 0 {
+                let length = 1 + ((h >> 12) % 5) as i32;
+                grow(chunk, lx, y, lz, -1, length, BlockType::Amethyst);
+                let tip = y - length + 1;
+                if glow_h % 3 != 0 && chunk.get_block(lx, tip, lz) == BlockType::Amethyst {
+                    chunk.set_block_raw(lx, tip, lz, BlockType::GlowCrystal);
+                }
+            }
+        }
+    }
+
     // ── Features ───────────────────────────────────────────────────────── //
 
-    fn place_features(&self, chunk: &mut Chunk, base_x: i32, base_z: i32, columns: &[Column]) {
+    fn place_features(
+        &self,
+        chunk: &mut Chunk,
+        base_x: i32,
+        base_z: i32,
+        columns: &[Column],
+        footprints: &[crate::world::structures::Rect],
+    ) {
         let min_cell_x = (base_x - FEATURE_REACH).div_euclid(FEATURE_CELL);
         let max_cell_x = (base_x + CHUNK_SIZE - 1 + FEATURE_REACH).div_euclid(FEATURE_CELL);
         let min_cell_z = (base_z - FEATURE_REACH).div_euclid(FEATURE_CELL);
@@ -1705,6 +1809,10 @@ impl ChunkGenerator {
                 } else {
                     self.column(x, z)
                 };
+                // Keep trees and boulders out of villages and ruins.
+                if footprints.iter().any(|r| r.contains(x, z)) {
+                    continue;
+                }
                 if let Some(feature) = self.choose_feature(x, z, &col) {
                     self.place_feature(&mut writer, feature, x, col.surface + 1, z, &col);
                 }
@@ -2258,7 +2366,7 @@ impl ChunkGenerator {
     /// Hashes coordinates for deterministic world-generation streams.
     /// Stream values distinguish generation decisions; they are not
     /// cryptographic salts. Keep the mixing stable to preserve existing worlds.
-    fn hash2(&self, x: i32, z: i32, stream: u32) -> u32 {
+    pub(crate) fn hash2(&self, x: i32, z: i32, stream: u32) -> u32 {
         let mut h = self.seed ^ stream.wrapping_mul(0x27d4_eb2d);
         h ^= (x as u32).wrapping_mul(0x8da6_b343);
         h = h.rotate_left(13) ^ (z as u32).wrapping_mul(0xd816_3841);
@@ -2268,7 +2376,7 @@ impl ChunkGenerator {
     }
 
     /// Hashes 3D coordinates for deterministic world-generation streams.
-    fn hash3(&self, x: i32, y: i32, z: i32, stream: u32) -> u32 {
+    pub(crate) fn hash3(&self, x: i32, y: i32, z: i32, stream: u32) -> u32 {
         self.hash2(x, z, stream ^ (y as u32).wrapping_mul(0x1b87_3593))
     }
 }
@@ -2482,21 +2590,21 @@ struct Walk {
 }
 
 /// Small deterministic xorshift generator for tunnel walks.
-struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0
     }
 
-    fn unit(&mut self) -> f32 {
+    pub(crate) fn unit(&mut self) -> f32 {
         (self.next() >> 40) as f32 / (1u64 << 24) as f32
     }
 
-    fn below(&mut self, n: u32) -> u32 {
+    pub(crate) fn below(&mut self, n: u32) -> u32 {
         (self.next() % n.max(1) as u64) as u32
     }
 }

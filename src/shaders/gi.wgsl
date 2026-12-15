@@ -16,10 +16,11 @@
 // 4. `update_cache` — refreshes a snapped world-space irradiance grid from
 //                     visible surfaces and preserves/decays unseen cells.
 //
-// Direct light from light-emitting blocks is added in `trace` too: each
-// traced sample picks one emitter by resampled importance sampling (RIS)
-// among a few random candidates from the 3×3 chunk columns around it and
-// traces one shadow ray to it (`sample_lights`). The terrain shader
+// Direct light from light-emitting blocks comes from ReSTIR DI (see the
+// "ReSTIR DI" section): per-sample reservoirs built from RIS candidates
+// with temporal and spatial reuse, shaded with one shadow ray
+// (`restir_spatial`, `restir_final`) and added to the noisy estimate the
+// temporal pass accumulates. The terrain shader
 // replaces its flood-filled vertex block light by this wherever the GI has
 // converged, so emitters cast real, colour-correct shadows; their light
 // also reaches further bounces through the irradiance cache.
@@ -108,6 +109,18 @@ struct GiParams {
 /// À-trous input and output: irradiance (rgb), sample weight (a).
 @group(0) @binding(14) var filter_in: texture_2d<f32>;
 @group(0) @binding(15) var filter_out: texture_storage_2d<rgba16float, write>;
+/// ReSTIR reservoirs (see `Reservoir`): emitter point and W in one
+/// texture, colour and M packed in another. Last frame's, this pass's
+/// output and this pass's input.
+@group(0) @binding(25) var reservoir_pos_prev: texture_2d<f32>;
+@group(0) @binding(26) var reservoir_meta_prev: texture_2d<u32>;
+@group(0) @binding(27) var reservoir_pos_out: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(28) var reservoir_meta_out: texture_storage_2d<r32uint, write>;
+@group(0) @binding(29) var reservoir_pos_in: texture_2d<f32>;
+@group(0) @binding(30) var reservoir_meta_in: texture_2d<u32>;
+/// Shaded ReSTIR emitter light of the samples traced this frame.
+@group(0) @binding(31) var direct_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(32) var direct_in: texture_2d<f32>;
 /// Final filtered GI and current geometry/variance, read by `update_cache`.
 @group(0) @binding(21) var cache_current: texture_2d<f32>;
 @group(0) @binding(22) var variance_current: texture_2d<f32>;
@@ -117,10 +130,24 @@ struct GiParams {
 /// the à-trous filter average far more than a few rays per frame would.
 const GI_RAYS: i32 = 1;
 /// Longest history in new samples. With checkerboard tracing a sample gets
-/// a new ray every second frame, so this spans 32 frames.
-const MAX_HISTORY: f32 = 16.0;
-const GI_TRACE_RANGE: f32 = 44.0;
-const CACHE_RANGE: f32 = 60.0;
+/// a new ray every second frame, so this spans 40 frames.
+const MAX_HISTORY: f32 = 20.0;
+/// Confidence gained per traced sample. Confidence decides how much of the
+/// flood-filled block light the traced emitter light replaces, so a slow
+/// ramp makes lighting switch models visibly whenever history is lost.
+const CONFIDENCE_STEP: f32 = 0.125;
+/// Confidence of a disoccluded sample seeded from its neighbourhood.
+const SEED_CONFIDENCE: f32 = 0.35;
+/// Half-width of the history clipping box, in neighbourhood deviations.
+const CLIP_SIGMAS: f32 = 2.5;
+/// Luminance cap of a single noisy sample (fireflies from emitters a
+/// block away).
+const MAX_SAMPLE_LUMA: f32 = 16.0;
+/// How much more the à-trous filter blurs a sample with no confidence than
+/// a converged one.
+const SPATIAL_BOOST: f32 = 4.0;
+const GI_TRACE_RANGE: f32 = 96.0;
+const CACHE_RANGE: f32 = 112.0;
 const CACHE_DECAY: f32 = 0.97;
 
 // Light lists in the shadow-grid bits buffer (`column_lights` in
@@ -128,8 +155,6 @@ const CACHE_DECAY: f32 = 0.97;
 const LIGHTS_OFFSET: u32 = 2428932u;
 const LIGHT_SLOT_WORDS: u32 = 512u;
 const LIGHT_SUBCHUNK_WORDS: u32 = 32u;
-/// Candidates per sample for the resampled light choice.
-const LIGHT_CANDIDATES: i32 = 6;
 /// Radiant intensity of a level-15 emitter (radiance × area of a block
 /// face), in the units of the terrain's vertex lighting.
 const LIGHT_INTENSITY: f32 = 8.0;
@@ -260,9 +285,13 @@ fn surface_material_layer(pos: vec3<f32>, normal: vec3<f32>) -> u32 {
     let local = cell.xz & vec2<i32>(15);
     let column = u32(local.y * 16 + local.x);
     let materials = shadow_bits[u32(index) * SHADOW_SLOT_WORDS + SHADOW_BIT_WORDS + column];
-    let height = i32(materials & 0xffffu);
+    // Top near the column's top, wall below it, the cave ceiling deep
+    // underground (see `column_bits` in shadow_grid.rs).
+    let height = i32(materials & 0x1ffu);
     let near_top = cell.y + 2 >= height;
-    let layer = select((materials >> 24u) & 0xffu, (materials >> 16u) & 0xffu, near_top || normal.y > 0.5);
+    let underground = cell.y + 8 < height;
+    let layer = select(select((materials >> 24u) & 0xffu, (materials >> 9u) & 0x7fu, underground),
+        (materials >> 16u) & 0xffu, near_top || (normal.y > 0.5 && !underground));
     return layer + 1u;
 }
 
@@ -417,29 +446,64 @@ fn unit_float(v: u32) -> f32 {
     return f32(v >> 8u) * (1.0 / 16777216.0);
 }
 
-struct LightSample {
-    /// Unshadowed irradiance at the surface.
-    irradiance: vec3<f32>,
-    /// Point on the emitting block the shadow ray aims at.
-    position: vec3<f32>,
+// ── ReSTIR DI: emitter light (Bitterli et al. 2020) ─────────────────── //
+//
+// Every half-resolution sample keeps a reservoir holding one point on an
+// emitting block (its "sample" y), the reservoir's weight sum, its sample
+// count M and the unbiased contribution weight W = w_sum / (M · p̂(y)).
+// The target function p̂ is the luminance of the unshadowed irradiance the
+// point gives the surface. Per frame, as in the original algorithm:
+//
+// 1. `initial_reservoir` — RIS over RESTIR_CANDIDATES emitter points drawn
+//    uniformly (stratified) from the emitters of the 3×3×3 subchunks
+//    around the surface,
+//    then one shadow ray: an occluded pick keeps its M but gets W = 0
+//    ("visibility reuse");
+// 2. `temporal_reuse` — merges the reservoir the surface had last frame
+//    (reprojected, same face plane), with its M capped at
+//    RESTIR_TEMPORAL_CAP × the new M;
+// 3. two spatial iterations (`restir_spatial`, `restir_final`) — each merges
+//    RESTIR_SPATIAL_TAPS random neighbours within RESTIR_SPATIAL_RADIUS that
+//    face the same way at a similar depth (the biased, 1/M-normalised
+//    variant the paper uses in real time);
+// 4. shading — the final sample's irradiance × W, with one shadow ray.
+//
+// The final reservoirs are kept for the next frame's temporal reuse.
+
+/// Initial candidates per reservoir.
+const RESTIR_CANDIDATES: i32 = 8;
+/// Temporal M cap, as a multiple of the initial candidate count.
+const RESTIR_TEMPORAL_CAP: f32 = 20.0;
+/// Neighbours merged per spatial iteration.
+const RESTIR_SPATIAL_TAPS: i32 = 5;
+/// Spatial reuse radius in half-resolution samples (30 full-res pixels).
+const RESTIR_SPATIAL_RADIUS: f32 = 15.0;
+/// Relative depth difference beyond which a neighbour is not reused.
+const RESTIR_DEPTH_TOLERANCE: f32 = 0.1;
+
+struct Reservoir {
+    /// Point on the emitting block.
+    point: vec3<f32>,
+    /// Emitted colour, 4 bits per channel (0 = no sample).
+    color: u32,
+    w_sum: f32,
+    m: f32,
+    /// Unbiased contribution weight.
+    w: f32,
 };
 
-/// Packed light `word` of chunk column `chunk` (see `pack_light` in
-/// shadow_grid.rs), seen from `pos` on a face with normal `normal`. The
-/// emitter is a glowing cube: `jitter` picks a point inside it, so the
-/// temporal accumulation integrates its whole extent (soft shadows and a
-/// correct near field instead of a point light's singularity).
-fn light_at(chunk: vec2<i32>, word: u32, pos: vec3<f32>, normal: vec3<f32>, jitter: vec3<f32>) -> LightSample {
-    var sample: LightSample;
-    let local = vec3<i32>(i32(word & 15u), i32((word >> 8u) & 255u), i32((word >> 4u) & 15u));
-    let color = vec3<f32>(
-        f32((word >> 16u) & 15u),
-        f32((word >> 20u) & 15u),
-        f32((word >> 24u) & 15u),
-    ) / 15.0;
-    sample.position = vec3<f32>(f32(chunk.x * 16 + local.x), f32(local.y), f32(chunk.y * 16 + local.z))
-        + vec3<f32>(0.5) + (jitter - vec3<f32>(0.5)) * 0.9;
-    let to_light = sample.position - pos;
+fn empty_reservoir() -> Reservoir {
+    return Reservoir(vec3<f32>(0.0), 0u, 0.0, 0.0, 0.0);
+}
+
+fn emitter_color(packed: u32) -> vec3<f32> {
+    return vec3<f32>(f32(packed & 15u), f32((packed >> 4u) & 15u), f32((packed >> 8u) & 15u)) / 15.0;
+}
+
+/// Unshadowed irradiance from a glowing point `point` of colour `color` at
+/// a surface `pos` with normal `normal`.
+fn emitter_irradiance(point: vec3<f32>, color: vec3<f32>, pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+    let to_light = point - pos;
     let dist2 = dot(to_light, to_light);
     let dist = sqrt(dist2);
     let cos_theta = dot(normal, to_light) / max(dist, 1e-4);
@@ -447,100 +511,250 @@ fn light_at(chunk: vec2<i32>, word: u32, pos: vec3<f32>, normal: vec3<f32>, jitt
     let reach = max(level * LIGHT_REACH_PER_LEVEL, 1.0);
     let x = dist / reach;
     let window = clamp(1.0 - x * x * x * x, 0.0, 1.0);
-    sample.irradiance = color * (LIGHT_INTENSITY * max(cos_theta, 0.0) * window * window / max(dist2, 0.5));
-    return sample;
+    return color * (LIGHT_INTENSITY * max(cos_theta, 0.0) * window * window / max(dist2, 0.5));
 }
 
-/// Shadowed emitter irradiance at a surface. Candidates are drawn uniformly
-/// among all emitters of the 3×3×3 subchunks around the surface; one is
-/// kept by resampled importance sampling (RIS) with its unshadowed
-/// contribution as the target, then a single shadow ray decides its
-/// visibility.
-fn sample_lights(pos: vec3<f32>, normal: vec3<f32>, seed: u32) -> vec3<f32> {
+/// Target function p̂: luminance of the unshadowed contribution.
+fn target_pdf(r: Reservoir, pos: vec3<f32>, normal: vec3<f32>) -> f32 {
+    if r.color == 0u {
+        return 0.0;
+    }
+    return dot(emitter_irradiance(r.point, emitter_color(r.color), pos, normal), vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+/// Streams one candidate into `r`; `u` is a uniform random number.
+fn reservoir_update(r: ptr<function, Reservoir>, point: vec3<f32>, color: u32, weight: f32, u: f32) {
+    (*r).w_sum += weight;
+    if weight > 0.0 && u * (*r).w_sum < weight {
+        (*r).point = point;
+        (*r).color = color;
+    }
+}
+
+/// Sets W from the weight sum, M and the target at the shading point.
+fn reservoir_finalize(r: ptr<function, Reservoir>, pos: vec3<f32>, normal: vec3<f32>) {
+    let p = target_pdf(*r, pos, normal);
+    (*r).w = select(0.0, (*r).w_sum / ((*r).m * p), p > 0.0 && (*r).m > 0.0);
+}
+
+/// Merges reservoir `other` (whose sample is re-evaluated at this surface)
+/// into `r`.
+fn reservoir_merge(r: ptr<function, Reservoir>, other: Reservoir, pos: vec3<f32>, normal: vec3<f32>, u: f32) {
+    let weight = target_pdf(other, pos, normal) * other.w * other.m;
+    reservoir_update(r, other.point, other.color, weight, u);
+    (*r).m += other.m;
+}
+
+fn load_reservoir(point_w: vec4<f32>, packed: u32) -> Reservoir {
+    var r: Reservoir;
+    r.point = point_w.xyz;
+    r.w = point_w.w;
+    r.color = packed & 0xfffu;
+    r.m = f32(packed >> 12u);
+    r.w_sum = 0.0;
+    return r;
+}
+
+fn packed_reservoir(r: Reservoir) -> u32 {
+    return r.color | (u32(clamp(r.m, 0.0, 1048575.0)) << 12u);
+}
+
+/// `true` when nothing blocks the way from the surface to the emitter
+/// point, and the emitter is still there.
+fn emitter_visible(pos: vec3<f32>, normal: vec3<f32>, point: vec3<f32>) -> bool {
+    let target_cell = vec3<i32>(floor(point));
+    if !cell_filled(target_cell) {
+        return false;
+    }
+    let origin = pos + normal * 0.03;
+    let to_light = point - origin;
+    let dist = length(to_light);
+    let dir = to_light / dist;
+    let hit = trace_voxel(origin, dir, dist, LIGHT_SHADOW_STEPS);
+    if !hit.found {
+        return true;
+    }
+    // Reaching the emitter's own block counts as lit.
+    let cell = vec3<i32>(floor(origin + dir * (hit.t + 1e-3)));
+    return all(cell == target_cell);
+}
+
+/// Offset of neighbouring subchunk `c` (0..27) from the home subchunk.
+fn subchunk_offset(c: i32) -> vec3<i32> {
+    return vec3<i32>(c % 3 - 1, (c / 3) % 3 - 1, c / 9 - 1);
+}
+
+/// Light list of neighbouring subchunk `c`: (first word, emitter count);
+/// count 0 where it is empty or not loaded.
+fn emitter_count(home: vec3<i32>, c: i32) -> vec2<u32> {
+    let cell = home + subchunk_offset(c);
+    if cell.y < 0 || cell.y >= 16 {
+        return vec2<u32>(0u);
+    }
+    let index = (cell.x & 15) + (cell.z & 15) * 16;
+    let slot = shadow_grid.slots[index];
+    if slot.x != cell.x || slot.y != cell.z {
+        return vec2<u32>(0u);
+    }
+    let base = LIGHTS_OFFSET + u32(index) * LIGHT_SLOT_WORDS + u32(cell.y) * LIGHT_SUBCHUNK_WORDS;
+    return vec2<u32>(base, shadow_bits[base]);
+}
+
+/// RIS over emitter points around the surface, then visibility reuse.
+fn initial_reservoir(pos: vec3<f32>, normal: vec3<f32>, seed: u32) -> Reservoir {
+    var r = empty_reservoir();
+    r.m = f32(RESTIR_CANDIDATES);
     let home = vec3<i32>(
         i32(floor(pos.x)) >> 4u,
         i32(floor(pos.y)) >> 4u,
         i32(floor(pos.z)) >> 4u,
     );
-    // Non-empty neighbouring subchunks (most are empty): list base, count
-    // and column, compacted so each candidate draw walks only these.
-    var bases: array<u32, 27>;
-    var counts: array<u32, 27>;
-    var chunks: array<vec2<i32>, 27>;
-    var cells = 0;
+    // Bit c: neighbouring subchunk c holds emitters (most are empty). A
+    // mask instead of a compacted list keeps everything in registers.
+    var mask = 0u;
     var total = 0u;
     for (var c = 0; c < 27; c++) {
-        let cell = home + vec3<i32>(c % 3 - 1, (c / 3) % 3 - 1, c / 9 - 1);
-        if cell.y < 0 || cell.y >= 16 {
-            continue;
+        let count = emitter_count(home, c).y;
+        if count > 0u {
+            mask |= 1u << u32(c);
+            total += count;
         }
-        let index = (cell.x & 15) + (cell.z & 15) * 16;
-        let slot = shadow_grid.slots[index];
-        if slot.x != cell.x || slot.y != cell.z {
-            continue;
-        }
-        let base = LIGHTS_OFFSET + u32(index) * LIGHT_SLOT_WORDS + u32(cell.y) * LIGHT_SUBCHUNK_WORDS;
-        let count = shadow_bits[base];
-        if count == 0u {
-            continue;
-        }
-        bases[cells] = base;
-        counts[cells] = count;
-        chunks[cells] = cell.xz;
-        cells++;
-        total += count;
     }
     if total == 0u {
-        return vec3<f32>(0.0);
+        // No emitters around: an empty reservoir (M = 0) that the reuse
+        // passes skip at once.
+        r.m = 0.0;
+        return r;
     }
-    var rng = seed;
-    var chosen: LightSample;
-    var chosen_target = 0.0;
-    var weight_sum = 0.0;
-    for (var k = 0; k < LIGHT_CANDIDATES; k++) {
-        rng = pcg(rng);
-        var pick = rng % total;
-        var c = 0;
-        while c + 1 < cells && pick >= counts[c] {
-            pick -= counts[c];
-            c++;
+    var rng = pcg(seed);
+    // Stratified candidates: each is uniform over all `total` emitters (the
+    // source pdf, then a uniform point in its block), and they come out
+    // sorted, so one walk over the non-empty subchunks serves them all.
+    let offset = unit_float(rng);
+    var bits = mask;
+    var c = i32(firstTrailingBit(bits));
+    var found = emitter_count(home, c);
+    var before = 0u;
+    for (var k = 0; k < RESTIR_CANDIDATES; k++) {
+        let pick = min(u32((f32(k) + offset) / f32(RESTIR_CANDIDATES) * f32(total)), total - 1u);
+        while pick >= before + found.y && bits != 0u {
+            before += found.y;
+            bits &= bits - 1u;
+            c = i32(firstTrailingBit(bits));
+            found = emitter_count(home, c);
         }
-        let word = shadow_bits[bases[c] + 1u + pick];
-        let chunk = chunks[c];
+        let word = shadow_bits[found.x + 1u + (pick - before)];
+        let chunk = (home + subchunk_offset(c)).xz;
         rng = pcg(rng);
         let jx = unit_float(rng);
         rng = pcg(rng);
         let jy = unit_float(rng);
         rng = pcg(rng);
         let jz = unit_float(rng);
-        let candidate = light_at(chunk, word, pos, normal, vec3<f32>(jx, jy, jz));
-        // Target: unshadowed luminance; source pdf: 1 / total.
-        let target_pdf = dot(candidate.irradiance, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let weight = target_pdf * f32(total);
-        weight_sum += weight;
+        // A point inside the glowing cube, so reuse integrates its whole
+        // extent (soft shadows, no point-light singularity).
+        let local = vec3<i32>(i32(word & 15u), i32((word >> 8u) & 255u), i32((word >> 4u) & 15u));
+        var candidate = empty_reservoir();
+        candidate.point = vec3<f32>(f32(chunk.x * 16 + local.x), f32(local.y), f32(chunk.y * 16 + local.z))
+            + vec3<f32>(0.5) + (vec3<f32>(jx, jy, jz) - vec3<f32>(0.5)) * 0.9;
+        candidate.color = (word >> 16u) & 0xfffu;
+        let weight = target_pdf(candidate, pos, normal) * f32(total);
         rng = pcg(rng);
-        if weight > 0.0 && unit_float(rng) * weight_sum < weight {
-            chosen = candidate;
-            chosen_target = target_pdf;
+        reservoir_update(&r, candidate.point, candidate.color, weight, unit_float(rng));
+    }
+    reservoir_finalize(&r, pos, normal);
+    if r.w > 0.0 && !emitter_visible(pos, normal, r.point) {
+        r.w = 0.0;
+    }
+    return r;
+}
+
+/// Merges the reservoir this surface had last frame.
+fn temporal_reuse(current: Reservoir, surface: vec4<f32>, metadata: vec4<f32>, seed: u32, size: vec2<i32>) -> Reservoir {
+    if gi.reset != 0u {
+        return current;
+    }
+    let pos = surface.xyz;
+    let normal = AXIS_NORMALS[u32(surface.w) - 1u];
+    let clip = gi.prev_view_proj * vec4<f32>(pos, 1.0);
+    if clip.w <= 0.0 {
+        return current;
+    }
+    let ndc = clip.xy / clip.w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let q = vec2<i32>(round(uv * vec2<f32>(size) - vec2<f32>(0.25)));
+    if any(q < vec2<i32>(0)) || any(q >= size) {
+        return current;
+    }
+    let old_geometry = textureLoad(geometry_prev, q, 0);
+    let prev_distance = length(pos - gi.prev_camera_pos);
+    if !same_plane(metadata.xy, old_geometry.xy, plane_tolerance(pos))
+        || abs(prev_distance - old_geometry.z) > max(0.15, prev_distance * 0.08) {
+        return current;
+    }
+    var prev = load_reservoir(textureLoad(reservoir_pos_prev, q, 0), textureLoad(reservoir_meta_prev, q, 0).r);
+    // The emitter was removed since.
+    if prev.color != 0u && !cell_filled(vec3<i32>(floor(prev.point))) {
+        prev.w = 0.0;
+    }
+    prev.m = min(prev.m, RESTIR_TEMPORAL_CAP * current.m);
+    var r = empty_reservoir();
+    var rng = pcg(seed ^ 0x9e3779b9u);
+    reservoir_merge(&r, current, pos, normal, unit_float(rng));
+    rng = pcg(rng);
+    reservoir_merge(&r, prev, pos, normal, unit_float(rng));
+    reservoir_finalize(&r, pos, normal);
+    return r;
+}
+
+/// Initial candidates plus temporal reuse for sample `h`; writes its
+/// reservoir. `surface` is empty (w = 0) where GI is off.
+fn restir_begin(h: vec2<i32>, surface: vec4<f32>, metadata: vec4<f32>) {
+    var r = empty_reservoir();
+    if surface.w > 0.5 && length(surface.xyz - uniforms.camera_pos) <= GI_TRACE_RANGE {
+        let normal = AXIS_NORMALS[u32(surface.w) - 1u];
+        let seed = pcg(u32(h.x) * 73856093u ^ u32(h.y) * 19349663u ^ gi.frame * 83492791u);
+        let size = vec2<i32>(textureDimensions(raw_out));
+        r = temporal_reuse(initial_reservoir(surface.xyz, normal, seed), surface, metadata, seed, size);
+    }
+    textureStore(reservoir_pos_out, h, vec4<f32>(r.point, r.w));
+    textureStore(reservoir_meta_out, h, vec4<u32>(packed_reservoir(r), 0u, 0u, 0u));
+}
+
+/// One spatial reuse iteration at sample `h`; returns the merged reservoir
+/// and the surface it was evaluated for (w = 0: none).
+fn spatial_reuse(h: vec2<i32>, salt: u32) -> Reservoir {
+    let size = half_size();
+    let g = textureLoad(geometry, h, 0);
+    var center = load_reservoir(textureLoad(reservoir_pos_in, h, 0), textureLoad(reservoir_meta_in, h, 0).r);
+    if g.x < 0.5 || center.m <= 0.0 {
+        return center;
+    }
+    let pos = world_at(h * 2, vec2<i32>(uniforms.screen_size)).xyz;
+    let normal = AXIS_NORMALS[u32(g.x) - 1u];
+    var rng = pcg(u32(h.x) * 2654435761u ^ u32(h.y) * 40503u ^ gi.frame * 2246822519u ^ salt);
+    var r = empty_reservoir();
+    reservoir_merge(&r, center, pos, normal, unit_float(rng));
+    for (var k = 0; k < RESTIR_SPATIAL_TAPS; k++) {
+        rng = pcg(rng);
+        let radius = RESTIR_SPATIAL_RADIUS * sqrt(unit_float(rng));
+        rng = pcg(rng);
+        let angle = unit_float(rng) * 6.2831853;
+        let q = h + vec2<i32>(round(vec2<f32>(cos(angle), sin(angle)) * radius));
+        if any(q < vec2<i32>(0)) || any(q >= size) || all(q == h) {
+            continue;
         }
-    }
-    if chosen_target <= 0.0 {
-        return vec3<f32>(0.0);
-    }
-    // Shadow ray to the chosen point; reaching the emitter's own block
-    // counts as lit (it is itself in the occupancy grid).
-    let origin = pos + normal * 0.03;
-    let to_light = chosen.position - origin;
-    let dist = length(to_light);
-    let dir = to_light / dist;
-    let hit = trace_voxel(origin, dir, dist, LIGHT_SHADOW_STEPS);
-    if hit.found {
-        let cell = vec3<i32>(floor(origin + dir * (hit.t + 1e-3)));
-        if any(cell != vec3<i32>(floor(chosen.position))) {
-            return vec3<f32>(0.0);
+        let tap = textureLoad(geometry, q, 0);
+        // Same facing (axis normals) and a similar depth.
+        if abs(tap.x - g.x) >= 0.5 || abs(tap.z - g.z) > RESTIR_DEPTH_TOLERANCE * g.z {
+            continue;
         }
+        let neighbour = load_reservoir(textureLoad(reservoir_pos_in, q, 0), textureLoad(reservoir_meta_in, q, 0).r);
+        rng = pcg(rng);
+        reservoir_merge(&r, neighbour, pos, normal, unit_float(rng));
     }
-    return chosen.irradiance * (weight_sum / (f32(LIGHT_CANDIDATES) * chosen_target));
+    reservoir_finalize(&r, pos, normal);
+    return r;
 }
 
 fn trace_sample(surface: vec4<f32>, h: vec2<i32>) -> vec3<f32> {
@@ -567,8 +781,8 @@ fn trace_sample(surface: vec4<f32>, h: vec2<i32>) -> vec3<f32> {
             irradiance += gi_hit_radiance(hit, origin, dir, fract(n1 * 3.7 + n2)) * fade;
         }
     }
-    let seed = pcg(u32(h.x) * 73856093u ^ u32(h.y) * 19349663u ^ gi.frame * 83492791u);
-    return irradiance * (0.8 / f32(GI_RAYS)) + sample_lights(surface.xyz, normal, seed);
+    // Emitter light is added separately, by ReSTIR (`direct_in`).
+    return irradiance * (0.8 / f32(GI_RAYS));
 }
 
 /// Surface of half-resolution sample `h`, or none (w = 0) where GI is off
@@ -611,21 +825,76 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     let traced = vec2<i32>(pair.x * 2 + shift, pair.y);
     let skipped = vec2<i32>(pair.x * 2 + 1 - shift, pair.y);
     if skipped.x < size.x {
-        textureStore(geometry_out, skipped, surface_metadata(gi_surface(skipped)));
+        let surface = gi_surface(skipped);
+        let metadata = surface_metadata(surface);
+        textureStore(geometry_out, skipped, metadata);
         textureStore(raw_out, skipped, vec4<f32>(0.0));
+        // Every sample keeps a reservoir, traced this frame or not, so
+        // spatial reuse stays dense.
+        restir_begin(skipped, surface, metadata);
     }
     if traced.x < size.x {
         let surface = gi_surface(traced);
+        let metadata = surface_metadata(surface);
         var raw = vec4<f32>(0.0);
         if surface.w > 0.5 && length(surface.xyz - uniforms.camera_pos) <= GI_TRACE_RANGE {
             raw = vec4<f32>(trace_sample(surface, traced), 1.0);
         }
-        textureStore(geometry_out, traced, surface_metadata(surface));
+        textureStore(geometry_out, traced, metadata);
         textureStore(raw_out, traced, raw);
+        restir_begin(traced, surface, metadata);
     }
 }
 
+// ── 1b. ReSTIR spatial reuse and shading ─────────────────────────────── //
+
+/// First spatial iteration.
+@compute @workgroup_size(8, 8)
+fn restir_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
+    let h = vec2<i32>(id.xy);
+    if any(h >= half_size()) {
+        return;
+    }
+    let r = spatial_reuse(h, 0x51u);
+    textureStore(reservoir_pos_out, h, vec4<f32>(r.point, r.w));
+    textureStore(reservoir_meta_out, h, vec4<u32>(packed_reservoir(r), 0u, 0u, 0u));
+}
+
+/// Second spatial iteration; keeps the result for next frame's temporal
+/// reuse and shades the samples traced this frame with one shadow ray.
+@compute @workgroup_size(8, 8)
+fn restir_final(@builtin(global_invocation_id) id: vec3<u32>) {
+    let h = vec2<i32>(id.xy);
+    if any(h >= half_size()) {
+        return;
+    }
+    let r = spatial_reuse(h, 0xa7u);
+    textureStore(reservoir_pos_out, h, vec4<f32>(r.point, r.w));
+    textureStore(reservoir_meta_out, h, vec4<u32>(packed_reservoir(r), 0u, 0u, 0u));
+    var direct = vec3<f32>(0.0);
+    let traced = (h.x & 1) == i32((u32(h.y) + gi.frame) & 1u);
+    let g = textureLoad(geometry, h, 0);
+    if traced && g.x > 0.5 && r.w > 0.0 {
+        let pos = world_at(h * 2, vec2<i32>(uniforms.screen_size)).xyz;
+        let normal = AXIS_NORMALS[u32(g.x) - 1u];
+        if emitter_visible(pos, normal, r.point) {
+            direct = emitter_irradiance(r.point, emitter_color(r.color), pos, normal) * r.w;
+        }
+    }
+    textureStore(direct_out, h, vec4<f32>(direct, 1.0));
+}
+
 // ── 2. Temporal accumulation ─────────────────────────────────────────── //
+
+/// This frame's noisy estimate of sample `q`: traced bounce light plus the
+/// ReSTIR emitter light (alpha 0: not traced this frame).
+fn raw_at(q: vec2<i32>) -> vec4<f32> {
+    let raw = textureLoad(raw_in, q, 0);
+    if raw.a <= 0.0 {
+        return raw;
+    }
+    return vec4<f32>(raw.rgb + textureLoad(direct_in, q, 0).rgb, raw.a);
+}
 
 @compute @workgroup_size(8, 8)
 fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -635,7 +904,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let g = textureLoad(geometry, h, 0);
-    let raw = textureLoad(raw_in, h, 0);
+    let raw = raw_at(h);
     if g.x < 0.5 {
         textureStore(history_out, h, vec4<f32>(0.0));
         textureStore(variance_out, h, vec4<f32>(0.0));
@@ -657,6 +926,10 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
             let base = vec2<i32>(floor(p));
             let f = p - floor(p);
             let tolerance = plane_tolerance(pos);
+            // Geometry stores the distance to the camera of its own frame:
+            // compare with this point's distance to last frame's camera, or
+            // every surface fails the test as soon as the camera moves.
+            let prev_distance = length(pos - gi.prev_camera_pos);
             var sum = vec4<f32>(0.0);
             var variance_sum = vec4<f32>(0.0);
             var weight = 0.0;
@@ -667,7 +940,11 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
                     continue;
                 }
                 let old_geometry = textureLoad(geometry_prev, q, 0);
-                let same_depth = abs(g.z - old_geometry.z) <= max(0.08, tolerance * 1.5);
+                // Taps lie up to a texel from the reprojected point, which
+                // on grazing faces is several tenths of a block of distance;
+                // the plane test already pins the face, this only rejects
+                // coplanar faces seen across an occluder.
+                let same_depth = abs(prev_distance - old_geometry.z) <= max(0.15, prev_distance * 0.08);
                 let same_material = abs(g.w - old_geometry.w) < 0.5;
                 if !same_plane(g.xy, old_geometry.xy, tolerance) || !same_depth || !same_material {
                     continue;
@@ -686,17 +963,12 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
     }
-    if raw.a < 0.5 {
-        // Checkerboard or outside the direct trace range: retain valid
-        // history while confidence slowly decays.
-        textureStore(history_out, h, vec4<f32>(history, length_prev));
-        textureStore(variance_out, h, vec4<f32>(variance, 0.0, 0.0, confidence * 0.995));
-        return;
-    }
-    // Clip reprojected history to this frame's same-material neighborhood,
-    // expanded by its measured variance to preserve real high-contrast GI.
-    var neighborhood_min = vec3<f32>(1e20);
-    var neighborhood_max = vec3<f32>(-1e20);
+    // This frame's traced samples on the same face plane and material:
+    // mean and spread, used to seed disoccluded samples, to clip stale
+    // history and to tame fireflies.
+    let tolerance_here = plane_tolerance(pos);
+    var raw_sum = vec3<f32>(0.0);
+    var raw_sum2 = vec3<f32>(0.0);
     var neighborhood_count = 0.0;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
@@ -705,27 +977,61 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
                 continue;
             }
             let tap_geometry = textureLoad(geometry, q, 0);
-            let tap_raw = textureLoad(raw_in, q, 0);
+            let tap_raw = raw_at(q);
             if tap_raw.a <= 0.0 || abs(g.w - tap_geometry.w) >= 0.5
-                || !same_plane(g.xy, tap_geometry.xy, plane_tolerance(pos)) {
+                || !same_plane(g.xy, tap_geometry.xy, tolerance_here) {
                 continue;
             }
-            neighborhood_min = min(neighborhood_min, tap_raw.rgb);
-            neighborhood_max = max(neighborhood_max, tap_raw.rgb);
+            let v = firefly_clamp(tap_raw.rgb);
+            raw_sum += v;
+            raw_sum2 += v * v;
             neighborhood_count += 1.0;
         }
     }
-    if neighborhood_count > 0.0 && length_prev > 0.0 {
-        let clip_margin = 2.0 * sqrt(max(variance, 0.0)) + 0.015;
-        history = clamp(history, neighborhood_min - vec3<f32>(clip_margin), neighborhood_max + vec3<f32>(clip_margin));
+    let raw_mean = raw_sum / max(neighborhood_count, 1.0);
+    let raw_sigma = sqrt(max(raw_sum2 / max(neighborhood_count, 1.0) - raw_mean * raw_mean, vec3<f32>(0.0)));
+
+    if length_prev <= 0.0 && neighborhood_count > 0.0 {
+        // Disoccluded: start from the neighbourhood average instead of one
+        // noisy sample (or nothing, on a checkerboard-skipped sample).
+        history = raw_mean;
+        length_prev = min(neighborhood_count * 0.5, 2.0);
+        variance = dot(raw_sigma * raw_sigma, vec3<f32>(0.299, 0.587, 0.114));
+        confidence = SEED_CONFIDENCE;
     }
+
+    if raw.a < 0.5 {
+        // Checkerboard or outside the direct trace range: retain valid
+        // history while confidence slowly decays.
+        textureStore(history_out, h, vec4<f32>(history, length_prev));
+        textureStore(variance_out, h, vec4<f32>(variance, 0.0, 0.0, confidence * 0.995));
+        return;
+    }
+    // Clip reprojected history to a box around this frame's neighbourhood,
+    // widened by its spread and the measured variance so real high-contrast
+    // GI survives. Too few taps say nothing reliable: keep the history.
+    if neighborhood_count >= 3.0 && length_prev > 0.0 {
+        let margin = vec3<f32>(2.0 * sqrt(max(variance, 0.0)) + 0.03);
+        let box_min = raw_mean - raw_sigma * CLIP_SIGMAS - margin;
+        let box_max = raw_mean + raw_sigma * CLIP_SIGMAS + margin;
+        history = clamp(history, box_min, box_max);
+    }
+    // Only an absolute firefly cap: a cap relative to the history would
+    // bias long (still) histories darker than short (moving) ones.
+    let fresh = firefly_clamp(raw.rgb);
     let length_now = min(select(0.0, length_prev, length_prev > 0.0) + 1.0, MAX_HISTORY);
-    let color = mix(history, raw.rgb, 1.0 / length_now);
-    let luminance_delta = dot(raw.rgb - history, vec3<f32>(0.299, 0.587, 0.114));
+    let color = mix(history, fresh, 1.0 / length_now);
+    let luminance_delta = dot(fresh - history, vec3<f32>(0.299, 0.587, 0.114));
     variance = mix(variance, luminance_delta * luminance_delta, 1.0 / length_now);
-    confidence = min(confidence + 1.0 / MAX_HISTORY, 1.0);
+    confidence = min(confidence + CONFIDENCE_STEP, 1.0);
     textureStore(history_out, h, vec4<f32>(color, length_now));
     textureStore(variance_out, h, vec4<f32>(variance, 0.0, 0.0, confidence));
+}
+
+/// Caps one sample's luminance, keeping its colour.
+fn firefly_clamp(c: vec3<f32>) -> vec3<f32> {
+    let luma = dot(c, vec3<f32>(0.299, 0.587, 0.114));
+    return c * min(1.0, MAX_SAMPLE_LUMA / max(luma, 1e-4));
 }
 
 // ── 3. Edge-aware à-trous filter ─────────────────────────────────────── //
@@ -770,7 +1076,10 @@ fn atrous(@builtin(global_invocation_id) id: vec3<u32>) {
             let variance_scale = sqrt(max(center_variance.r + tap_variance.r, 1e-5));
             let center_luma = dot(center.rgb, vec3<f32>(0.299, 0.587, 0.114));
             let tap_luma = dot(tap.rgb, vec3<f32>(0.299, 0.587, 0.114));
-            let color_weight = exp(-abs(center_luma - tap_luma) / (2.0 * variance_scale + 0.02));
+            // Young samples (fresh history while moving) are mostly noise:
+            // let them blend across larger luminance differences.
+            let youth = 1.0 + SPATIAL_BOOST * (1.0 - clamp(center_variance.a, 0.0, 1.0));
+            let color_weight = exp(-abs(center_luma - tap_luma) / ((2.0 * variance_scale + 0.02) * youth));
             let w = select(0.5, 1.0, x == 0)
                 * select(0.5, 1.0, y == 0)
                 * color_weight
