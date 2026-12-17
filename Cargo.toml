@@ -20,7 +20,7 @@ debug = false
 
 [dependencies]
 directories = "6.0.0"
-wgpu = "30.0.1"
+wgpu = "31.0.1"
 winit = { version = "0.30.13", features = ["serde"] }
 inventory = "0.3.22"
 pollster = "1.0.1"
