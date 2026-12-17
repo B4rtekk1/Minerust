@@ -49,14 +49,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
-        run: cargo build --release --locked
+        run: cargo build --profile dist --locked
 
       - name: Package
         shell: bash
         run: |
           dir="Minerust-${{ matrix.name }}"
           mkdir -p "$dir"
-          cp "target/release/${{ matrix.exe }}" "$dir/"
+          cp "target/dist/${{ matrix.exe }}" "$dir/"
           cp -R assets "$dir/"
           cp README.md LICENSE "$dir/"
           mkdir -p "$dir/mods"

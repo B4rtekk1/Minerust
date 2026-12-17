@@ -112,6 +112,9 @@ pub struct SubchunkMeshSnapshot {
     pub has_blocks: bool,
     pub has_partial_blocks: bool,
     pub has_light_emission: bool,
+    /// `true` when this subchunk and all six face neighbours are fully opaque,
+    /// so it cannot contribute any visible geometry.
+    pub fully_occluded: bool,
     /// Climate tint palette index of each column of the meshed chunk,
     /// indexed `x * CHUNK_SIZE + z`.
     pub tint_cache: [u8; (CHUNK_SIZE * CHUNK_SIZE) as usize],
@@ -135,6 +138,7 @@ impl Default for SubchunkMeshSnapshot {
             has_blocks: false,
             has_partial_blocks: false,
             has_light_emission: false,
+            fully_occluded: false,
             tint_cache: [0; (CHUNK_SIZE * CHUNK_SIZE) as usize],
             block_cache: [BlockType::Air; MESH_CACHE_LEN],
             light_media: vec![skylight::MEDIUM_AIR; skylight::LIGHT_LEN],
@@ -775,7 +779,7 @@ impl World {
         snapshot: &mut SubchunkMeshSnapshot,
     ) -> bool {
         let mut region = MeshSourceRegion::default();
-        region.capture(self, chunk_x, chunk_z, subchunk_y) && {
+        region.capture_full(self, chunk_x, chunk_z, subchunk_y) && {
             region.fill_snapshot(snapshot);
             true
         }
@@ -807,7 +811,7 @@ impl World {
         snapshot: &SubchunkMeshSnapshot,
         light_scratch: &mut skylight::LightScratch,
     ) -> SubchunkMeshes {
-        if !snapshot.has_blocks {
+        if !snapshot.has_blocks || snapshot.fully_occluded {
             return SubchunkMeshes::default();
         }
         let mut terrain_quads = Vec::with_capacity(512);
@@ -2192,6 +2196,7 @@ pub struct MeshSourceRegion {
     chunk_z: i32,
     subchunk_y: i32,
     mesh_version: u64,
+    fully_occluded: bool,
     present: [[bool; 3]; 3],
     layers: [[[RegionLayer; 3]; 3]; 3],
     highest_opaque_y: Box<[[[[i16; CHUNK_SIZE as usize]; CHUNK_SIZE as usize]; 3]; 3]>,
@@ -2205,6 +2210,7 @@ impl Default for MeshSourceRegion {
             chunk_z: 0,
             subchunk_y: 0,
             mesh_version: 0,
+            fully_occluded: false,
             present: [[false; 3]; 3],
             layers: std::array::from_fn(|_| {
                 std::array::from_fn(|_| std::array::from_fn(|_| RegionLayer::Uniform(BlockType::Air)))
@@ -2216,10 +2222,48 @@ impl Default for MeshSourceRegion {
 }
 
 impl MeshSourceRegion {
+    /// Returns the mesh revision captured by the last successful [`Self::capture`].
+    pub fn mesh_version(&self) -> u64 {
+        self.mesh_version
+    }
+
+    /// Returns whether the captured subchunk is fully enclosed by opaque
+    /// neighbours and can never produce visible geometry.
+    pub fn is_fully_occluded(&self) -> bool {
+        self.fully_occluded
+    }
+
     /// Copies everything the snapshot of subchunk `(chunk_x, chunk_z,
     /// subchunk_y)` needs. Returns `false` when that subchunk is not loaded.
     /// Dense block buffers are reused between calls.
+    ///
+    /// Fully enclosed opaque subchunks return `true` without copying their
+    /// data: mesh workers detect [`Self::is_fully_occluded`] and skip both
+    /// the snapshot fill and the mesher/light solver.
     pub fn capture(&mut self, world: &World, chunk_x: i32, chunk_z: i32, subchunk_y: i32) -> bool {
+        self.capture_impl(world, chunk_x, chunk_z, subchunk_y, false)
+    }
+
+    /// Like [`Self::capture`], but always copies the block data. Used by paths
+    /// that expose the snapshot itself as a complete voxel reference.
+    fn capture_full(
+        &mut self,
+        world: &World,
+        chunk_x: i32,
+        chunk_z: i32,
+        subchunk_y: i32,
+    ) -> bool {
+        self.capture_impl(world, chunk_x, chunk_z, subchunk_y, true)
+    }
+
+    fn capture_impl(
+        &mut self,
+        world: &World,
+        chunk_x: i32,
+        chunk_z: i32,
+        subchunk_y: i32,
+        include_occluded_data: bool,
+    ) -> bool {
         use crate::core::chunk::SubChunkStorage;
         let Some(mesh_version) = world
             .chunks
@@ -2233,6 +2277,10 @@ impl MeshSourceRegion {
         self.chunk_z = chunk_z;
         self.subchunk_y = subchunk_y;
         self.mesh_version = mesh_version;
+        self.fully_occluded = world.is_subchunk_occluded(chunk_x, chunk_z, subchunk_y);
+        if self.fully_occluded && !include_occluded_data {
+            return true;
+        }
         for nx in 0..3 {
             for nz in 0..3 {
                 let chunk = world.chunks.get(&(chunk_x + nx as i32 - 1, chunk_z + nz as i32 - 1));
@@ -2291,6 +2339,7 @@ impl MeshSourceRegion {
         snapshot.has_blocks = false;
         snapshot.has_partial_blocks = false;
         snapshot.has_light_emission = false;
+        snapshot.fully_occluded = self.fully_occluded;
         snapshot.tint_cache = [0; (CHUNK_SIZE * CHUNK_SIZE) as usize];
         // `light_media` and `light_sky_height` are fully overwritten below;
         // emission is sparse, so it needs an explicit reset.
@@ -2354,51 +2403,66 @@ impl MeshSourceRegion {
                 let x_in_inner = inner.contains(&x);
                 let x_in_subchunk = (0..CHUNK_SIZE).contains(&x);
                 let px = (x + MESH_CACHE_PAD as i32) as usize;
+                // Light cells of this (x, y) row are contiguous in z.
+                let row = skylight::light_index(rx, ry, 0);
+                let cache_row = (x_in_inner && y_in_inner)
+                    .then(|| (px * MESH_CACHE_HEIGHT + py) * MESH_CACHE_SIZE);
 
-                for rz in 0..skylight::LIGHT_SIZE {
-                    let z = rz as i32 - pad;
-                    let nz = (z.div_euclid(CHUNK_SIZE) + 1) as usize;
-                    let lz = z.rem_euclid(CHUNK_SIZE) as usize;
-
-                    let block = if !valid_wy {
-                        BlockType::Air
-                    } else if present[nx][nz] {
-                        match &self.layers[nx][nz][layer] {
-                            RegionLayer::Uniform(b) => *b,
-                            RegionLayer::Dense(blocks) => {
-                                blocks[(lx * SUBCHUNK_HEIGHT as usize + local_y)
-                                    * CHUNK_SIZE as usize
-                                    + lz]
-                            }
-                        }
-                    } else {
-                        fallback_block
-                    };
-                    let light_index = skylight::light_index(rx, ry, rz);
-                    if !valid_wy || !present[nx][nz] {
-                        snapshot.light_media[light_index] = fallback_medium;
-                    } else {
-                        snapshot.light_media[light_index] = skylight::medium(block);
-                        let em = block.light_emission_color();
-                        if em != [0; 3] {
-                            snapshot.light_emission[light_index] = em;
-                            has_light_emission = true;
-                        }
-                    }
-                    if !(x_in_inner && y_in_inner && inner.contains(&z)) {
+                // The row crosses up to three neighbour columns; resolve
+                // each one's source once instead of per cell.
+                for nz in 0..3usize {
+                    let chunk_z0 = (nz as i32 - 1) * CHUNK_SIZE;
+                    let z_lo = chunk_z0.max(-pad);
+                    let z_hi = (chunk_z0 + CHUNK_SIZE).min(CHUNK_SIZE + pad);
+                    if z_lo >= z_hi {
                         continue;
                     }
-                    let pz = (z + MESH_CACHE_PAD as i32) as usize;
-                    if x_in_subchunk
-                        && y_in_subchunk
-                        && (0..CHUNK_SIZE).contains(&z)
-                        && block != BlockType::Air
-                    {
-                        has_blocks = true;
+                    let source = if !valid_wy {
+                        None
+                    } else if present[nx][nz] {
+                        Some(&self.layers[nx][nz][layer])
+                    } else {
+                        None
+                    };
+                    let column_base = (lx * SUBCHUNK_HEIGHT as usize + local_y) * CHUNK_SIZE as usize;
+                    for z in z_lo..z_hi {
+                        let lz = (z - chunk_z0) as usize;
+                        let light_index = row + (z + pad) as usize;
+                        let block = match source {
+                            None => {
+                                snapshot.light_media[light_index] = fallback_medium;
+                                if valid_wy { fallback_block } else { BlockType::Air }
+                            }
+                            Some(layer) => {
+                                let block = match layer {
+                                    RegionLayer::Uniform(b) => *b,
+                                    RegionLayer::Dense(blocks) => blocks[column_base + lz],
+                                };
+                                snapshot.light_media[light_index] = skylight::medium(block);
+                                let em = block.light_emission_color();
+                                if em != [0; 3] {
+                                    snapshot.light_emission[light_index] = em;
+                                    has_light_emission = true;
+                                }
+                                block
+                            }
+                        };
+                        let Some(cache_row) = cache_row else {
+                            continue;
+                        };
+                        if !inner.contains(&z) {
+                            continue;
+                        }
+                        if x_in_subchunk
+                            && y_in_subchunk
+                            && (0..CHUNK_SIZE).contains(&z)
+                            && block != BlockType::Air
+                        {
+                            has_blocks = true;
+                        }
+                        has_partial_blocks |= block.is_partial();
+                        snapshot.block_cache[cache_row + (z + MESH_CACHE_PAD as i32) as usize] = block;
                     }
-                    has_partial_blocks |= block.is_partial();
-                    snapshot.block_cache[(px * MESH_CACHE_HEIGHT + py) * MESH_CACHE_SIZE + pz] =
-                        block;
                 }
             }
         }
@@ -2521,6 +2585,7 @@ mod tests {
             has_blocks,
             has_partial_blocks: true,
             has_light_emission,
+            fully_occluded: false,
             tint_cache: [0; (CHUNK_SIZE * CHUNK_SIZE) as usize],
             block_cache,
             light_media,
@@ -3071,6 +3136,39 @@ mod tests {
         let before = reused.light_media.clone();
         assert!(!world.fill_mesh_snapshot(0, 0, NUM_SUBCHUNKS, &mut reused));
         assert_eq!(reused.light_media, before);
+    }
+
+    #[test]
+    fn fully_enclosed_opaque_subchunk_skips_meshing() {
+        let mut world = World::new_empty_with_seed(1);
+        for cx in -1..=1 {
+            for cz in -1..=1 {
+                let mut chunk = Chunk::new(cx, cz);
+                for x in 0..CHUNK_SIZE {
+                    for z in 0..CHUNK_SIZE {
+                        for y in 0..WORLD_HEIGHT {
+                            chunk.set_block_raw(x, y, z, BlockType::Stone);
+                        }
+                    }
+                }
+                chunk.rebuild_metadata();
+                world.chunks.insert((cx, cz), chunk);
+            }
+        }
+
+        assert!(world.is_subchunk_occluded(0, 0, 1));
+        let mut region = MeshSourceRegion::default();
+        assert!(region.capture(&world, 0, 0, 1));
+        assert!(region.is_fully_occluded());
+
+        let snapshot = world.snapshot_subchunk_mesh(0, 0, 1).unwrap();
+        assert!(snapshot.fully_occluded);
+        let meshes = World::build_subchunk_mesh_from_snapshot(&snapshot);
+        assert!(meshes.terrain.is_empty());
+        assert!(meshes.terrain_far.is_empty());
+        assert!(meshes.terrain_lod.is_empty());
+        assert!(meshes.water.is_empty());
+        assert!(meshes.water_far.is_empty());
     }
 
     #[test]

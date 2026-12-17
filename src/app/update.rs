@@ -85,18 +85,6 @@ impl State {
         }
     }
 
-    pub(crate) fn pop_dirty_mesh(&mut self) -> Option<SubchunkKey> {
-        let key = self.dirty_mesh_queue.pop_front()?;
-        self.dirty_mesh_queued.remove(&key);
-        Some(key)
-    }
-
-    pub(crate) fn requeue_dirty_mesh_front(&mut self, key: SubchunkKey) {
-        if self.dirty_mesh_queued.insert(key) {
-            self.dirty_mesh_queue.push_front(key);
-        }
-    }
-
     /// Seeds the queue after replacing or bulk-loading a world.  This runs on
     /// those infrequent events, never on the per-frame render path.
     pub(crate) fn enqueue_all_dirty_meshes(&mut self) {
@@ -130,19 +118,55 @@ impl State {
     /// Rebuilds the on-screen coordinate HUD if the camera has moved since the
     /// last update.
     ///
-    /// When the player position changes, new vertex and index buffers are
-    /// generated and stored on `self` so the next render pass picks them up.
-    /// Does nothing if the position is unchanged.
+    /// The geometry is rebuilt only when the integer block position changes.
+    /// The persistent GPU buffers are rewritten in place instead of creating
+    /// new buffers for every movement update.
     pub fn update_coords_ui(&mut self) {
-        if let Some((vb, ib, num_indices)) = ui::ui::update_coords_ui(
-            &self.device,
+        let Some((vertices, indices)) = ui::ui::coords_geometry(
             self.camera.position,
             &mut self.last_coords_position,
-        ) {
-            self.coords_vertex_buffer = Some(vb);
-            self.coords_index_buffer = Some(ib);
-            self.coords_num_indices = num_indices;
+        ) else {
+            return;
+        };
+        let needed_vertices = vertices.len() as u32;
+        let needed_indices = indices.len() as u32;
+        if needed_vertices == 0 || needed_indices == 0 {
+            self.coords_num_indices = 0;
+            return;
         }
+
+        if self.coords_vertex_buffer.is_none()
+            || needed_vertices > self.coords_vertex_capacity
+        {
+            let capacity = needed_vertices.next_power_of_two().max(256);
+            self.coords_vertex_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Coords Vertex Buffer"),
+                size: u64::from(capacity) * std::mem::size_of::<minerust::Vertex>() as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.coords_vertex_capacity = capacity;
+        }
+        if self.coords_index_buffer.is_none() || needed_indices > self.coords_index_capacity {
+            let capacity = needed_indices.next_power_of_two().max(384);
+            self.coords_index_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Coords Index Buffer"),
+                size: u64::from(capacity) * std::mem::size_of::<u32>() as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.coords_index_capacity = capacity;
+        }
+
+        if let Some(vb) = &self.coords_vertex_buffer {
+            self.queue
+                .write_buffer(vb, 0, bytemuck::cast_slice(&vertices));
+        }
+        if let Some(ib) = &self.coords_index_buffer {
+            self.queue
+                .write_buffer(ib, 0, bytemuck::cast_slice(&indices));
+        }
+        self.coords_num_indices = needed_indices;
     }
 
     /// Drains finished chunk columns, nearest first, under an adaptive budget.
@@ -649,40 +673,45 @@ impl State {
                 newly_inserted_chunks.push((cx, cz));
             }
 
-            // Chunk columns committed together often share neighbors.  Build the
-            // complete invalidation set first, then advance each mesh revision
-            // exactly once so in-flight worker results are not needlessly made
-            // stale several times within this frame.
-            let mut dirty_this_frame = FxHashSet::default();
-            for &(cx, cz) in &newly_inserted_chunks {
-                for sy in 0..NUM_SUBCHUNKS {
-                    // Diagonal neighbours too: sky light reaches across
-                    // chunk corners.
-                    for (dirty_cx, dirty_cz) in [
-                        (cx, cz),
-                        (cx - 1, cz),
-                        (cx + 1, cz),
-                        (cx, cz - 1),
-                        (cx, cz + 1),
-                        (cx - 1, cz - 1),
-                        (cx - 1, cz + 1),
-                        (cx + 1, cz - 1),
-                        (cx + 1, cz + 1),
-                    ] {
-                        dirty_this_frame.insert(SubchunkKey {
-                            chunk_x: dirty_cx,
-                            chunk_z: dirty_cz,
-                            subchunk_y: sy,
-                        });
+            // A subchunk can only be meshed once all eight neighbouring
+            // columns are present, and its snapshot spans the full 3x3
+            // neighbourhood.  Marking every subchunk of all nine columns dirty
+            // for each inserted chunk used to enqueue thousands of jobs that
+            // were immediately discarded as not-ready.  Instead, only columns
+            // affected by this commit that are now fully surrounded are
+            // invalidated; a column that still waits for another neighbour is
+            // picked up automatically when that missing chunk is inserted.
+            let mut dirty_meshes = Vec::new();
+            if !newly_inserted_chunks.is_empty() {
+                let mut affected_columns = FxHashSet::default();
+                for &(cx, cz) in &newly_inserted_chunks {
+                    for dx in -1..=1 {
+                        for dz in -1..=1 {
+                            affected_columns.insert((cx + dx, cz + dz));
+                        }
                     }
                 }
-            }
-            let mut dirty_meshes = Vec::with_capacity(dirty_this_frame.len());
-            for key in dirty_this_frame {
-                if let Some(chunk) = world.chunks.get_mut(&(key.chunk_x, key.chunk_z)) {
-                    chunk.subchunks[key.subchunk_y as usize].mark_mesh_dirty();
-                    if !chunk.subchunks[key.subchunk_y as usize].is_empty {
-                        dirty_meshes.push(key);
+                for (cx, cz) in affected_columns {
+                    let ready = (-1..=1).all(|dx| {
+                        (-1..=1).all(|dz| world.chunks.contains_key(&(cx + dx, cz + dz)))
+                    });
+                    if !ready {
+                        continue;
+                    }
+                    let Some(chunk) = world.chunks.get_mut(&(cx, cz)) else {
+                        continue;
+                    };
+                    for sy in 0..NUM_SUBCHUNKS {
+                        let subchunk = &mut chunk.subchunks[sy as usize];
+                        if subchunk.is_empty {
+                            continue;
+                        }
+                        subchunk.mark_mesh_dirty();
+                        dirty_meshes.push(SubchunkKey {
+                            chunk_x: cx,
+                            chunk_z: cz,
+                            subchunk_y: sy,
+                        });
                     }
                 }
             }

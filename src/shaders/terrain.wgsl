@@ -562,6 +562,7 @@ fn trace_voxel(origin: vec3<f32>, dir: vec3<f32>, max_t: f32, max_steps: i32) ->
     var cached_brick = vec3<i32>(0);
     var brick_word = 0u;
     var brick_cached = false;
+    let climbing = positive.y && moving.y;
     for (var i = 0; i < max_steps; i++) {
         if t > max_t || cell.y < 0 || (dir.y > 0.0 && f32(cell.y) >= top) {
             return hit;
@@ -576,14 +577,27 @@ fn trace_voxel(origin: vec3<f32>, dir: vec3<f32>, max_t: f32, max_steps: i32) ->
         if !slot_valid {
             return hit;
         }
-        let brick = vec3<i32>(floor(vec3<f32>(cell) / 4.0));
+        // Arithmetic shift = floor division by the 4-block brick size.
+        let brick = cell >> vec3<u32>(2u);
         if !brick_cached || any(brick != cached_brick) {
             cached_brick = brick;
             brick_word = shadow_cell(brick, sdf_valid, sdf_origin);
             brick_cached = true;
         }
         if (brick_word & SDF_EMPTY_FLAG) != 0u {
-            let t_brick = shadow_brick_bounds(brick, origin, inv_dir, positive, moving);
+            // The field's distance only looks sideways and up, so a climbing
+            // ray (most reflections off tops, most bounce rays) can leap
+            // through the whole empty box around and above this brick, as
+            // the sun tracer does; any other ray skips just this brick.
+            let radius = select(0, i32(brick_word & 0xffffu) - 1, climbing);
+            let r = f32(radius);
+            let lower = (vec3<f32>(brick) - vec3<f32>(r)) * 4.0;
+            let upper = (vec3<f32>(brick) + vec3<f32>(r + 1.0)) * 4.0;
+            let t_brick = select(
+                vec3<f32>(1e30),
+                (select(lower, upper, positive) - origin) * inv_dir,
+                moving,
+            );
             let exit_x = t_brick.x <= t_brick.y && t_brick.x <= t_brick.z;
             let exit_y = !exit_x && t_brick.y <= t_brick.z;
             if exit_x {

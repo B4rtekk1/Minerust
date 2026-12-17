@@ -35,6 +35,10 @@ struct TaaParams {
     prev_camera_pos: vec4<f32>,
     /// xy: jitter in pixels (image space, y down).
     jitter: vec4<f32>,
+    /// Normalised 3×3 reconstruction weights, row-major (taa_filter_weights in
+    /// post.rs): pixel p + offset shows what lies at its centre minus the
+    /// jitter, weighted by a Gaussian fit of the Blackman-Harris filter.
+    filter_weights: array<vec4<f32>, 3>,
 };
 
 @group(0) @binding(0) var<uniform> params: TaaParams;
@@ -218,7 +222,6 @@ fn resolve(
         return;
     }
     let size_f = vec2<f32>(size);
-    let jitter = params.jitter.xy;
 
     // ── Neighbourhood: statistics, reconstruction, nearest surface ────── //
     var m1 = vec3<f32>(0.0);
@@ -226,7 +229,6 @@ fn resolve(
     var box_min = vec3<f32>(1e9);
     var box_max = vec3<f32>(-1e9);
     var filtered = vec3<f32>(0.0);
-    var filter_weight = 0.0;
     var closest_depth = 2.0;
     var closest = p;
     var farthest_depth = -1.0;
@@ -241,11 +243,8 @@ fn resolve(
             m2 += c * c;
             box_min = min(box_min, c);
             box_max = max(box_max, c);
-            // Pixel p + offset shows what lies at its centre minus the jitter.
-            let d = vec2<f32>(offset) - jitter;
-            let w = exp(-2.29 * dot(d, d));
-            filtered += c * w;
-            filter_weight += w;
+            let k = (y + 1) * 3 + x + 1;
+            filtered += c * params.filter_weights[k / 4][k % 4];
             let depth = tile_depth[t];
             if depth < closest_depth {
                 closest_depth = depth;
@@ -257,7 +256,6 @@ fn resolve(
             }
         }
     }
-    filtered /= filter_weight;
     let mean = m1 / 9.0;
     let sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3<f32>(0.0)));
 

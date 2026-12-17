@@ -49,6 +49,34 @@ struct TaaParams {
     camera_pos: [f32; 4],
     prev_camera_pos: [f32; 4],
     jitter: [f32; 4],
+    /// Normalised reconstruction weights of the 3×3 neighbourhood
+    /// (row-major, offsets -1..=1), see [`taa_filter_weights`].
+    filter_weights: [[f32; 4]; 3],
+}
+
+/// Weights of the TAA's 3×3 reconstruction filter (a Gaussian fit of the
+/// Blackman-Harris window): pixel `p + offset` shows what lies at its
+/// centre minus the jitter. The jitter is the same for every pixel, so the
+/// weights are computed once per frame here rather than per pixel.
+fn taa_filter_weights(jitter: Vec2) -> [[f32; 4]; 3] {
+    let mut weights = [0.0f32; 12];
+    let mut total = 0.0;
+    for y in -1..=1 {
+        for x in -1..=1 {
+            let d = Vec2::new(x as f32, y as f32) - jitter;
+            let w = (-2.29 * d.dot(d)).exp();
+            weights[((y + 1) * 3 + x + 1) as usize] = w;
+            total += w;
+        }
+    }
+    for w in &mut weights[..9] {
+        *w /= total;
+    }
+    [
+        [weights[0], weights[1], weights[2], weights[3]],
+        [weights[4], weights[5], weights[6], weights[7]],
+        [weights[8], 0.0, 0.0, 0.0],
+    ]
 }
 
 #[repr(C)]
@@ -291,6 +319,7 @@ impl PostFx {
                 camera_pos: frame.camera_pos.extend(if reset { 1.0 } else { 0.0 }).to_array(),
                 prev_camera_pos: taa.prev_camera_pos.extend(0.0).to_array(),
                 jitter: [self.jitter_px.x, self.jitter_px.y, 0.0, 0.0],
+                filter_weights: taa_filter_weights(self.jitter_px),
             };
             queue.write_buffer(&taa.params, 0, bytemuck::bytes_of(&params));
             taa.prev_view_proj = frame.view_proj;

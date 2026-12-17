@@ -572,7 +572,7 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
                                         state.menu_state.screen,
                                         MenuContext {
                                             has_world: state.has_entered_world,
-                                            save_available: std::path::Path::new(minerust::DEFAULT_WORLD_FILE).exists(),
+                                            save_available: state.save_available,
                                         },
                                     );
                                     state.menu_state.move_selection(1, &layout);
@@ -584,7 +584,7 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
                                         state.menu_state.screen,
                                         MenuContext {
                                             has_world: state.has_entered_world,
-                                            save_available: std::path::Path::new(minerust::DEFAULT_WORLD_FILE).exists(),
+                                            save_available: state.save_available,
                                         },
                                     );
                                     state.menu_state.move_selection(-1, &layout);
@@ -599,7 +599,7 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
                                             state.menu_state.screen,
                                             MenuContext {
                                                 has_world: state.has_entered_world,
-                                                save_available: std::path::Path::new(minerust::DEFAULT_WORLD_FILE).exists(),
+                                                save_available: state.save_available,
                                             },
                                         );
                                         state.menu_state.selected_action(&layout)

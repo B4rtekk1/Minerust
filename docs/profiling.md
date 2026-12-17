@@ -24,6 +24,8 @@ MINERUST_AUTOSTART=12345 MINERUST_BENCH=30 cargo run --release
 | `MINERUST_AUTOSTART=<seed>` | Same as `--seed`, for scripts and benchmarks |
 | `MINERUST_BENCH=<seconds>` | Runs the benchmark for this long, then prints the report and exits |
 | `MINERUST_BENCH_SPEED=<blocks/s>` | Flight speed of the default scenario (default 20), which keeps streaming and meshing busy |
+| `MINERUST_BENCH_ALTITUDE=<blocks>` | Height above the terrain: default flight (default 6) and horizon view (default 35) |
+| `MINERUST_BENCH_TURN=<degrees/s>` | Horizon view turns at this rate (like turning with the mouse) instead of one slow circle |
 | `MINERUST_BENCH_VIEW=horizon` | Hovers above spawn and slowly turns looking at the horizon: rendering cost without streaming |
 | `MINERUST_BENCH_VIEW=path` + `MINERUST_BENCH_PATH=x0,y0,z0,x1,y1,z1` | GI stability test, see below |
 | `MINERUST_BENCH_VIEW=room` | Builds a closed plank room with a window towards the sun near spawn and looks at the light shaft (god-rays test; pair with `MINERUST_SUN_ANGLE`, held still during the run). `MINERUST_BENCH_ROOM_CAM=dx,dz,yaw_deg,pitch_deg` moves the camera within the room, e.g. `-1.2,3.0,80,20` stands in the beam looking at the window |
@@ -31,6 +33,10 @@ MINERUST_AUTOSTART=12345 MINERUST_BENCH=30 cargo run --release
 | `MINERUST_GOD_RAYS=quarter\|half\|full` | Overrides the saved god-rays resolution for this run |
 | `MINERUST_BENCH_SHADOWS=off` | Disables sun shadows for the run without saving the setting |
 | `MINERUST_AA=taa\|4x\|2x\|off` | Overrides the saved anti-aliasing for this run (A/B comparisons) |
+
+The GPU line splits `opaque` into the depth prepass, the shadow mask, the
+GI passes and the terrain shading pass (the in-game overlay shows the same
+split).
 
 For a reliable A/B comparison run each variant at least twice: run-to-run
 noise is around 0.2 ms, and laptop GPUs drift with temperature.
@@ -104,6 +110,13 @@ Per-pass times are written to `trace/BASE/D3DPERF_EVENTS.xls` and metrics to
   in normal play. Compare runs with each other, not with the in-game overlay.
 - After an optimisation the same frame number is reached sooner, with less of
   the world loaded; check that draw counts match before comparing runs.
+
+## Shipped builds
+
+`cargo build --profile dist` is `release` with full (fat) LTO and no debug
+info. Meshing runs about 10 % and world generation about 3 % faster, at
+roughly twice the link time, so the release workflow uses it while
+day-to-day `--release` builds keep thin LTO.
 
 ## CPU profiling
 

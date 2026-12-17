@@ -300,6 +300,37 @@ fn shadow_table() -> &'static [bool; 256] {
     })
 }
 
+/// Per-block flags of [`block_flags`]: casts a sun shadow.
+const FLAG_SHADOW: u8 = 1;
+/// Stained glass that tints sunlight ([`glass_planes`]).
+const FLAG_GLASS: u8 = 2;
+/// Emits block light ([`column_lights`]).
+const FLAG_LIGHT: u8 = 4;
+
+/// [`FLAG_SHADOW`], [`FLAG_GLASS`] and [`FLAG_LIGHT`] for every block id, so
+/// one pass over a column finds its occluders and whether it holds any glass
+/// or emitters at all (almost no column does).
+fn block_flags() -> &'static [u8; 256] {
+    static TABLE: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [0u8; 256];
+        for block in BlockType::all() {
+            let mut flags = 0;
+            if casts_shadow(block) {
+                flags |= FLAG_SHADOW;
+            }
+            if block.glass_palette_index().unwrap_or(0) != 0 {
+                flags |= FLAG_GLASS;
+            }
+            if block.light_emission_color() != [0; 3] {
+                flags |= FLAG_LIGHT;
+            }
+            table[block.index()] = flags;
+        }
+        table
+    })
+}
+
 /// Index of block column `(lx, lz)` within a slot.
 #[inline]
 pub fn column_index(lx: i32, lz: i32) -> usize {
@@ -317,6 +348,10 @@ pub struct ColumnBits {
     pub words: Vec<u32>,
     /// One past the highest occluding block (0 if none).
     pub max_y: i32,
+    /// The column holds stained glass ([`glass_planes`] is not empty).
+    pub has_glass: bool,
+    /// The column holds light-emitting blocks ([`column_lights`] lists some).
+    pub has_lights: bool,
 }
 
 impl ColumnBits {
@@ -343,10 +378,14 @@ pub fn glass_planes(chunk: &Chunk) -> Option<(Vec<u32>, u32)> {
         top = top.max(y as u32 + 1);
     };
     // Palette index per block id, 0 for everything that does not tint.
-    let mut codes = [0u8; 256];
-    for block in BlockType::all() {
-        codes[block.index()] = block.glass_palette_index().unwrap_or(0);
-    }
+    static CODES: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+    let codes = CODES.get_or_init(|| {
+        let mut codes = [0u8; 256];
+        for block in BlockType::all() {
+            codes[block.index()] = block.glass_palette_index().unwrap_or(0);
+        }
+        codes
+    });
     for (sy, sub) in chunk.subchunks.iter().enumerate() {
         if sub.is_empty {
             continue;
@@ -456,7 +495,9 @@ pub fn column_lights(chunk: &Chunk) -> Vec<u32> {
 /// Builds the occupancy bits and height pyramid of a chunk column.
 pub fn column_bits(chunk: &Chunk) -> ColumnBits {
     let mut words = vec![0u32; WORDS_PER_SLOT];
-    let table = shadow_table();
+    let flags = block_flags();
+    // Union of the flags of every block in the column.
+    let mut seen = 0u8;
     let set = |words: &mut [u32], lx: i32, y: i32, lz: i32| {
         words[column_index(lx, lz) * COLUMN_WORDS + (y / 32) as usize] |= 1 << (y % 32);
     };
@@ -467,6 +508,7 @@ pub fn column_bits(chunk: &Chunk) -> ColumnBits {
         let base_y = sy as i32 * SUBCHUNK_HEIGHT;
         match sub.storage() {
             SubChunkStorage::Uniform(block) => {
+                seen |= flags[block.index()];
                 if casts_shadow(*block) {
                     for lz in 0..CHUNK_SIZE {
                         for lx in 0..CHUNK_SIZE {
@@ -488,7 +530,9 @@ pub fn column_bits(chunk: &Chunk) -> ColumnBits {
                     for ly in 0..SUBCHUNK_HEIGHT {
                         let bit = 1u32 << (shift + ly);
                         for lz in 0..CHUNK_SIZE {
-                            if table[blocks[index].index()] {
+                            let block_flags = flags[blocks[index].index()];
+                            seen |= block_flags;
+                            if block_flags & FLAG_SHADOW != 0 {
                                 words[column_index(lx, lz) * COLUMN_WORDS + word] |= bit;
                             }
                             index += 1;
@@ -540,7 +584,12 @@ pub fn column_bits(chunk: &Chunk) -> ColumnBits {
             words[BIT_WORDS + column] = height | materials;
         }
     }
-    ColumnBits { words, max_y }
+    ColumnBits {
+        words,
+        max_y,
+        has_glass: seen & FLAG_GLASS != 0,
+        has_lights: seen & FLAG_LIGHT != 0,
+    }
 }
 
 /// Far height field of a chunk column ([`FAR_HEIGHTS_PER_SLOT`] words):
@@ -754,8 +803,57 @@ impl FarGrid {
     /// column so a stale version can never overwrite a newer one.
     fn queue_upload(&mut self, center_cx: i32, center_cz: i32, cx: i32, cz: i32, version: u64) {
         self.pending.retain(|&(_, px, pz, _)| px != cx || pz != cz);
+        self.push_upload(center_cx, center_cz, cx, cz, version);
+    }
+
+    /// Queues a column known not to be pending (the full-window rescan
+    /// starts from an empty queue and visits each column once). Skipping
+    /// the dedupe scan keeps the rescan linear instead of quadratic in the
+    /// number of queued columns.
+    fn push_upload(&mut self, center_cx: i32, center_cz: i32, cx: i32, cz: i32, version: u64) {
         let d = (cx - center_cx).abs().max((cz - center_cz).abs());
         self.pending.push((d, cx, cz, version));
+    }
+
+    /// Queues or clears the window's columns reported in `dirty`.
+    fn apply_dirty(
+        &mut self,
+        queue: &wgpu::Queue,
+        world: &World,
+        center_cx: i32,
+        center_cz: i32,
+        reflections: bool,
+        dirty: &FxHashSet<(i32, i32)>,
+    ) {
+        for &(cx, cz) in dirty {
+            if !Self::in_window(center_cx, center_cz, cx, cz) {
+                continue;
+            }
+            let index = Self::slot_index(cx, cz);
+            match world.chunks.get(&(cx, cz)) {
+                Some(chunk) => {
+                    let version = column_version(chunk);
+                    let slot = self.slots[index];
+                    if slot.tag != (cx, cz)
+                        || slot.version != version
+                        || (reflections && !slot.materials_valid)
+                    {
+                        self.queue_upload(center_cx, center_cz, cx, cz, version);
+                    }
+                }
+                None if self.slots[index].tag == (cx, cz) => {
+                    self.slots[index] = FarSlot {
+                        tag: (EMPTY_TAG, EMPTY_TAG),
+                        version: 0,
+                        max_y: 0,
+                        materials_valid: false,
+                    };
+                    self.write_tag(queue, index, [EMPTY_TAG, EMPTY_TAG, 0, 0]);
+                    self.params_dirty = true;
+                }
+                None => {}
+            }
+        }
     }
 
     fn write_tag(&self, queue: &wgpu::Queue, index: usize, tag: [i32; 4]) {
@@ -811,11 +909,32 @@ impl FarGrid {
             // Changes while disabled were not applied; rescan on re-enable.
             self.last_center = None;
         } else if self.last_center != Some((center_cx, center_cz)) {
-            self.last_center = Some((center_cx, center_cz));
-            self.pending.clear();
+            // A window that moved by less than its size keeps the columns it
+            // shares with the old one: those were reconciled before, and
+            // their edits arrive through `dirty`. Only the strips that
+            // entered are looked up (a full scan is 4096 scattered chunk
+            // lookups, about a millisecond, on every chunk crossing).
+            let previous = self.last_center.replace((center_cx, center_cz));
+            let shifted = previous.filter(|&(px, pz)| {
+                (px - center_cx).abs() < FAR_GRID_CHUNKS && (pz - center_cz).abs() < FAR_GRID_CHUNKS
+            });
+            if shifted.is_some() {
+                // Queued columns that left would land in a slot now owned
+                // by another column; the rest are re-prioritised.
+                self.pending.retain_mut(|entry| {
+                    let (_, cx, cz, _) = *entry;
+                    entry.0 = (cx - center_cx).abs().max((cz - center_cz).abs());
+                    Self::in_window(center_cx, center_cz, cx, cz)
+                });
+            } else {
+                self.pending.clear();
+            }
             let half = FAR_GRID_CHUNKS / 2;
             for cx in center_cx - half..center_cx + half {
                 for cz in center_cz - half..center_cz + half {
+                    if shifted.is_some_and(|(px, pz)| Self::in_window(px, pz, cx, cz)) {
+                        continue;
+                    }
                     let index = Self::slot_index(cx, cz);
                     match world.chunks.get(&(cx, cz)) {
                         Some(chunk) => {
@@ -825,7 +944,8 @@ impl FarGrid {
                                 || slot.version != version
                                 || (reflections && !slot.materials_valid)
                             {
-                                self.queue_upload(center_cx, center_cz, cx, cz, version);
+                                // Not queued: it was outside the old window.
+                                self.push_upload(center_cx, center_cz, cx, cz, version);
                             }
                         }
                         None if self.slots[index].tag != (EMPTY_TAG, EMPTY_TAG) => {
@@ -838,36 +958,12 @@ impl FarGrid {
                     }
                 }
             }
-        } else {
-            for &(cx, cz) in dirty {
-                if !Self::in_window(center_cx, center_cz, cx, cz) {
-                    continue;
-                }
-                let index = Self::slot_index(cx, cz);
-                match world.chunks.get(&(cx, cz)) {
-                    Some(chunk) => {
-                        let version = column_version(chunk);
-                        let slot = self.slots[index];
-                        if slot.tag != (cx, cz)
-                            || slot.version != version
-                            || (reflections && !slot.materials_valid)
-                        {
-                            self.queue_upload(center_cx, center_cz, cx, cz, version);
-                        }
-                    }
-                    None if self.slots[index].tag == (cx, cz) => {
-                        self.slots[index] = FarSlot {
-                            tag: (EMPTY_TAG, EMPTY_TAG),
-                            version: 0,
-                            max_y: 0,
-                            materials_valid: false,
-                        };
-                        self.write_tag(queue, index, [EMPTY_TAG, EMPTY_TAG, 0, 0]);
-                        self.params_dirty = true;
-                    }
-                    None => {}
-                }
+            if shifted.is_some() {
+                // Edits this frame to the columns the windows share.
+                self.apply_dirty(queue, world, center_cx, center_cz, reflections, dirty);
             }
+        } else {
+            self.apply_dirty(queue, world, center_cx, center_cz, reflections, dirty);
         }
 
         if shadows || reflections {
@@ -1161,6 +1257,14 @@ impl ShadowGrid {
     /// column so a stale version can never overwrite a newer one.
     fn queue_upload(&mut self, center_cx: i32, center_cz: i32, cx: i32, cz: i32, version: u64) {
         self.pending.retain(|&(_, px, pz, _)| px != cx || pz != cz);
+        self.push_upload(center_cx, center_cz, cx, cz, version);
+    }
+
+    /// Queues a column known not to be pending (the full-window rescan
+    /// starts from an empty queue and visits each column once). Skipping
+    /// the dedupe scan keeps the rescan linear instead of quadratic in the
+    /// number of queued columns.
+    fn push_upload(&mut self, center_cx: i32, center_cz: i32, cx: i32, cz: i32, version: u64) {
         let d = (cx - center_cx).abs().max((cz - center_cz).abs());
         self.pending.push((d, cx, cz, version));
     }
@@ -1228,7 +1332,7 @@ impl ShadowGrid {
                                 let version = column_version(chunk);
                                 let slot = self.slots[index];
                                 if slot.tag != (cx, cz) || slot.version != version {
-                                    self.queue_upload(center_cx, center_cz, cx, cz, version);
+                                    self.push_upload(center_cx, center_cz, cx, cz, version);
                                 }
                             }
                             None if self.slots[index].tag != (EMPTY_TAG, EMPTY_TAG) => {
@@ -1312,7 +1416,8 @@ impl ShadowGrid {
                 }
                 // Stained glass: upload its planes, or wipe the planes of a
                 // slot that held glass (this column or the one it replaced).
-                let glass = glass_planes(chunk);
+                // Both extra scans only run for the rare columns that need them.
+                let glass = if column.has_glass { glass_planes(chunk) } else { None };
                 let had_glass = self.slots[index].has_glass;
                 let glass_offset = ((GLASS_OFFSET + index * GLASS_WORDS_PER_SLOT) * 4) as u64;
                 let glass_top = match &glass {
@@ -1336,7 +1441,11 @@ impl ShadowGrid {
                 queue.write_buffer(
                     &self.bits,
                     ((LIGHTS_OFFSET + index * LIGHT_WORDS_PER_SLOT) * 4) as u64,
-                    bytemuck::cast_slice(&column_lights(chunk)),
+                    bytemuck::cast_slice(&if column.has_lights {
+                        column_lights(chunk)
+                    } else {
+                        vec![0u32; LIGHT_WORDS_PER_SLOT]
+                    }),
                 );
                 self.slots[index] = Slot {
                     tag: (cx, cz),

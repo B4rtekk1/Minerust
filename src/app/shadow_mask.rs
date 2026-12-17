@@ -321,18 +321,33 @@ impl ShadowMask {
 
     /// Records the trace and edge-refine passes. Must run after the depth
     /// resolve and before the terrain shading pass.
-    pub fn encode(&self, encoder: &mut wgpu::CommandEncoder) {
+    /// `timestamps` writes the start of the first pass and the end of the
+    /// last one into the given query slots (GPU profiler).
+    pub fn encode(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        timestamps: Option<(&wgpu::QuerySet, u32, u32)>,
+    ) {
         // Empty ray list: workgroup count x and the pixel count back to 0.
         encoder.clear_buffer(&self.ray_args, 0, Some(4));
         encoder.clear_buffer(&self.ray_count, 0, None);
         let coarse = [self.size[0].div_ceil(2), self.size[1].div_ceil(2)];
-        for (label, pipeline, bind_group, size) in [
+        for (i, (label, pipeline, bind_group, size)) in [
             ("Shadow Mask Trace", &self.trace_pipeline, &self.trace_bind_group, coarse),
             ("Shadow Mask Refine", &self.refine_pipeline, &self.refine_bind_group, self.size),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(label),
-                timestamp_writes: None,
+                timestamp_writes: timestamps.filter(|_| i == 0).map(|(query_set, start, _)| {
+                    wgpu::ComputePassTimestampWrites {
+                        query_set,
+                        beginning_of_pass_write_index: Some(start),
+                        end_of_pass_write_index: None,
+                    }
+                }),
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bind_group, &[]);
@@ -341,7 +356,11 @@ impl ShadowMask {
         // Only the pixels `refine` listed, packed densely (64 per group).
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Shadow Mask Rays"),
-            timestamp_writes: None,
+            timestamp_writes: timestamps.map(|(query_set, _, end)| wgpu::ComputePassTimestampWrites {
+                query_set,
+                beginning_of_pass_write_index: None,
+                end_of_pass_write_index: Some(end),
+            }),
         });
         pass.set_pipeline(&self.rays_pipeline);
         pass.set_bind_group(0, &self.rays_bind_group, &[]);

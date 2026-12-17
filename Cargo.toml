@@ -10,6 +10,14 @@ lto = "thin"
 codegen-units = 1
 incremental = false
 
+# Shipped builds (release workflow): full cross-crate LTO makes meshing about
+# 10 % and world generation about 3 % faster than `release`, for roughly twice
+# the link time, so day-to-day `--release` builds keep thin LTO.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+debug = false
+
 [dependencies]
 directories = "6.0.0"
 wgpu = "30.0.1"

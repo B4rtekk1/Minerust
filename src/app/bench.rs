@@ -8,7 +8,8 @@
 //! `MINERUST_AUTOSTART`), the camera flies a fixed curving path over the
 //! terrain at `MINERUST_BENCH_SPEED` blocks per second (default 20, faster
 //! than sprinting), which keeps chunk generation, meshing, uploads and
-//! unloading busy. When the time is up the game prints per-section frame
+//! unloading busy (`MINERUST_BENCH_ALTITUDE`, default 6, sets the height
+//! above the terrain). When the time is up the game prints per-section frame
 //! statistics and the worst frames broken down by section, then exits.
 //!
 //! `MINERUST_BENCH_VIEW=path` with `MINERUST_BENCH_PATH=x0,y0,z0,x1,y1,z1`
@@ -68,6 +69,12 @@ pub struct Bench {
     capture: Option<String>,
     duration: f32,
     speed: f32,
+    /// Height above the terrain (`MINERUST_BENCH_ALTITUDE`); the default
+    /// depends on the scenario.
+    altitude: Option<f32>,
+    /// Horizon view: turn rate in radians per second
+    /// (`MINERUST_BENCH_TURN`, degrees per second), instead of one circle.
+    turn_rate: Option<f32>,
     horizon: bool,
     /// Room test scene: the floor height once built.
     room: Option<Option<i32>>,
@@ -157,6 +164,11 @@ impl Bench {
             });
         let sun_angle = std::env::var("MINERUST_SUN_ANGLE").ok().and_then(|s| s.parse().ok());
         let speed = if path.is_some() && std::env::var("MINERUST_BENCH_SPEED").is_err() { 16.0 } else { speed };
+        let altitude = std::env::var("MINERUST_BENCH_ALTITUDE").ok().and_then(|s| s.parse().ok());
+        let turn_rate = std::env::var("MINERUST_BENCH_TURN")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .map(f32::to_radians);
         let fps = std::env::var("MINERUST_BENCH_FPS").ok().and_then(|s| s.parse().ok()).unwrap_or(60.0);
         Some(Self {
             path,
@@ -165,6 +177,8 @@ impl Bench {
             capture: None,
             duration,
             speed,
+            altitude,
+            turn_rate,
             horizon,
             room,
             fixed_pose,
@@ -289,11 +303,15 @@ impl Bench {
             let mut frame: Vec<f32> = gpu.iter().map(|p| p.frame_ms).collect();
             frame.sort_by(f32::total_cmp);
             out += &format!(
-                "\nGPU (ms, avg)  frame {:.2} (p99 {:.2})  cull {:.2}  opaque {:.2}  depth resolve {:.2}  hi-z {:.2}  water {:.2}  taa {:.2}  bloom+exposure {:.2}  god rays {:.2}  composite {:.2}  ui {:.2}  text {:.2}\n",
+                "\nGPU (ms, avg)  frame {:.2} (p99 {:.2})  cull {:.2}  opaque {:.2} (prepass {:.2}, shadow mask {:.2}, gi {:.2}, shading {:.2})  depth resolve {:.2}  hi-z {:.2}  water {:.2}  taa {:.2}  bloom+exposure {:.2}  god rays {:.2}  composite {:.2}  ui {:.2}  text {:.2}\n",
                 avg(|p| p.frame_ms),
                 percentile(&frame, 0.99),
                 avg(|p| p.cull_ms),
                 avg(|p| p.opaque_ms),
+                avg(|p| p.prepass_ms),
+                avg(|p| p.shadow_mask_ms),
+                avg(|p| p.gi_ms),
+                avg(|p| p.shading_ms),
                 avg(|p| p.depth_resolve_ms),
                 avg(|p| p.hiz_ms),
                 avg(|p| p.water_ms),
@@ -436,11 +454,17 @@ impl State {
             // measured part, looking slightly below the horizon.
             let ground = self.world.read().get_terrain_height(origin.x as i32, origin.z as i32);
             self.camera.position =
-                glam::Vec3::new(origin.x, ground.max(minerust::SEA_LEVEL) as f32 + 35.0, origin.z);
+                glam::Vec3::new(origin.x, ground.max(minerust::SEA_LEVEL) as f32 + bench.altitude.unwrap_or(35.0), origin.z);
             self.camera.velocity = glam::Vec3::ZERO;
-            let turn = ((t - HORIZON_WARMUP_SECONDS).max(0.0)
-                / (bench.duration - HORIZON_WARMUP_SECONDS).max(1.0))
-                * std::f32::consts::TAU;
+            let turn = match bench.turn_rate {
+                // Mouse-like turning: a fixed rate (radians per second).
+                Some(rate) => (t - HORIZON_WARMUP_SECONDS).max(0.0) * rate,
+                None => {
+                    ((t - HORIZON_WARMUP_SECONDS).max(0.0)
+                        / (bench.duration - HORIZON_WARMUP_SECONDS).max(1.0))
+                        * std::f32::consts::TAU
+                }
+            };
             self.camera.yaw = turn;
             self.camera.pitch = -0.12;
             self.mouse_captured = true;
@@ -452,7 +476,7 @@ impl State {
         let x = origin.x + bench.speed * t;
         let z = origin.z + (t * 0.25).sin() * 60.0;
         let ground = self.world.read().get_terrain_height(x.floor() as i32, z.floor() as i32);
-        self.camera.position = glam::Vec3::new(x, ground.max(minerust::SEA_LEVEL) as f32 + 6.0, z);
+        self.camera.position = glam::Vec3::new(x, ground.max(minerust::SEA_LEVEL) as f32 + bench.altitude.unwrap_or(6.0), z);
         self.camera.velocity = glam::Vec3::ZERO;
         self.camera.yaw = (t * 0.25).cos() * 0.6;
         self.camera.pitch = -0.2;

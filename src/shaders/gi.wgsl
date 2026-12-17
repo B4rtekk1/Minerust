@@ -204,6 +204,18 @@ fn world_at(pixel: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
     return vec4<f32>(h.xyz / h.w, 1.0);
 }
 
+/// Pull-back (fraction of the camera vector) that moves a point rebuilt
+/// from the depth buffer out of the surface it lies on. With standard depth
+/// and a 0.1 near plane, a depth one rounding step away from the truth is
+/// about 6e-7 * d² blocks off along the view ray, so the error grows with
+/// the square of the distance; the f32 matrix multiply adds as much again.
+/// 1e-4 * d alone was too little beyond ~200 blocks: seen from high up the
+/// rebuilt points sank into the terrain on some jitter phases, and the
+/// shadow rays starting there darkened the whole traced range for a frame.
+fn depth_pullback(to_camera: vec3<f32>) -> f32 {
+    return 1e-4 + 3e-6 * length(to_camera);
+}
+
 fn footprint(c: vec3<f32>, lo: vec4<f32>, hi: vec4<f32>) -> vec3<f32> {
     let d_hi = hi.xyz - c;
     let d_lo = c - lo.xyz;
@@ -227,7 +239,7 @@ fn surface_at(pixel: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
     // reconstruct it from depth differences only where it is missing.
     let code = textureLoad(scene_depth, clamp(pixel, vec2<i32>(0), size - vec2<i32>(1)), 0).g;
     if code >= 0.5 && code <= 6.5 {
-        return vec4<f32>(c.xyz + to_camera * 1e-4, round(code));
+        return vec4<f32>(c.xyz + to_camera * depth_pullback(to_camera), round(code));
     }
     let dx = footprint(c.xyz, world_at(pixel - vec2<i32>(1, 0), size), world_at(pixel + vec2<i32>(1, 0), size));
     let dy = footprint(c.xyz, world_at(pixel - vec2<i32>(0, 1), size), world_at(pixel + vec2<i32>(0, 1), size));
@@ -247,7 +259,7 @@ fn surface_at(pixel: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
     if dot(normal, to_camera) < 0.0 {
         normal = -normal;
     }
-    return vec4<f32>(c.xyz + to_camera * 1e-4, f32(normal_index(normal) + 1u));
+    return vec4<f32>(c.xyz + to_camera * depth_pullback(to_camera), f32(normal_index(normal) + 1u));
 }
 
 /// `true` when two face planes (normal index + 1, offset) are the same.
@@ -472,8 +484,14 @@ fn unit_float(v: u32) -> f32 {
 
 /// Initial candidates per reservoir.
 const RESTIR_CANDIDATES: i32 = 8;
-/// Temporal M cap, as a multiple of the initial candidate count.
-const RESTIR_TEMPORAL_CAP: f32 = 20.0;
+/// Temporal M cap, as a multiple of the initial candidate count. Kept low:
+/// reuse is biased dark (samples are shared across pixels that see
+/// different occluders), and the bias grows with the history length. At
+/// 20 a standing camera built up far more history than a moving one, so
+/// emitter light dimmed by ~2 % whenever the camera moved and came back
+/// when it stopped (pumping); at 2 still and moving frames match and the
+/// GI noise is lower too (path test: moving error −25 %).
+const RESTIR_TEMPORAL_CAP: f32 = 2.0;
 /// Neighbours merged per spatial iteration.
 const RESTIR_SPATIAL_TAPS: i32 = 5;
 /// Spatial reuse radius in half-resolution samples (30 full-res pixels).

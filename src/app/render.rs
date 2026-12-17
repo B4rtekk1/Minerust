@@ -19,7 +19,7 @@ use crate::ui::menu::{
 };
 
 use super::init::frustum_planes_to_array;
-use super::state::State;
+use super::state::{MenuGeometryCache, MenuGeometryKey, MenuTextSignature, State};
 
 #[derive(Debug)]
 pub enum RenderError {
@@ -83,6 +83,68 @@ fn collect_visible_columns(
             out.push((cx, cz));
         }
     }
+}
+
+fn rewrite_menu_geometry(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    cache: &mut Option<MenuGeometryCache>,
+    key: MenuGeometryKey,
+    vertices: &[Vertex],
+    indices: &[u32],
+) {
+    if let Some(existing) = cache.as_mut() {
+        if existing.vertex_capacity < vertices.len() {
+            let capacity = vertices.len().next_power_of_two().max(64);
+            existing.vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Menu Geometry VB"),
+                size: (capacity * size_of::<Vertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            existing.vertex_capacity = capacity;
+        }
+        if existing.index_capacity < indices.len() {
+            let capacity = indices.len().next_power_of_two().max(96);
+            existing.index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Menu Geometry IB"),
+                size: (capacity * size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            existing.index_capacity = capacity;
+        }
+        queue.write_buffer(&existing.vertex_buffer, 0, bytemuck::cast_slice(vertices));
+        queue.write_buffer(&existing.index_buffer, 0, bytemuck::cast_slice(indices));
+        existing.key = key;
+        existing.num_indices = indices.len() as u32;
+        return;
+    }
+
+    let vertex_capacity = vertices.len().next_power_of_two().max(64);
+    let index_capacity = indices.len().next_power_of_two().max(96);
+    let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Menu Geometry VB"),
+        size: (vertex_capacity * size_of::<Vertex>()) as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Menu Geometry IB"),
+        size: (index_capacity * size_of::<u32>()) as u64,
+        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&vertex_buffer, 0, bytemuck::cast_slice(vertices));
+    queue.write_buffer(&index_buffer, 0, bytemuck::cast_slice(indices));
+    *cache = Some(MenuGeometryCache {
+        key,
+        vertex_buffer,
+        index_buffer,
+        vertex_capacity,
+        index_capacity,
+        num_indices: indices.len() as u32,
+    });
 }
 
 impl State {
@@ -325,7 +387,16 @@ impl State {
 
         // Inverse view-projection is used by the composite / water shaders to
         // reconstruct world-space positions from screen-space depth samples.
-        let inv_view_proj = view_proj.inverse();
+        // Inverted in f64: positions are reconstructed from depths close
+        // to 1 (standard depth, near plane 0.1), where the f32 inverse's
+        // rounding error shifted every reconstructed point along the view
+        // ray by a few hundredths of a block, the same way for the whole
+        // frame. Seen from high up, one of the 16 jitter matrices put the
+        // shadow mask's ray origins inside the terrain and the whole traced
+        // range went dark for a frame (flicker every 16 frames).
+        let inv_view_proj = (jitter.as_dmat4() * proj.as_dmat4() * view_mat.as_dmat4())
+            .inverse()
+            .as_mat4();
         let inv_view_proj_array: [[f32; 4]; 4] = inv_view_proj.to_cols_array_2d();
 
         let eye_pos = self.camera.eye_position();
@@ -404,35 +475,35 @@ impl State {
         // cheap, so they get their own, larger budget and do not use up the
         // per-frame request budget.
         let mut requested = 0;
+        let world = std::sync::Arc::clone(&self.world);
+        let world = world.read();
         for _ in 0..MAX_MESH_BUILDS_PER_FRAME * 8 {
             if requested >= MAX_MESH_BUILDS_PER_FRAME {
                 break;
             }
-            let Some(key) = self.pop_dirty_mesh() else {
+            let Some(key) = self.dirty_mesh_queue.pop_front() else {
                 break;
             };
-            // One read lock covers both checks: the entry may have been
+            self.dirty_mesh_queued.remove(&key);
+            // One read lock covers the whole batch: the entry may have been
             // rebuilt synchronously after it was queued, and meshing against a
             // missing neighbour would bake in fake boundary faces and wrong
             // sky light (the light snapshot spans all eight neighbours,
             // diagonals included). Skipping it is safe because inserting the
             // neighbour dirties this subchunk again.
-            let ready = {
-                let world = self.world.read();
-                let still_dirty = world
-                    .chunks
-                    .get(&(key.chunk_x, key.chunk_z))
-                    .and_then(|chunk| chunk.subchunks.get(key.subchunk_y as usize))
-                    .is_some_and(|subchunk| subchunk.mesh_dirty && !subchunk.is_empty);
-                still_dirty
-                    && (-1..=1).all(|dx| {
-                        (-1..=1).all(|dz| {
-                            world
-                                .chunks
-                                .contains_key(&(key.chunk_x + dx, key.chunk_z + dz))
-                        })
+            let still_dirty = world
+                .chunks
+                .get(&(key.chunk_x, key.chunk_z))
+                .and_then(|chunk| chunk.subchunks.get(key.subchunk_y as usize))
+                .is_some_and(|subchunk| subchunk.mesh_dirty && !subchunk.is_empty);
+            let ready = still_dirty
+                && (-1..=1).all(|dx| {
+                    (-1..=1).all(|dz| {
+                        world
+                            .chunks
+                            .contains_key(&(key.chunk_x + dx, key.chunk_z + dz))
                     })
-            };
+                });
             if !ready {
                 continue;
             }
@@ -442,11 +513,14 @@ impl State {
             {
                 // The bounded worker channel is full.  Retain the work for a
                 // later frame instead of falling back to a global re-scan.
-                self.requeue_dirty_mesh_front(key);
+                if self.dirty_mesh_queued.insert(key) {
+                    self.dirty_mesh_queue.push_front(key);
+                }
                 break;
             }
             requested += 1;
         }
+        drop(world);
         self.frame_profile.render_chunk_scan_ms = section_start.elapsed().as_secs_f32() * 1000.0;
         self.frame_profile.mesh_request_submit_ms = 0.0;
         self.frame_profile.frame_preparation_ms =
@@ -542,7 +616,7 @@ impl State {
                     wgpu::RenderPassTimestampWrites {
                         query_set,
                         beginning_of_pass_write_index: Some(2),
-                        end_of_pass_write_index: None,
+                        end_of_pass_write_index: Some(22),
                     }
                 }),
                 ..Default::default()
@@ -620,13 +694,23 @@ impl State {
                 write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 6, 7);
             }
 
-            self.shadow_mask.encode(&mut encoder);
-            self.gi
-                .encode(&self.queue, &mut encoder, view_proj, eye_pos);
+            self.shadow_mask.encode(
+                &mut encoder,
+                timestamp_query_set.as_ref().map(|query_set| (query_set, 23, 24)),
+            );
+            self.gi.encode(
+                &self.queue,
+                &mut encoder,
+                view_proj,
+                eye_pos,
+                timestamp_query_set.as_ref().map(|query_set| (query_set, 25, 26)),
+            );
         } else {
             self.hiz_valid = false;
             write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 4, 5);
             write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 6, 7);
+            write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 23, 24);
+            write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 25, 26);
         }
 
         // ── Opaque shading pass ───────────────────────────────────────────── //
@@ -668,7 +752,7 @@ impl State {
                 timestamp_writes: timestamp_query_set.as_ref().map(|query_set| {
                     wgpu::RenderPassTimestampWrites {
                         query_set,
-                        beginning_of_pass_write_index: None,
+                        beginning_of_pass_write_index: Some(27),
                         end_of_pass_write_index: Some(3),
                     }
                 }),
@@ -950,7 +1034,7 @@ impl State {
             if menu_visible {
                 let context = MenuContext {
                     has_world: self.has_entered_world,
-                    save_available: std::path::Path::new(minerust::DEFAULT_WORLD_FILE).exists(),
+                    save_available: self.save_available,
                 };
                 let layout = MenuLayout::new(
                     self.config.width,
@@ -962,30 +1046,42 @@ impl State {
                     .cursor_position
                     .and_then(|(x, y)| layout.hit_test(x, y));
                 let selected = self.menu_state.selected_action(&layout);
-                let (vertices, indices) = build_menu_geometry(
-                    self.config.width,
-                    self.config.height,
-                    &layout,
-                    hovered.or(selected),
-                    self.menu_state.selected_field,
-                );
-                let menu_vb = self
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("Menu Geometry VB"),
-                        contents: bytemuck::cast_slice(&vertices),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    });
-                let menu_ib = self
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("Menu Geometry IB"),
-                        contents: bytemuck::cast_slice(&indices),
-                        usage: wgpu::BufferUsages::INDEX,
-                    });
-                ui_pass.set_vertex_buffer(0, menu_vb.slice(..));
-                ui_pass.set_index_buffer(menu_ib.slice(..), wgpu::IndexFormat::Uint32);
-                ui_pass.draw_indexed(0..indices.len() as u32, 0, 0..1);
+                let active = hovered.or(selected);
+                let key = MenuGeometryKey {
+                    width: self.config.width,
+                    height: self.config.height,
+                    screen: self.menu_state.screen,
+                    has_world: self.has_entered_world,
+                    save_available: self.save_available,
+                    active,
+                    focused: self.menu_state.selected_field,
+                };
+                if self
+                    .menu_geometry_cache
+                    .as_ref()
+                    .is_none_or(|cache| cache.key != key)
+                {
+                    let (vertices, indices) = build_menu_geometry(
+                        self.config.width,
+                        self.config.height,
+                        &layout,
+                        active,
+                        self.menu_state.selected_field,
+                    );
+                    rewrite_menu_geometry(
+                        &self.device,
+                        &self.queue,
+                        &mut self.menu_geometry_cache,
+                        key,
+                        &vertices,
+                        &indices,
+                    );
+                }
+                if let Some(cache) = &self.menu_geometry_cache {
+                    ui_pass.set_vertex_buffer(0, cache.vertex_buffer.slice(..));
+                    ui_pass.set_index_buffer(cache.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    ui_pass.draw_indexed(0..cache.num_indices, 0, 0..1);
+                }
             } else {
                 // --- Inventory overlay ---
                 if self.inventory_open {
@@ -1267,10 +1363,14 @@ impl State {
                 let update_children_ms = profile.update_children_ms();
                 let gpu_text = if let Some(gpu) = self.gpu_frame_profile {
                     format!(
-                        "GPU frame: {:.2} ms\n  Cull: {:.2} ms\n  Opaque: {:.2} ms\n  Depth resolve: {:.2} ms\n  Hi-Z: {:.2} ms\n  Water: {:.2} ms\n  TAA: {:.2} ms\n  Bloom + exposure: {:.2} ms\n  God rays ({}): {:.2} ms\n  Composite: {:.2} ms\n  UI: {:.2} ms\n  Text: {:.2} ms\n\n",
+                        "GPU frame: {:.2} ms\n  Cull: {:.2} ms\n  Opaque: {:.2} ms\n    Prepass: {:.2} ms\n    Shadow mask: {:.2} ms\n    GI: {:.2} ms\n    Shading: {:.2} ms\n  Depth resolve: {:.2} ms\n  Hi-Z: {:.2} ms\n  Water: {:.2} ms\n  TAA: {:.2} ms\n  Bloom + exposure: {:.2} ms\n  God rays ({}): {:.2} ms\n  Composite: {:.2} ms\n  UI: {:.2} ms\n  Text: {:.2} ms\n\n",
                         gpu.frame_ms,
                         gpu.cull_ms,
                         gpu.opaque_ms,
+                        gpu.prepass_ms,
+                        gpu.shadow_mask_ms,
+                        gpu.gi_ms,
+                        gpu.shading_ms,
                         gpu.depth_resolve_ms,
                         gpu.hiz_ms,
                         gpu.water_ms,
@@ -1422,7 +1522,7 @@ impl State {
             if menu_visible {
                 let context = MenuContext {
                     has_world: self.has_entered_world,
-                    save_available: std::path::Path::new(minerust::DEFAULT_WORLD_FILE).exists(),
+                    save_available: self.save_available,
                 };
                 let no_save_message = !context.save_available
                     && matches!(self.menu_state.screen, MenuScreen::Main | MenuScreen::Pause);
@@ -1518,12 +1618,16 @@ impl State {
                 // Stack counts are ordinary Glyphon text, so inventory uses
                 // the same Windows-backed UI font as every other label.
                 if self.inventory_open {
-                    let counts: Vec<(usize, u16)> = (0..36)
-                        .filter_map(|slot| {
-                            self.inventory.get_flat(slot).map(|item| (slot, item.count))
-                        })
-                        .collect();
-                    while self.inventory_count_buffers.len() < counts.len() {
+                    self.inventory_count_slots.clear();
+                    self.inventory_count_counts.clear();
+                    for slot in 0..36 {
+                        if let Some(item) = self.inventory.get_flat(slot) {
+                            self.inventory_count_slots.push(slot);
+                            self.inventory_count_counts.push(item.count);
+                        }
+                    }
+                    let count = self.inventory_count_counts.len();
+                    while self.inventory_count_buffers.len() < count {
                         self.inventory_count_buffers.push(glyphon::Buffer::new(
                             &mut self.font_system,
                             Metrics::new(18.0, 20.0),
@@ -1533,13 +1637,13 @@ impl State {
                         self.config.width,
                         self.config.height,
                     );
-                    self.inventory_count_texts
-                        .resize(self.inventory_count_buffers.len(), String::new());
-                    for (index, (_, quantity)) in counts.iter().enumerate() {
-                        let text = quantity.to_string();
-                        if self.inventory_count_texts[index] == text {
+                    self.inventory_count_values.resize(count, None);
+                    for index in 0..count {
+                        let quantity = self.inventory_count_counts[index];
+                        if self.inventory_count_values[index] == Some(quantity) {
                             continue;
                         }
+                        let text = quantity.to_string();
                         let buffer = &mut self.inventory_count_buffers[index];
                         buffer.set_text(
                             &text,
@@ -1548,11 +1652,12 @@ impl State {
                             None,
                         );
                         buffer.shape_until_scroll(&mut self.font_system, false);
-                        self.inventory_count_texts[index] = text;
+                        self.inventory_count_values[index] = Some(quantity);
                     }
-                    for (index, (slot, _)) in counts.iter().enumerate() {
+                    for index in 0..count {
                         let buffer = &self.inventory_count_buffers[index];
-                        let (x, y, width, height) = layout.slot_rect(*slot);
+                        let slot = self.inventory_count_slots[index];
+                        let (x, y, width, height) = layout.slot_rect(slot);
                         text_areas.push(TextArea {
                             buffer,
                             left: x + width - 24.0,
@@ -1581,18 +1686,16 @@ impl State {
                     let gap = self.config.width as f32 * 0.002;
                     let total_width = slot_width * 9.0 + gap * 8.0;
                     let start_x = (self.config.width as f32 - total_width) * 0.5;
-                    // Fresh buffers start with an empty cache entry, which
-                    // matches their (empty) contents.
-                    self.hotbar_count_texts.resize(9, String::new());
+                    self.hotbar_count_values.resize(9, None);
                     for slot in 0..9 {
-                        let count = self
+                        let quantity = self
                             .inventory
                             .get_flat(27 + slot)
-                            .map(|stack| stack.count.to_string())
-                            .unwrap_or_default();
-                        if self.hotbar_count_texts[slot] == count {
+                            .map(|stack| stack.count);
+                        if self.hotbar_count_values[slot] == quantity {
                             continue;
                         }
+                        let count = quantity.map(|q| q.to_string()).unwrap_or_default();
                         let buffer = &mut self.hotbar_count_buffers[slot];
                         let count_attrs = self
                             .ui_font
@@ -1600,7 +1703,7 @@ impl State {
                             .weight(glyphon::Weight::BOLD);
                         buffer.set_text(&count, &count_attrs, Shaping::Advanced, None);
                         buffer.shape_until_scroll(&mut self.font_system, false);
-                        self.hotbar_count_texts[slot] = count;
+                        self.hotbar_count_values[slot] = quantity;
                     }
                     for slot in 0..9 {
                         let buffer = &self.hotbar_count_buffers[slot];
@@ -1880,10 +1983,43 @@ impl State {
         );
     }
 
+    /// Returns true when every input that affects the shaped menu text still
+    /// matches the buffers built on the previous menu frame.
+    fn menu_text_unchanged(&self) -> bool {
+        let Some(sig) = &self.menu_text_signature else {
+            return false;
+        };
+        let aa = self.graphics.anti_aliasing;
+        let aa_active = aa.sample_count() == self.msaa_samples
+            && (aa == super::graphics::AntiAliasing::Taa) == self.post.taa_enabled();
+        sig.width == self.config.width
+            && sig.height == self.config.height
+            && sig.screen == self.menu_state.screen
+            && sig.has_world == self.has_entered_world
+            && sig.save_available == self.save_available
+            && sig.server_address == self.menu_state.server_address
+            && sig.username == self.menu_state.username
+            && sig.selected_field == self.menu_state.selected_field
+            && sig.selected_all == self.menu_state.selected_all
+            && sig.error_message.as_deref() == self.menu_state.error_message.as_deref()
+            && sig.status_message.as_deref() == self.menu_state.status_message.as_deref()
+            && sig.present_mode == self.config.present_mode
+            && sig.water == self.graphics.water
+            && sig.anti_aliasing == aa
+            && sig.aa_active == aa_active
+            && sig.msaa_samples == self.msaa_samples
+            && sig.shadows == self.graphics.shadows
+            && sig.fog == self.game_options.fog
+            && sig.full_reflection_distance == self.game_options.full_reflection_distance
+    }
+
     pub fn prepare_menu_text(&mut self) {
+        if self.menu_text_unchanged() {
+            return;
+        }
         let context = MenuContext {
             has_world: self.has_entered_world,
-            save_available: std::path::Path::new(minerust::DEFAULT_WORLD_FILE).exists(),
+            save_available: self.save_available,
         };
         let layout = MenuLayout::new(
             self.config.width,
@@ -1983,6 +2119,30 @@ impl State {
                 buffer.shape_until_scroll(&mut self.font_system, false);
             }
         }
+        let aa = self.graphics.anti_aliasing;
+        let aa_active = aa.sample_count() == self.msaa_samples
+            && (aa == super::graphics::AntiAliasing::Taa) == self.post.taa_enabled();
+        self.menu_text_signature = Some(MenuTextSignature {
+            width: self.config.width,
+            height: self.config.height,
+            screen: self.menu_state.screen,
+            has_world: self.has_entered_world,
+            save_available: self.save_available,
+            server_address: self.menu_state.server_address.clone(),
+            username: self.menu_state.username.clone(),
+            selected_field: self.menu_state.selected_field,
+            selected_all: self.menu_state.selected_all,
+            error_message: self.menu_state.error_message.clone(),
+            status_message: self.menu_state.status_message.clone(),
+            present_mode: self.config.present_mode,
+            water: self.graphics.water,
+            anti_aliasing: aa,
+            aa_active,
+            msaa_samples: self.msaa_samples,
+            shadows: self.graphics.shadows,
+            fog: self.game_options.fog,
+            full_reflection_distance: self.game_options.full_reflection_distance,
+        });
     }
 
     /// Menu blur is applied in the composite shader; menu labels are drawn in the text pass.

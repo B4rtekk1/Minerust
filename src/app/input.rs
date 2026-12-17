@@ -82,7 +82,7 @@ impl State {
         }
         let context = MenuContext {
             has_world: self.has_entered_world,
-            save_available: std::path::Path::new(DEFAULT_WORLD_FILE).exists(),
+            save_available: self.save_available,
         };
         let layout = MenuLayout::new(
             self.config.width,
@@ -211,6 +211,7 @@ impl State {
                 );
                 self.menu_state.set_status("World saved successfully");
                 self.menu_state.clear_error();
+                self.save_available = true;
                 true
             }
             Err(error) => {
@@ -311,6 +312,7 @@ impl State {
         self.visible_chunk_columns_dirty = true;
         self.enqueue_all_dirty_meshes();
         self.has_entered_world = true;
+        self.save_available = true;
         self.game_state = crate::ui::menu::GameState::Playing;
         self.menu_state.clear_error();
         self.menu_state.set_status("World loaded");

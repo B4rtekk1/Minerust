@@ -7,10 +7,11 @@ use glyphon::{FontSystem, SwashCache, TextAtlas, TextRenderer, Viewport};
 use wgpu;
 use winit::{keyboard::ModifiersState, window::Window};
 
+use super::graphics::{AntiAliasing, WaterQuality};
 use crate::multiplayer::player::RemotePlayer;
 use crate::multiplayer::protocol::Packet;
 use crate::ui::font::Font;
-use crate::ui::menu::{GameState, MenuState};
+use crate::ui::menu::{GameState, MenuAction, MenuField, MenuScreen, MenuState};
 use minerust::SubchunkKey;
 use minerust::chunk_loader::ChunkLoader;
 use minerust::{Camera, DiggingState, IndirectManager, InputState, World};
@@ -100,7 +101,14 @@ pub struct FrameProfile {
 pub struct GpuFrameProfile {
     pub frame_ms: f32,
     pub cull_ms: f32,
+    /// Prepass through shading: the sub-intervals below plus depth resolve
+    /// and Hi-Z.
     pub opaque_ms: f32,
+    pub prepass_ms: f32,
+    pub shadow_mask_ms: f32,
+    pub gi_ms: f32,
+    /// Terrain shading pass (plus player models, sky and sun).
+    pub shading_ms: f32,
     pub depth_resolve_ms: f32,
     pub hiz_ms: f32,
     pub water_ms: f32,
@@ -145,6 +153,10 @@ impl GpuProfileLog {
         s.frame_ms += p.frame_ms;
         s.cull_ms += p.cull_ms;
         s.opaque_ms += p.opaque_ms;
+        s.prepass_ms += p.prepass_ms;
+        s.shadow_mask_ms += p.shadow_mask_ms;
+        s.gi_ms += p.gi_ms;
+        s.shading_ms += p.shading_ms;
         s.depth_resolve_ms += p.depth_resolve_ms;
         s.hiz_ms += p.hiz_ms;
         s.water_ms += p.water_ms;
@@ -162,10 +174,14 @@ impl GpuProfileLog {
         crate::logger::log(
             crate::logger::LogLevel::Info,
             &format!(
-                "GPU avg over {} frames: frame {:.3} ms, opaque {:.3}, water {:.3}, taa {:.3}, bloom+exposure {:.3}, composite {:.3}, god rays {:.3}, cull {:.3}, hiz {:.3}",
+                "GPU avg over {} frames: frame {:.3} ms, opaque {:.3} (prepass {:.3}, shadow mask {:.3}, gi {:.3}, shading {:.3}), water {:.3}, taa {:.3}, bloom+exposure {:.3}, composite {:.3}, god rays {:.3}, cull {:.3}, hiz {:.3}",
                 self.frames,
                 s.frame_ms / n,
                 s.opaque_ms / n,
+                s.prepass_ms / n,
+                s.shadow_mask_ms / n,
+                s.gi_ms / n,
+                s.shading_ms / n,
                 s.water_ms / n,
                 s.taa_ms / n,
                 s.bloom_ms / n,
@@ -182,7 +198,7 @@ impl GpuProfileLog {
     }
 }
 
-const GPU_TIMESTAMP_COUNT: u32 = 22;
+const GPU_TIMESTAMP_COUNT: u32 = 28;
 const GPU_TIMESTAMP_READBACKS: usize = 4;
 
 struct GpuTimestampReadback {
@@ -299,6 +315,10 @@ impl GpuTimestampProfiler {
                         frame_ms: ms(0, 15) as f32,
                         cull_ms: ms(0, 1) as f32,
                         opaque_ms: ms(2, 3) as f32,
+                        prepass_ms: ms(2, 22) as f32,
+                        shadow_mask_ms: ms(23, 24) as f32,
+                        gi_ms: ms(25, 26) as f32,
+                        shading_ms: ms(27, 3) as f32,
                         depth_resolve_ms: ms(4, 5) as f32,
                         hiz_ms: ms(6, 7) as f32,
                         water_ms: ms(8, 9) as f32,
@@ -325,6 +345,55 @@ impl FrameProfile {
             + self.chunk_commit_ms
             + self.mesh_commit_ms
     }
+}
+
+/// Cache key for the menu background/button geometry.  The buffers are
+/// rewritten only when one of these inputs changes instead of being allocated
+/// on every frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MenuGeometryKey {
+    pub width: u32,
+    pub height: u32,
+    pub screen: MenuScreen,
+    pub has_world: bool,
+    pub save_available: bool,
+    pub active: Option<MenuAction>,
+    pub focused: MenuField,
+}
+
+/// Cached GPU buffers holding the current menu geometry.
+pub struct MenuGeometryCache {
+    pub key: MenuGeometryKey,
+    pub vertex_buffer: wgpu::Buffer,
+    pub index_buffer: wgpu::Buffer,
+    pub vertex_capacity: usize,
+    pub index_capacity: usize,
+    pub num_indices: u32,
+}
+
+/// Inputs that determine the shaped menu text buffers.  Comparing this
+/// signature avoids re-shaping every label on every menu frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MenuTextSignature {
+    pub width: u32,
+    pub height: u32,
+    pub screen: MenuScreen,
+    pub has_world: bool,
+    pub save_available: bool,
+    pub server_address: String,
+    pub username: String,
+    pub selected_field: MenuField,
+    pub selected_all: bool,
+    pub error_message: Option<String>,
+    pub status_message: Option<String>,
+    pub present_mode: wgpu::PresentMode,
+    pub water: WaterQuality,
+    pub anti_aliasing: AntiAliasing,
+    pub aa_active: bool,
+    pub msaa_samples: u32,
+    pub shadows: bool,
+    pub fog: bool,
+    pub full_reflection_distance: bool,
 }
 
 /// Central application state owned by the main thread.
@@ -669,10 +738,13 @@ pub struct State {
     // -------------------------------------------------------------------------
     // HUD: coordinate display
     // -------------------------------------------------------------------------
-    /// Vertex buffer for the coordinate HUD quad (rebuilt when position changes).
+    /// Vertex buffer for the coordinate HUD quad (updated when position changes).
     pub coords_vertex_buffer: Option<wgpu::Buffer>,
     /// Index buffer for the coordinate HUD quad.
     pub coords_index_buffer: Option<wgpu::Buffer>,
+    /// Allocated capacities of the coordinate HUD buffers, in elements.
+    pub coords_vertex_capacity: u32,
+    pub coords_index_capacity: u32,
     /// Number of indices in `coords_index_buffer`.
     pub coords_num_indices: u32,
     /// Block coordinates the coordinate HUD was last built for; used to skip
@@ -729,6 +801,12 @@ pub struct State {
     // Menu title and one text buffer per visible menu item.
     pub menu_title_buffer: glyphon::Buffer,
     pub menu_text_buffers: Vec<glyphon::Buffer>,
+    /// Cached menu geometry/key; buffers are rewritten only when the key changes.
+    pub menu_geometry_cache: Option<MenuGeometryCache>,
+    /// Signature of the inputs currently shaped into the menu text buffers.
+    pub menu_text_signature: Option<MenuTextSignature>,
+    /// Cached result of checking whether a world save file exists.
+    pub save_available: bool,
 
     // In-game HUD text buffers.
     /// Item name label shown above the hotbar when the slot changes.
@@ -739,10 +817,13 @@ pub struct State {
     pub inventory_count_buffers: Vec<glyphon::Buffer>,
     /// Fixed per-slot quantity labels for the HUD hotbar.
     pub hotbar_count_buffers: Vec<glyphon::Buffer>,
-    /// Text last shaped into each `inventory_count_buffers` / `hotbar_count_buffers`
-    /// entry; shaping is skipped while it is unchanged.
-    pub inventory_count_texts: Vec<String>,
-    pub hotbar_count_texts: Vec<String>,
+    /// Last numeric counts shaped into the count buffers; formatting and
+    /// shaping are skipped while a count is unchanged.
+    pub hotbar_count_values: Vec<Option<u16>>,
+    pub inventory_count_values: Vec<Option<u16>>,
+    /// Reusable slot/count lists for the inventory label pass.
+    pub inventory_count_slots: Vec<usize>,
+    pub inventory_count_counts: Vec<u16>,
     /// One name-tag buffer per currently visible remote player.
     pub player_label_buffers: Vec<glyphon::Buffer>,
 

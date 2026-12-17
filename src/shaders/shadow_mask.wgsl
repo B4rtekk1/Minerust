@@ -121,6 +121,18 @@ fn world_at(pixel: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
     return vec4<f32>(h.xyz / h.w, 1.0);
 }
 
+/// Pull-back (fraction of the camera vector) that moves a point rebuilt
+/// from the depth buffer out of the surface it lies on. With standard depth
+/// and a 0.1 near plane, a depth one rounding step away from the truth is
+/// about 6e-7 * d² blocks off along the view ray, so the error grows with
+/// the square of the distance; the f32 matrix multiply adds as much again.
+/// 1e-4 * d alone was too little beyond ~200 blocks: seen from high up the
+/// rebuilt points sank into the terrain on some jitter phases, and the
+/// shadow rays starting there darkened the whole traced range for a frame.
+fn depth_pullback(to_camera: vec3<f32>) -> f32 {
+    return 1e-4 + 3e-6 * length(to_camera);
+}
+
 /// Face normals by prepass code - 1 (NORMALS in terrain.wgsl).
 const PREPASS_NORMALS = array<vec3<f32>, 6>(
     vec3<f32>(-1.0, 0.0, 0.0), vec3<f32>(1.0, 0.0, 0.0),
@@ -167,7 +179,7 @@ fn surface_at(pixel: vec2<i32>, size: vec2<i32>) -> Surface {
     let code = u32(textureLoad(scene_depth, clamp(pixel, vec2<i32>(0), size - vec2<i32>(1)), 0).g);
     if code >= 1u && code <= 6u {
         s.normal = PREPASS_NORMALS[code - 1u];
-        s.pos += to_camera * 1e-4;
+        s.pos += to_camera * depth_pullback(to_camera);
         return s;
     }
     // Otherwise every block face is axis aligned: snap the reconstructed
@@ -189,7 +201,7 @@ fn surface_at(pixel: vec2<i32>, size: vec2<i32>) -> Surface {
     }
     // Depth reconstruction error grows with distance and lies along the
     // view ray: pull the point back towards the camera by about that much.
-    s.pos += to_camera * 1e-4;
+    s.pos += to_camera * depth_pullback(to_camera);
     return s;
 }
 

@@ -146,20 +146,26 @@ impl MeshLoader {
                         // Hold the read lock only while copying raw block
                         // data; the padded caches are built from the copy.
                         let filled = region.capture(&world.read(), req.cx, req.cz, req.sy);
-                        if filled {
-                            region.fill_snapshot(&mut snapshot);
-                        }
 
                         let result = if filled {
-                            let meshes = World::build_subchunk_mesh_from_snapshot_with(
-                                &snapshot,
-                                &mut light_scratch,
-                            );
+                            let (mesh_version, meshes) = if region.is_fully_occluded() {
+                                // Fully enclosed opaque subchunks have no visible
+                                // faces; skip the padded cache fill, light solve
+                                // and mesher entirely.
+                                (region.mesh_version(), SubchunkMeshes::default())
+                            } else {
+                                region.fill_snapshot(&mut snapshot);
+                                let meshes = World::build_subchunk_mesh_from_snapshot_with(
+                                    &snapshot,
+                                    &mut light_scratch,
+                                );
+                                (snapshot.mesh_version, meshes)
+                            };
                             MeshJobResult::Built(MeshResult::from_meshes(
                                 req.cx,
                                 req.cz,
                                 req.sy,
-                                snapshot.mesh_version,
+                                mesh_version,
                                 meshes,
                             ))
                         } else {

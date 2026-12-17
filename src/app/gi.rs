@@ -555,6 +555,7 @@ impl Gi {
         encoder: &mut wgpu::CommandEncoder,
         view_proj: glam::Mat4,
         camera_pos: glam::Vec3,
+        timestamps: Option<(&wgpu::QuerySet, u32, u32)>,
     ) {
         let base = GiParams {
             prev_view_proj: self.prev_view_proj.to_cols_array_2d(),
@@ -589,14 +590,22 @@ impl Gi {
             self.targets.size[1].div_ceil(WORKGROUP),
         ];
         let set = &self.targets.groups[self.parity()];
-        let run = |encoder: &mut wgpu::CommandEncoder,
-                   label: &str,
-                   pipeline: &wgpu::ComputePipeline,
-                   bind_group: &wgpu::BindGroup,
-                   groups: [u32; 2]| {
+        let mut first_pass = true;
+        let mut run = |encoder: &mut wgpu::CommandEncoder,
+                       label: &str,
+                       pipeline: &wgpu::ComputePipeline,
+                       bind_group: &wgpu::BindGroup,
+                       groups: [u32; 2]| {
+            let start = std::mem::take(&mut first_pass);
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(label),
-                timestamp_writes: None,
+                timestamp_writes: timestamps.filter(|_| start).map(|(query_set, start, _)| {
+                    wgpu::ComputePassTimestampWrites {
+                        query_set,
+                        beginning_of_pass_write_index: Some(start),
+                        end_of_pass_write_index: None,
+                    }
+                }),
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bind_group, &[]);
@@ -651,7 +660,11 @@ impl Gi {
         ];
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("GI Irradiance Cache Update"),
-            timestamp_writes: None,
+            timestamp_writes: timestamps.map(|(query_set, _, end)| wgpu::ComputePassTimestampWrites {
+                query_set,
+                beginning_of_pass_write_index: None,
+                end_of_pass_write_index: Some(end),
+            }),
         });
         pass.set_pipeline(&self.cache_pipeline);
         pass.set_bind_group(0, &set.cache_update, &[]);

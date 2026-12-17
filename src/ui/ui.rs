@@ -106,8 +106,8 @@ pub fn build_hotbar(device: &wgpu::Device, inventory: &Inventory, aspect: f32) -
     (vb, ib, indices.len() as u32)
 }
 
-/// Rebuilds the coordinate overlay GPU buffers when the camera position
-/// changes, returning `None` if the integer-truncated position is unchanged.
+/// Builds the coordinate overlay geometry when the camera position changes,
+/// returning `None` if the integer-truncated position is unchanged.
 ///
 /// Renders the player's current world coordinates as a white seven-segment
 /// style text label (e.g. `"X:128 Y:64 Z:-32"`) in the top-right corner of
@@ -118,24 +118,22 @@ pub fn build_hotbar(device: &wgpu::Device, inventory: &Inventory, aspect: f32) -
 ///
 /// Coordinates are compared at integer granularity. `last_coords_position` is
 /// updated in-place when a change is detected and left untouched otherwise,
-/// allowing the caller to reuse the previous buffers without re-uploading.
+/// allowing the caller to rewrite its persistent GPU buffers.
 ///
 /// # Arguments
 ///
-/// * `device`               - wgpu device used to allocate new GPU buffers.
 /// * `camera_pos`           - Current camera position in world space.
 /// * `last_coords_position` - Mutable cache of the last rendered `(x, y, z)`
 ///                            as integers. Updated on every rebuild.
 ///
 /// # Returns
 ///
-/// `Some((vertex_buffer, index_buffer, index_count))` when the buffers were
-/// rebuilt, or `None` when the position has not changed since the last call.
-pub fn update_coords_ui(
-    device: &wgpu::Device,
+/// `Some((vertices, indices))` when the geometry changed, or `None` when the
+/// position has not changed since the last call.
+pub fn coords_geometry(
     camera_pos: glam::Vec3,
     last_coords_position: &mut (i32, i32, i32),
-) -> Option<(wgpu::Buffer, wgpu::Buffer, u32)> {
+) -> Option<(Vec<Vertex>, Vec<u32>)> {
     let x = camera_pos.x;
     let y = camera_pos.y;
     let z = camera_pos.z;
@@ -244,19 +242,7 @@ pub fn update_coords_ui(
         return None;
     }
 
-    let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("Coords Vertex Buffer"),
-        contents: bytemuck::cast_slice(&vertices),
-        usage: wgpu::BufferUsages::VERTEX,
-    });
-
-    let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("Coords Index Buffer"),
-        contents: bytemuck::cast_slice(&indices),
-        usage: wgpu::BufferUsages::INDEX,
-    });
-
-    Some((vb, ib, indices.len() as u32))
+    Some((vertices, indices))
 }
 
 /// Returns the stroke segments that define `ch` in a simple seven-segment
