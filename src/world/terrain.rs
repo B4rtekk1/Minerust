@@ -2388,7 +2388,7 @@ impl MeshSourceRegion {
             let valid_wy = (0..WORLD_HEIGHT).contains(&wy);
             // Layer 0..3 = subchunk below, this one, above.
             let layer = (wy.div_euclid(SUBCHUNK_HEIGHT) - subchunk_y + 1).clamp(0, 2) as usize;
-            let local_y = (wy % SUBCHUNK_HEIGHT) as usize;
+            let local_y = wy.rem_euclid(SUBCHUNK_HEIGHT) as usize;
             let fallback_block = if valid_wy && wy < SEA_LEVEL {
                 BlockType::Water
             } else {
