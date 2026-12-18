@@ -167,7 +167,10 @@ const LIGHT_INTENSITY: f32 = 8.0;
 /// Emitters reach this many blocks per light level (the window ends the
 /// inverse-square tail smoothly, like the flood fill's falloff).
 const LIGHT_REACH_PER_LEVEL: f32 = 1.2;
-const LIGHT_SHADOW_STEPS: i32 = 48;
+/// Cell steps of an emitter shadow ray: a level-15 light reaches 18 blocks,
+/// and a diagonal ray through dense terrain takes up to three single-cell
+/// steps per block. Running out counts as shadowed (`emitter_visible`).
+const LIGHT_SHADOW_STEPS: i32 = 64;
 
 const AXIS_NORMALS = array<vec3<f32>, 6>(
     vec3<f32>(-1.0, 0.0, 0.0), vec3<f32>(1.0, 0.0, 0.0),
@@ -610,6 +613,11 @@ fn emitter_visible(pos: vec3<f32>, normal: vec3<f32>, point: vec3<f32>) -> bool 
     let dist = length(to_light);
     let dir = to_light / dist;
     let hit = trace_voxel(origin, dir, dist, LIGHT_SHADOW_STEPS);
+    // Out of steps short of the light: unknown, so shadowed (counting it as
+    // lit leaked lamp light through walls in narrow passages).
+    if hit.exhausted {
+        return false;
+    }
     if !hit.found {
         return true;
     }
@@ -1277,6 +1285,11 @@ fn reflect_trace(@builtin(global_invocation_id) id: vec3<u32>) {
             result = vec4<f32>(0.0, 0.0, 0.0, -1.0 - m.roughness);
             if hit.found {
                 result = vec4<f32>(firefly_clamp(hit_radiance(hit, origin, dir)), 1.0 + m.roughness);
+            } else if hit.exhausted {
+                // Out of steps in a tight space: not open sky. A black hit
+                // keeps the terrain pass from filling it with sky colour,
+                // which showed as bright spots in cave corners.
+                result = vec4<f32>(0.0, 0.0, 0.0, 1.0 + m.roughness);
             }
         }
     }

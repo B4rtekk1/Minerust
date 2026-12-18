@@ -477,36 +477,94 @@ impl Camera {
     /// the hit point inside the block, which placement uses to choose which
     /// part of the cell a partial block should occupy.
     pub fn raycast(&self, world: &World, max_dist: f32) -> Option<RaycastHit> {
-        let dir = self.look_direction();
-        let eye = self.eye_position();
-        let mut pos = Vec3::new(eye.x, eye.y, eye.z);
-        let step = 0.1;
+        raycast_blocks(world, self.eye_position(), self.look_direction(), max_dist)
+    }
+}
 
-        for _ in 0..(max_dist / step) as i32 {
-            pos += dir * step;
-            let current = [
-                pos.x.floor() as i32,
-                pos.y.floor() as i32,
-                pos.z.floor() as i32,
-            ];
-            let block = world.get_block(current[0], current[1], current[2]);
-            if !block.is_solid() {
-                continue;
+/// Exact voxel raycast (Amanatides & Woo DDA): visits every cell the ray
+/// crosses in order, so it never skips a block corner, and intersects the
+/// ray with each solid block's shape boxes, so the hit is the face the
+/// crosshair is actually on (also for slabs and stairs).
+pub fn raycast_blocks(world: &World, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<RaycastHit> {
+    let dir = dir.normalize_or_zero();
+    if dir == Vec3::ZERO {
+        return None;
+    }
+    let o = origin.to_array();
+    let d = dir.to_array();
+    let mut cell = [
+        origin.x.floor() as i32,
+        origin.y.floor() as i32,
+        origin.z.floor() as i32,
+    ];
+    let mut step = [0i32; 3];
+    let mut t_next = [f32::INFINITY; 3];
+    let mut t_delta = [f32::INFINITY; 3];
+    for axis in 0..3 {
+        if d[axis] > 0.0 {
+            step[axis] = 1;
+            t_delta[axis] = 1.0 / d[axis];
+            t_next[axis] = ((cell[axis] + 1) as f32 - o[axis]) / d[axis];
+        } else if d[axis] < 0.0 {
+            step[axis] = -1;
+            t_delta[axis] = -1.0 / d[axis];
+            t_next[axis] = (cell[axis] as f32 - o[axis]) / d[axis];
+        }
+    }
+
+    loop {
+        let block = world.get_block(cell[0], cell[1], cell[2]);
+        if block.is_solid() {
+            let base = [cell[0] as f32, cell[1] as f32, cell[2] as f32];
+            // Nearest box entry in this cell: (t, entry axis or None if the
+            // eye is inside the box).
+            let mut best: Option<(f32, Option<usize>)> = None;
+            for b in block.collision_boxes() {
+                let mut t_near = f32::NEG_INFINITY;
+                let mut t_far = f32::INFINITY;
+                let mut near_axis = None;
+                let mut miss = false;
+                for axis in 0..3 {
+                    let lo = base[axis] + b.min[axis];
+                    let hi = base[axis] + b.max[axis];
+                    if d[axis] == 0.0 {
+                        if o[axis] < lo || o[axis] > hi {
+                            miss = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    let t0 = (lo - o[axis]) / d[axis];
+                    let t1 = (hi - o[axis]) / d[axis];
+                    let (t0, t1) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+                    if t0 > t_near {
+                        t_near = t0;
+                        near_axis = Some(axis);
+                    }
+                    t_far = t_far.min(t1);
+                }
+                if miss || t_near > t_far || t_far < 0.0 {
+                    continue;
+                }
+                let (t, axis) = if t_near < 0.0 { (0.0, None) } else { (t_near, near_axis) };
+                if t <= max_dist && best.is_none_or(|(bt, _)| t < bt) {
+                    best = Some((t, axis));
+                }
             }
-            let local = [
-                pos.x - current[0] as f32,
-                pos.y - current[1] as f32,
-                pos.z - current[2] as f32,
-            ];
-            if block.intersects_point(local) {
-                let normal = block.face_normal_at_point(local);
+            if let Some((t, axis)) = best {
+                let hit = origin + dir * t;
+                let local = [hit.x - base[0], hit.y - base[1], hit.z - base[2]];
+                let normal = match axis {
+                    Some(axis) => {
+                        let mut n = [0; 3];
+                        n[axis] = -step[axis];
+                        n
+                    }
+                    None => block.face_normal_at_point(local),
+                };
                 return Some(RaycastHit {
-                    block: current,
-                    place: [
-                        current[0] + normal[0],
-                        current[1] + normal[1],
-                        current[2] + normal[2],
-                    ],
+                    block: cell,
+                    place: [cell[0] + normal[0], cell[1] + normal[1], cell[2] + normal[2]],
                     local: [
                         local[0].clamp(0.0, 1.0),
                         local[1].clamp(0.0, 1.0),
@@ -515,7 +573,20 @@ impl Camera {
                 });
             }
         }
-        None
+
+        // Step into the next cell along the axis whose boundary is nearest.
+        let axis = if t_next[0] <= t_next[1] && t_next[0] <= t_next[2] {
+            0
+        } else if t_next[1] <= t_next[2] {
+            1
+        } else {
+            2
+        };
+        if t_next[axis] > max_dist {
+            return None;
+        }
+        cell[axis] += step[axis];
+        t_next[axis] += t_delta[axis];
     }
 }
 

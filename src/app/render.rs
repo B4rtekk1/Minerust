@@ -834,6 +834,17 @@ impl State {
         // Rebuilt only when the targeted block or its exposed faces change;
         // drawn at the end of the transparent pass so it shares that pass's
         // MSAA resolve instead of paying for a second full-screen one.
+        // Mouse motion turns the camera between `update` and `render`, so
+        // re-run the (cheap, exact) raycast with the orientation this frame
+        // is drawn with: otherwise the outline trails the crosshair by a
+        // frame and lands on air while turning.
+        if self.game_state == GameState::Playing && self.mouse_captured {
+            let world = self.world.read();
+            self.highlighted_block = self
+                .camera
+                .raycast(&*world, 5.0)
+                .map(|hit| (hit.block[0], hit.block[1], hit.block[2]));
+        }
         let outline_index_count = if self.game_state == GameState::Playing
             && let Some((bx, by, bz)) = self.highlighted_block
         {

@@ -7,10 +7,11 @@
 // depth and reads that map at each sample to decide whether the air there
 // is lit. Lit air in-scatters sunlight with a forward-peaked (Mie-like) phase
 // function plus an isotropic part, so shafts read from the side as well as
-// towards the sun. Lit air under cover (a roof, leaves, a cave ceiling) is
-// dusty, so beams through windows and canopies stand out as in path traced
-// renderers; open, uniformly lit air only gets a faint haze so it does not
-// wash out the image (terrain fog already does aerial perspective).
+// towards the sun. The air density never depends on a sample's own
+// surroundings (that lit whole volumes under tree crowns), only on the view:
+// with the camera enclosed (a room, a cave) the air is dusty so window beams
+// stand out; outdoors it is a faint haze, and shafts between leaves come
+// purely from the lit/shadowed contrast.
 // `temporal` and `denoise` below accumulate and filter the jittered result;
 // the composite pass upsamples it, tints it with the light colour and adds it.
 
@@ -136,16 +137,15 @@ const MAP_SLOT_WORDS: u32 = 2320u;
 const MAP_BIT_WORDS: u32 = 2048u;
 const MAP_COLUMNS: u32 = 256u;
 
-// Scattering coefficient of the air (per block). Lit air with something
-// above it (a roof, a canopy, a cave ceiling or overhang) is "covered" and
-// dusty: a sunbeam through a window or a gap in the leaves is clearly
-// visible, as in path traced renderers. Lit air open to the sky only gets a
-// thin haze: open, uniformly lit air would add a veil that flattens the
-// image, and the terrain's fog already does aerial perspective.
+// Scattering coefficient of the air (per block). When the camera is
+// enclosed (a room, a cave: little sky visible) the air is dusty, so a
+// sunbeam through a window is clearly visible. Outdoors it is a thin haze:
+// open, uniformly lit air would add a veil that flattens the image, and the
+// terrain's fog already does aerial perspective.
 const OUTDOOR_DENSITY: f32 = 0.012;
 const COVERED_DENSITY: f32 = 0.05;
-// Covered air beyond this distance (blocks per e-fold) thins back to the
-// outdoor haze: lit pockets under distant canopies would otherwise glow.
+// Dusty indoor air beyond this distance (blocks per e-fold) thins back to
+// the outdoor haze.
 const COVERED_DISTANCE_FADE: f32 = 28.0;
 // Open lit air only scatters through a narrow forward lobe: towards a low
 // sun the shafts between trees and hills glow, elsewhere the open air stays
@@ -153,8 +153,6 @@ const COVERED_DISTANCE_FADE: f32 = 28.0;
 // here laid a flat, washed-out veil over the whole image at noon).
 const OPEN_AIR_SCATTER: f32 = 0.30;
 const OPEN_AIR_G: f32 = 0.86;
-// A cover (roof, canopy) higher than this above the sample stops counting.
-const COVER_DISTANCE: f32 = 24.0;
 // Outdoor haze thins with height above the sea (blocks per e-fold).
 const HAZE_HEIGHT: f32 = 48.0;
 // Extinction relative to scattering (albedo of the dust ~0.9).
@@ -433,23 +431,6 @@ fn sun_map_visibility(coord: vec2<f32>, depth: f32) -> f32 {
     return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
 }
 
-/// 0..1: how strongly the air at `pos` is under cover (a roof, a canopy, a
-/// cave ceiling or overhang within `COVER_DISTANCE` above it), from the
-/// column height of the near grid: one read instead of an upward trace.
-fn cover_at(pos: vec3<f32>) -> f32 {
-    let column = vec2<i32>(floor(pos.xz));
-    let chunk = column >> vec2<u32>(4u);
-    let index = (chunk.x & 15) + (chunk.y & 15) * 16;
-    let slot = shadow_grid.slots[index];
-    if slot.x != chunk.x || slot.y != chunk.y {
-        return 0.0;
-    }
-    let local = column & vec2<i32>(15);
-    let height = f32(shadow_bits[u32(index) * MAP_SLOT_WORDS + MAP_BIT_WORDS + u32(local.y * 16 + local.x)] & 0x1ffu);
-    let above = height - pos.y;
-    return select(0.0, 1.0 - smoothstep(COVER_DISTANCE * 0.6, COVER_DISTANCE, above), above > 0.5);
-}
-
 fn march(texel: vec2<u32>, out_size: vec2<u32>) -> vec4<f32> {
     if !shafts_active() {
         return vec4<f32>(vec3<f32>(0.0), MARCH_DISTANCE);
@@ -487,7 +468,11 @@ fn march(texel: vec2<u32>, out_size: vec2<u32>) -> vec4<f32> {
         * OPEN_AIR_SCATTER * mix(1.0, 0.3, smoothstep(0.25, 0.75, sun_dir.y));
     // Sky light in shadowed air outdoors, from the camera's smoothed sky
     // visibility (nothing in a closed room or a cave).
-    let ambient = AMBIENT_SCATTER * smoothstep(0.15, 0.85, clamp(uniforms.sky_visibility, 0.0, 1.0));
+    let open_sky = smoothstep(0.15, 0.85, clamp(uniforms.sky_visibility, 0.0, 1.0));
+    let ambient = AMBIENT_SCATTER * open_sky;
+    // Indoors or in a cave (the camera sees little sky) the air is dusty and
+    // a beam through a window stands out; outdoors it is a thin haze.
+    let enclosed = 1.0 - open_sky;
     let rain = clamp(uniforms.rain_factor, 0.0, 1.0);
     // Mornings and evenings are hazier; rain thickens the air.
     let haze = (1.0 + 0.8 * (1.0 - smoothstep(0.05, 0.4, sun_dir.y))) * (1.0 + 1.5 * rain);
@@ -516,16 +501,17 @@ fn march(texel: vec2<u32>, out_size: vec2<u32>) -> vec4<f32> {
 
         let height = max(sample_pos.y - uniforms.water_level, 0.0);
         let outdoor = OUTDOOR_DENSITY * exp(-height / HAZE_HEIGHT) * horizon_haze;
-        // Samples above every occluder are lit and open.
+        // Samples above every occluder are lit.
         var visible = 1.0;
-        var covered = 0.0;
         if sample_pos.y < shadow_grid.params.z {
             visible = sun_map_visibility(map_origin + map_step * distance, depth_step * distance);
-            if visible > 0.0 {
-                covered = cover_at(sample_pos);
-            }
         }
-        covered *= exp(-distance / COVERED_DISTANCE_FADE);
+        // Density must not depend on the sample's own surroundings: a
+        // per-sample "under a roof" boost lit up the whole volume below
+        // every tree crown (side-lit air under the leaves), which read as a
+        // bright shadow hanging in the air. Shafts come only from the
+        // lit/shadowed contrast; the dusty look is per view.
+        let covered = enclosed * exp(-distance / COVERED_DISTANCE_FADE);
         let density = mix(outdoor, COVERED_DENSITY, covered) * haze;
         let extinction = density * EXTINCTION_SCALE;
         // Light scattered towards the camera over the step, integrated

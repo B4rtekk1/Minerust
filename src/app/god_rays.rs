@@ -337,10 +337,8 @@ impl Pipelines {
             entries: &[
                 uniforms.clone(),
                 texture_entry(1, inputs.depth_view),
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: inputs.shadow_grid.bits_buffer().as_entire_binding(),
-                },
+                // The march only reads the grid header (`shafts_active`);
+                // the occupancy bits are traced by the sun-map pass.
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: inputs.shadow_grid.header_buffer().as_entire_binding(),

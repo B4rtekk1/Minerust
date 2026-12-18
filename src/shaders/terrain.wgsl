@@ -623,6 +623,11 @@ struct VoxelHit {
     normal: vec3<f32>,
     /// Atlas layer showing what was hit.
     layer: u32,
+    /// The step budget ran out before the ray reached `max_t` or left the
+    /// grid: nothing is known past `t`. Counting that as a miss let light
+    /// and sky leak through walls in tight spaces, where every step is a
+    /// single cell; shadow rays must treat it as blocked.
+    exhausted: bool,
 }
 
 /// First filled cell along a ray of any direction. The brick field's empty
@@ -635,6 +640,7 @@ fn trace_voxel(origin: vec3<f32>, dir: vec3<f32>, max_t: f32, max_steps: i32) ->
     hit.t = max_t;
     hit.normal = vec3<f32>(0.0, 1.0, 0.0);
     hit.layer = 0u;
+    hit.exhausted = false;
     let positive = dir > vec3<f32>(0.0);
     let moving = abs(dir) > vec3<f32>(1e-5);
     let inv_dir = 1.0 / select(vec3<f32>(1.0), dir, moving);
@@ -757,6 +763,8 @@ fn trace_voxel(origin: vec3<f32>, dir: vec3<f32>, max_t: f32, max_steps: i32) ->
             normal = vec3<f32>(0.0, 0.0, -f32(step.z));
         }
     }
+    hit.exhausted = true;
+    hit.t = t;
     return hit;
 }
 

@@ -565,18 +565,31 @@ pub fn column_bits(chunk: &Chunk) -> ColumnBits {
             let mut materials = 0;
             if height > 0 {
                 let top = chunk.get_block(lx, height as i32 - 1, lz);
+                // The wall and cave layers stand for every block of a long
+                // stretch of the column, so they must never be a light
+                // source: one lamp or glowstone in a cave ceiling would make
+                // every reflected wall of that column glow with its texture.
+                let plain = |block: BlockType| casts_shadow(block) && block.light_emission() == 0;
                 let wall_y = (height as i32 - 1 - WALL_DEPTH).max(0);
                 let wall = match chunk.get_block(lx, wall_y, lz) {
-                    block if casts_shadow(block) => block,
-                    _ => top,
+                    block if plain(block) => block,
+                    _ if plain(top) => top,
+                    _ => BlockType::Stone,
                 };
                 // The highest cave ceiling: a caster with open space below,
-                // deep enough under the top not to be an overhang.
+                // deep enough under the top not to be an overhang. A glowing
+                // ceiling block shows the plain block above it instead.
                 let occupied = |y: i32| (bits[(y / 32) as usize] >> (y % 32)) & 1 != 0;
                 let cave = (1..height as i32 - CAVE_DEPTH)
                     .rev()
                     .find(|&y| occupied(y) && !occupied(y - 1))
-                    .map_or(wall, |y| chunk.get_block(lx, y, lz));
+                    .map_or(wall, |y| {
+                        (y..height as i32)
+                            .map(|y| chunk.get_block(lx, y, lz))
+                            .take(WALL_DEPTH as usize)
+                            .find(|&block| plain(block))
+                            .unwrap_or(wall)
+                    });
                 materials = (top.tex_top() as u32) << COLUMN_TOP_SHIFT
                     | (wall.tex_side() as u32) << COLUMN_WALL_SHIFT
                     | (cave.tex_side() as u32) << COLUMN_CAVE_SHIFT;
@@ -662,9 +675,12 @@ fn far_column_materials(
             }
             let top = chunk.get_block(lx, height as i32 - 1, lz);
             let wall_y = (height as i32 - 1 - WALL_DEPTH).max(0);
+            // Never a light source (see `column_bits`).
+            let plain = |block: BlockType| casts_shadow(block) && block.light_emission() == 0;
             let wall = match chunk.get_block(lx, wall_y, lz) {
-                block if casts_shadow(block) => block,
-                _ => top,
+                block if plain(block) => block,
+                _ if plain(top) => top,
+                _ => BlockType::Stone,
             };
             materials[column] = top.tex_top() as u32 | (wall.tex_side() as u32) << 8;
         }

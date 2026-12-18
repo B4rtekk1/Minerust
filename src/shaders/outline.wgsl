@@ -44,17 +44,22 @@ fn vs_outline(model: VertexInput) -> VertexOutput {
     let side = model.normal.w;
 
     let clip_a = uniforms.view_proj * vec4<f32>(model.position, 1.0);
-    let clip_b = uniforms.view_proj * vec4<f32>(model.normal.xyz, 1.0);
+    var clip_b = uniforms.view_proj * vec4<f32>(model.normal.xyz, 1.0);
+    // An edge running behind the camera: pull the far end back in front of
+    // the near plane, or its perspective divide flips the line direction.
+    if clip_b.w < 1e-3 && clip_a.w > 1e-3 {
+        clip_b = mix(clip_a, clip_b, (clip_a.w - 1e-3) / (clip_a.w - clip_b.w));
+    }
 
+    // Expand the segment sideways by `half_width_px` real pixels, for any
+    // window size and aspect ratio.
+    let screen = max(uniforms.screen_size, vec2<f32>(1.0));
     let ndc_a = clip_a.xy / clip_a.w;
-    let ndc_b = clip_b.xy / clip_b.w;
-
-    let aspect = 16.0 / 9.0;
-    let dir = normalize((ndc_b - ndc_a) * vec2<f32>(aspect, 1.0));
-
-    let perp = vec2<f32>(-dir.y, dir.x) / vec2<f32>(aspect, 1.0);
-
-    let offset_ndc = perp * (half_width_px / 540.0) * clip_a.w;
+    let ndc_b = clip_b.xy / max(clip_b.w, 1e-3);
+    let delta_px = (ndc_b - ndc_a) * screen * 0.5;
+    let dir = select(vec2<f32>(1.0, 0.0), normalize(delta_px), dot(delta_px, delta_px) > 1e-8);
+    let perp_px = vec2<f32>(-dir.y, dir.x);
+    let offset_ndc = perp_px * half_width_px * 2.0 / screen * clip_a.w;
 
     out.clip_position = vec4<f32>(clip_a.xy + offset_ndc * side, clip_a.zw);
     out.color = model.color;

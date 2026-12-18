@@ -240,6 +240,16 @@ mod tests {
     }
 
     #[test]
+    fn outline_is_placed_at_the_block_position() {
+        let (vertices, _) = build_block_outline(67, 72, -6, BlockType::Stone, AIR);
+        for (axis, origin) in [(0, 67.0), (1, 72.0), (2, -6.0)] {
+            let (min, max) = axis_range(&vertices, axis);
+            assert!((min - (origin - 0.005)).abs() < 1e-3, "axis {axis} min {min}");
+            assert!((max - (origin + 1.005)).abs() < 1e-3, "axis {axis} max {max}");
+        }
+    }
+
+    #[test]
     fn slab_outline_follows_the_half_cell_shape() {
         let (vertices, _) = build_block_outline(0, 0, 0, BlockType::WoodSlab, AIR);
 
@@ -414,11 +424,13 @@ pub fn build_block_outline(
         }
     }
 
+    /// World-space point on a face: `plane`, `u` and `v` are all
+    /// cell-local, so each is offset by the block's origin.
     fn face_point(origin: [f32; 3], axis: usize, plane: f32, u: f32, v: f32) -> [f32; 3] {
         match axis {
-            0 => [plane, origin[1] + u, origin[2] + v],
-            1 => [origin[0] + u, plane, origin[2] + v],
-            _ => [origin[0] + u, origin[1] + v, plane],
+            0 => [origin[0] + plane, origin[1] + u, origin[2] + v],
+            1 => [origin[0] + u, origin[1] + plane, origin[2] + v],
+            _ => [origin[0] + u, origin[1] + v, origin[2] + plane],
         }
     }
 
