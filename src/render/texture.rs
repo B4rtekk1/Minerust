@@ -906,6 +906,12 @@ mod pbr_tests {
         let size = 16;
         let albedo = vec![137u8; (size * size * 4 * TEXTURE_LAYERS) as usize];
         let block_dir = "assets/textures-mc/assets/minecraft/textures/block";
+        // The resource pack is local-only (gitignored, not redistributable),
+        // so CI checkouts do not have it.
+        if !std::path::Path::new(block_dir).is_dir() {
+            eprintln!("skipping: {block_dir} not present");
+            return;
+        }
         let data = merge_minecraft_pbr_maps(&albedo, block_dir, size)
             .expect("bundled Minecraft PBR maps should load");
         assert_eq!(data.len(), albedo.len() * 4);
