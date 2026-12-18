@@ -71,6 +71,10 @@ struct GiCacheParams {
 };
 @group(3) @binding(3) var<uniform> gi_cache_params: GiCacheParams;
 @group(3) @binding(4) var gi_cache_direction: texture_3d<f32>;
+// Half-resolution traced reflections (`reflect_trace` / `reflect_temporal`
+// in gi.wgsl): radiance of the voxel the mirror lobe hits, premultiplied by
+// alpha, the share of rays that hit anything (the rest sees the sky).
+@group(3) @binding(5) var gi_reflection: texture_2d<f32>;
 
 fn gi_cache_sample(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let size = vec3<i32>(textureDimensions(gi_cache));
@@ -86,7 +90,15 @@ fn gi_cache_sample(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
             continue;
         }
         let value = textureLoad(gi_cache, cell, 0);
-        let direction = textureLoad(gi_cache_direction, cell, 0).xyz;
+        if value.a <= 0.0 {
+            continue;
+        }
+        let stored = textureLoad(gi_cache_direction, cell, 0);
+        let center = gi_cache_params.cache_origin + vec3<f32>(cell) * gi_cache_params.cache_spacing;
+        if !cache_cell_visible(world_pos, normal, center, stored) {
+            continue;
+        }
+        let direction = stored.xyz;
         let axis_weight = mix(vec3<f32>(1.0) - f, f, vec3<f32>(offset));
         let directional_weight = smoothstep(-0.2, 0.65, dot(normalize(direction), normal));
         let weight = axis_weight.x * axis_weight.y * axis_weight.z * value.a * directional_weight;
@@ -105,7 +117,14 @@ fn gi_cache_sample(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
 /// where none match (silhouettes against the sky, geometry missing from the
 /// depth prepass). Alpha: how converged the result is (0-1), which decides
 /// how much of the flood-filled block light it replaces.
-fn gi_sample(frag_xy: vec2<f32>, world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
+struct DeferredSample {
+    gi: vec4<f32>,
+    /// Traced reflection (see `gi_reflection`), zero (all sky) where no
+    /// sample lies on the fragment's face.
+    reflection: vec4<f32>,
+};
+
+fn gi_sample(frag_xy: vec2<f32>, world_pos: vec3<f32>, normal: vec3<f32>) -> DeferredSample {
     let size = vec2<i32>(textureDimensions(gi_irradiance));
     // Sample h sits at full-res pixel 2h (its centre at 2h + 0.5).
     let p = (frag_xy - vec2<f32>(0.5)) * 0.5;
@@ -115,6 +134,8 @@ fn gi_sample(frag_xy: vec2<f32>, world_pos: vec3<f32>, normal: vec3<f32>) -> vec
     var sum = vec3<f32>(0.0);
     var weight = 0.0;
     var confidence = 0.0;
+    var reflection = vec4<f32>(0.0);
+    var reflection_weight = 0.0;
     for (var i = 0; i < 4; i++) {
         let o = vec2<i32>(i & 1, i >> 1);
         let q = clamp(base + o, vec2<i32>(0), size - vec2<i32>(1));
@@ -123,26 +144,32 @@ fn gi_sample(frag_xy: vec2<f32>, world_pos: vec3<f32>, normal: vec3<f32>) -> vec
             || abs(g.y - dot(normal, world_pos)) > tolerance {
             continue;
         }
+        let w = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1) + 1e-3;
+        reflection += textureLoad(gi_reflection, q, 0) * w;
+        reflection_weight += w;
         let s = textureLoad(gi_irradiance, q, 0);
         if s.a <= 0.0 {
             continue;
         }
-        let w = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1) + 1e-3;
         sum += s.rgb * w;
         confidence += clamp(s.a, 0.0, 1.0) * w;
         weight += w;
     }
+    var out: DeferredSample;
+    out.reflection = reflection / max(reflection_weight, 1e-6);
     if weight > 0.0 {
         // Any estimate replaces the flood-filled block light in full: a
         // partial, confidence-weighted mix swaps between two differently
         // bright light models whenever history is lost (fast movement).
-        return vec4<f32>(sum / weight, 1.0);
+        out.gi = vec4<f32>(sum / weight, 1.0);
+        return out;
     }
     let cached = gi_cache_sample(world_pos, normal);
-    return vec4<f32>(cached.rgb * cached.a, cached.a);
+    out.gi = vec4<f32>(cached.rgb * cached.a, cached.a);
+    return out;
 }
 
-// @shadow-trace-begin (shared verbatim with shadow_mask.wgsl and god_rays.wgsl, see shadow_grid.rs)
+// @shadow-trace-begin (shared verbatim with shadow_mask.wgsl and gi.wgsl, see shadow_grid.rs)
 const SHADOW_SLOT_WORDS: u32 = 2320u;
 const SHADOW_BIT_WORDS: u32 = 2048u;
 const SHADOW_COLUMN_WORDS: u32 = 8u;
@@ -435,6 +462,73 @@ fn sun_glass_tint(pos: vec3<f32>, normal: vec3<f32>, sun: vec3<f32>) -> vec3<f32
 }
 
 // @gi-trace-begin (shared verbatim with gi.wgsl, see gi_source() in shadow_grid.rs)
+
+/// `true` when the near grid holds a shadow-casting (solid) block at `cell`;
+/// cells outside the loaded window count as empty.
+fn grid_cell_solid(cell: vec3<i32>) -> bool {
+    if cell.y < 0 || cell.y >= 256 {
+        return false;
+    }
+    let chunk = cell.xz >> vec2<u32>(4u);
+    let index = (chunk.x & 15) + (chunk.y & 15) * 16;
+    let slot = shadow_grid.slots[index];
+    if slot.x != chunk.x || slot.y != chunk.y {
+        return false;
+    }
+    let local = cell.xz & vec2<i32>(15);
+    let word = shadow_bits[u32(index) * SHADOW_SLOT_WORDS
+        + u32(local.y * 16 + local.x) * SHADOW_COLUMN_WORDS + u32(cell.y >> 5)];
+    return ((word >> (u32(cell.y) & 31u)) & 1u) != 0u;
+}
+
+/// Sky exposure of a traced hit for `fast_global_illumination`: open
+/// ground gets the usual 0.75, anything with this many blocks of cover
+/// above it (cave walls and floors, deep overhangs) fades to none. A fixed
+/// value lit every bounce in a sealed cave with daylight sky ambient, which
+/// around a weak light read as light bleeding through the rock.
+const HIT_SKY_EXPOSURE: f32 = 0.75;
+const HIT_COVER_START: f32 = 2.0;
+const HIT_COVER_END: f32 = 10.0;
+
+fn hit_sky_exposure(pos: vec3<f32>, normal: vec3<f32>) -> f32 {
+    let air = pos + normal * 0.5;
+    let column = vec2<i32>(floor(air.xz));
+    let chunk = column >> vec2<u32>(4u);
+    let index = (chunk.x & 15) + (chunk.y & 15) * 16;
+    let slot = shadow_grid.slots[index];
+    if slot.x != chunk.x || slot.y != chunk.y {
+        return HIT_SKY_EXPOSURE;
+    }
+    let local = column & vec2<i32>(15);
+    let height = f32(shadow_bits[u32(index) * SHADOW_SLOT_WORDS + SHADOW_BIT_WORDS + u32(local.y * 16 + local.x)] & 0x1ffu);
+    return HIT_SKY_EXPOSURE * (1.0 - smoothstep(HIT_COVER_START, HIT_COVER_END, height - air.y));
+}
+
+/// Whether a GI irradiance-cache cell can light the surface at `pos`
+/// (normal `normal`). `stored` is the cell's direction texel: the normal of
+/// the surface it was filled from and that surface's plane offset from the
+/// cell centre `center`. The point must lie in front of that plane, and no
+/// solid block may lie between the air in front of both surfaces. The
+/// cells are 2 blocks apart, so without this they carried light through
+/// the walls of narrow corridors and between neighbouring caves.
+fn cache_cell_visible(pos: vec3<f32>, normal: vec3<f32>, center: vec3<f32>, stored: vec4<f32>) -> bool {
+    let stored_normal = stored.xyz;
+    if dot(stored_normal, stored_normal) < 0.25 {
+        return false;
+    }
+    let surface = center + stored_normal * stored.w;
+    if dot(pos - surface, stored_normal) < -0.3 {
+        return false;
+    }
+    let a = pos + normal * 0.5;
+    let b = surface + stored_normal * 0.5;
+    for (var k = 1; k <= 3; k++) {
+        if grid_cell_solid(vec3<i32>(floor(mix(a, b, f32(k) * 0.25)))) {
+            return false;
+        }
+    }
+    return true;
+}
 fn fast_global_illumination(
     normal:          vec3<f32>,
     sun_dir:         vec3<f32>,
@@ -715,8 +809,8 @@ fn hit_radiance(hit: VoxelHit, origin: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
     if n_dot_l > 0.0 && day_factor > 0.0 {
         sun = n_dot_l * trace_sun_steps(pos, hit.normal, sun_dir, 96.0, HIT_SHADOW_STEPS);
     }
-    // Hits are rarely open to the whole sky; take the ambient down a bit.
-    let ambient = fast_global_illumination(hit.normal, sun_dir, day_factor, twilight, 0.75);
+    // Hits are rarely open to the whole sky; none at all under cover.
+    let ambient = fast_global_illumination(hit.normal, sun_dir, day_factor, twilight, hit_sky_exposure(pos, hit.normal));
     let lit = sun_tint_color(day_factor) * (sun * 0.62 * day_factor) + ambient;
     let emission = textureSampleLevel(
         texture_atlas,
@@ -1172,7 +1266,15 @@ fn block_texture_uv(uv: vec2<f32>, world_pos: vec3<f32>, normal_index: u32, tex_
 /// GI (1 + index into NORMALS; the target is cleared to 0).
 @fragment
 fn fs_depth_normal(in: DepthOutput) -> @location(0) u32 {
-    return in.normal_index + 1u;
+    return prepass_code(in);
+}
+
+/// What the depth prepass stores per sample: the face normal (1 + index
+/// into NORMALS, bits 0..3) and the atlas layer (bits 3..), so the deferred
+/// passes know the material without sampling the atlas per pixel. 0 is
+/// anything the prepass did not draw.
+fn prepass_code(in: DepthOutput) -> u32 {
+    return (in.normal_index + 1u) | (in.tex_index << 3u);
 }
 
 /// Depth prepass of alpha-tested blocks: the alpha test, then the normal.
@@ -1181,7 +1283,7 @@ fn fs_depth_cutout(in: DepthOutput) -> @location(0) u32 {
     let uv = block_texture_uv(in.uv, in.world_pos, in.normal_index, in.tex_index);
     let alpha = textureSample(texture_atlas, texture_sampler, uv, i32(in.tex_index)).a;
     if alpha < 0.5 { discard; }
-    return in.normal_index + 1u;
+    return prepass_code(in);
 }
 
 /// Recolours grass and leaves texels to the column's climate colour while
@@ -1254,27 +1356,51 @@ fn traced_visibility(in: VertexOutput) -> f32 {
 
 /// Sun visibility from the deferred shadow mask. The mask was traced from
 /// the pixel's nearest depth sample; a fragment that is not that surface
-/// (the far side of an anti-aliased silhouette) traces its own ray.
-/// Within this distance a fragment the mask does not describe traces its own
-/// ray; further away it takes the mask anyway (a coarse far shadow is not
-/// worth a ray). Mirrors `NEAR_RAY_DISTANCE` in shadow_grid.rs.
+/// (the far side of an anti-aliased silhouette) takes the mask of a
+/// neighbouring pixel that shows its surface instead. Tracing its own ray
+/// here kept the whole sun tracer in this shader, and its registers slowed
+/// every terrain fragment down for the few that needed it.
+/// Within this distance a fragment the mask does not describe looks for a
+/// neighbour; further away it takes the mask anyway (a coarse far shadow is
+/// not worth it). Mirrors `NEAR_RAY_DISTANCE` in shadow_grid.rs.
 const NEAR_RAY_DISTANCE: f32 = 96.0;
+
+/// `true` when the nearest depth sample of `pixel` lies on the fragment's
+/// surface (within `reach` blocks of `world_pos`).
+fn mask_describes(pixel: vec2<i32>, size: vec2<i32>, world_pos: vec3<f32>, reach: f32) -> bool {
+    let p = clamp(pixel, vec2<i32>(0), size - vec2<i32>(1));
+    let nearest = textureLoad(resolved_depth, p, 0).r;
+    if nearest >= 1.0 {
+        return false;
+    }
+    let uv = (vec2<f32>(p) + vec2<f32>(0.5)) / vec2<f32>(size);
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let h = uniforms.inv_view_proj * vec4<f32>(ndc, nearest, 1.0);
+    return length(h.xyz / h.w - world_pos) <= reach;
+}
 
 /// `footprint` is the world-space size of the pixel on its face: the
 /// nearest depth sample may lie up to about that far from the pixel centre
 /// on the same (steeply viewed) face.
 fn masked_visibility(in: VertexOutput, footprint: f32) -> f32 {
     let pixel = vec2<i32>(in.clip_position.xy);
-    let nearest = textureLoad(resolved_depth, pixel, 0).r;
-    let uv = in.clip_position.xy / vec2<f32>(textureDimensions(resolved_depth));
-    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    let h = uniforms.inv_view_proj * vec4<f32>(ndc, nearest, 1.0);
+    let size = vec2<i32>(textureDimensions(resolved_depth));
     let dist = length(in.world_pos - uniforms.camera_pos);
-    if dist >= NEAR_RAY_DISTANCE
-        || (nearest < 1.0 && length(h.xyz / h.w - in.world_pos) <= 0.05 + dist * 0.01 + footprint) {
+    let reach = 0.05 + dist * 0.01 + footprint;
+    if dist >= NEAR_RAY_DISTANCE || mask_describes(pixel, size, in.world_pos, reach) {
         return textureLoad(shadow_mask, pixel, 0).r;
     }
-    return shadow_ray(in, in.world_pos);
+    // The far side of a silhouette: the neighbour across the edge usually
+    // shows this surface (one more pixel of reach for the offset).
+    for (var i = 0; i < 4; i++) {
+        let q = clamp(pixel + array<vec2<i32>, 4>(vec2<i32>(1, 0), vec2<i32>(-1, 0), vec2<i32>(0, 1), vec2<i32>(0, -1))[i],
+            vec2<i32>(0), size - vec2<i32>(1));
+        if mask_describes(q, size, in.world_pos, reach + footprint) {
+            return textureLoad(shadow_mask, q, 0).r;
+        }
+    }
+    // Nothing nearby shows it (a sliver): the per-vertex sky-light estimate.
+    return in.sun.a;
 }
 
 /// Horizontal distance at which terrain seen from underwater is fully fogged;
@@ -1317,7 +1443,7 @@ const EMITTER_GI_RANGE: f32 = 92.0;
 /// lighting multiply and fog. `traced` is the sun visibility, used only
 /// where `sun_trace_wanted` holds. `gi` is the deferred GI with its
 /// convergence in alpha.
-fn shade(in: VertexOutput, texel: vec3<f32>, traced: f32, pbr: vec4<f32>, emission: vec4<f32>, details: vec4<f32>, gi: vec4<f32>) -> vec4<f32> {
+fn shade(in: VertexOutput, texel: vec3<f32>, traced: f32, pbr: vec4<f32>, emission: vec4<f32>, details: vec4<f32>, gi: vec4<f32>, reflection: vec4<f32>) -> vec4<f32> {
     let wants_sun = max(in.sun.r, max(in.sun.g, in.sun.b)) > 0.01 && in.fog.a < 0.98;
     let params = shadow_grid.params;
     let to_camera = uniforms.camera_pos - in.world_pos;
@@ -1425,23 +1551,20 @@ fn shade(in: VertexOutput, texel: vec3<f32>, traced: f32, pbr: vec4<f32>, emissi
         let wobble = vec3<f32>(noise - 0.5, fract(noise * 7.31) - 0.5, fract(noise * 13.7) - 0.5);
         refl_dir = normalize(refl_dir + wobble * alpha * 0.35);
         let sky_vis = mix(0.12, 1.0, in.sun.a);
-        var env = sky_color(refl_dir) * sky_vis;
+        let sky = sky_color(refl_dir) * sky_vis;
+        var env = sky;
         if grid_on && dist < REFLECTION_RANGE {
-            let origin = in.world_pos + geo_normal * 0.03;
-            let rough = roughness >= REFLECTION_ROUGH;
-            let hit = trace_voxel(
-                origin,
-                refl_dir,
-                select(REFLECTION_MAX_T, REFLECTION_ROUGH_MAX_T, rough),
-                select(REFLECTION_STEPS, REFLECTION_ROUGH_STEPS, rough),
-            );
-            if hit.found {
-                env = hit_radiance(hit, origin, refl_dir);
-            } else if refl_dir.y <= 0.0 {
-                env = mix(env, vec3<f32>(0.0), 0.5);
-            }
+            // The voxel ray itself is traced at half resolution by the GI
+            // passes (`reflect_trace` in gi.wgsl) around the face's mirror
+            // direction; here only the sky it missed is evaluated, with this
+            // pixel's own mapped normal. Tracing in this shader made its
+            // register use (and so the whole terrain pass) far heavier.
+            let traced = reflection;
+            // A ray down into the ground that hit nothing (unloaded data).
+            let miss = select(sky, sky * 0.5, refl_dir.y <= 0.0);
+            let traced_env = traced.rgb + miss * (1.0 - traced.a);
             // Fade the traced result back into the sky at the range's edge.
-            env = mix(sky_color(refl_dir) * sky_vis, env, 1.0 - smoothstep(REFLECTION_RANGE * 0.7, REFLECTION_RANGE, dist));
+            env = mix(sky, traced_env, 1.0 - smoothstep(REFLECTION_RANGE * 0.7, REFLECTION_RANGE, dist));
         }
         specular += env * fresnel_env * gloss * material_ao;
     }
@@ -1560,11 +1683,11 @@ fn fs_opaque(in: VertexOutput) -> @location(0) vec4<f32> {
     let details = textureSampleLevel(texture_atlas, material_sampler, uv, i32(in.tex_index + MATERIAL_DETAIL_LAYER_OFFSET), material_lod);
     // `shade` only adds GI within GI_RANGE with the voxel grid on; beyond it
     // the lookup (often the 16-fetch cache fallback) would be thrown away.
-    var gi = vec4<f32>(0.0);
+    var deferred: DeferredSample;
     if gi_wanted(in) {
-        gi = gi_sample(in.clip_position.xy, in.world_pos, NORMALS[in.normal_index]);
+        deferred = gi_sample(in.clip_position.xy, in.world_pos, NORMALS[in.normal_index]);
     }
-    return shade(in, tex.rgb, traced, pbr, emission, details, gi);
+    return shade(in, tex.rgb, traced, pbr, emission, details, deferred.gi, deferred.reflection);
 }
 
 /// Alpha-tested dynamic models (remote players): no prepass, so they keep
@@ -1579,5 +1702,5 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let emission = sample_atlas_bilinear(uv, i32(in.tex_index + EMISSIVE_LAYER_OFFSET));
     let details = sample_atlas_bilinear(uv, i32(in.tex_index + MATERIAL_DETAIL_LAYER_OFFSET));
     // Not in the depth prepass, so the deferred GI has no samples for them.
-    return shade(in, tex.rgb, traced, pbr, emission, details, vec4<f32>(0.0));
+    return shade(in, tex.rgb, traced, pbr, emission, details, vec4<f32>(0.0), vec4<f32>(0.0));
 }

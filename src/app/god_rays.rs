@@ -1,10 +1,16 @@
 //! Volumetric light shafts ("god rays"), `src/shaders/god_rays.wgsl`.
 //!
-//! Three compute passes at a reduced resolution ([`GodRaysResolution`]):
+//! A sun-space occluder map, then three compute passes at a reduced
+//! resolution ([`GodRaysResolution`]):
 //!
-//! 1. `main` marches every view ray through the air and traces the sun (or
-//!    moon) through the voxel shadow grid at each sample. It writes the
-//!    in-scattered light and the march distance into the raw target.
+//! 0. `sun_map_main` builds an orthographic "shadow map" seen from the sun
+//!    (or moon) out of the voxel shadow grid: one ray per texel falls from
+//!    above the highest caster to the first shadow-casting cell
+//!    ([`SUN_MAP_SIZE`]² rays, a fraction of a millisecond).
+//! 1. `main` marches every view ray through the air and reads that map at
+//!    each sample (bilinear PCF, four texel reads instead of a voxel trace).
+//!    It writes the in-scattered light and the march distance into the raw
+//!    target.
 //! 2. `temporal` reprojects last frame's accumulation through the stored march
 //!    distance, clips it to the current neighbourhood and blends it with the
 //!    new samples, so the few jittered steps per texel converge instead of
@@ -19,6 +25,8 @@ use super::graphics::GodRaysResolution;
 /// Camera jumps longer than this (blocks per frame) drop the history.
 const TELEPORT_DISTANCE: f32 = 16.0;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Side of the sun-space occluder map in texels (`SUN_MAP_SIZE` in WGSL).
+const SUN_MAP_SIZE: u32 = 512;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -50,6 +58,9 @@ struct Targets {
 }
 
 struct Pipelines {
+    sun_map: wgpu::ComputePipeline,
+    sun_map_bind_group: wgpu::BindGroup,
+    sun_map_view: wgpu::TextureView,
     march: wgpu::ComputePipeline,
     temporal: wgpu::ComputePipeline,
     denoise: wgpu::ComputePipeline,
@@ -89,16 +100,58 @@ impl GodRays {
                 compilation_options: Default::default(),
             })
         };
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("God Rays Params"),
+            size: std::mem::size_of::<TemporalParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sun_map = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("God Rays Sun Map"),
+            size: wgpu::Extent3d {
+                width: SUN_MAP_SIZE,
+                height: SUN_MAP_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let sun_map_view = sun_map.create_view(&wgpu::TextureViewDescriptor::default());
+        let sun_map_pipeline = pipeline("God Rays Sun Map Pipeline", "sun_map_main");
+        let sun_map_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("God Rays Sun Map Bind Group"),
+            layout: &sun_map_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: inputs.uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: inputs.shadow_grid.bits_buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: inputs.shadow_grid.header_buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::TextureView(&sun_map_view),
+                },
+            ],
+        });
         let pipelines = Pipelines {
+            sun_map: sun_map_pipeline,
+            sun_map_bind_group,
+            sun_map_view,
             march: pipeline("God Rays March Pipeline", "main"),
             temporal: pipeline("God Rays Temporal Pipeline", "temporal"),
             denoise: pipeline("God Rays Denoise Pipeline", "denoise"),
-            params: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("God Rays Params"),
-                size: std::mem::size_of::<TemporalParams>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
+            params,
         };
         Self {
             targets: pipelines.create_targets(device, inputs, surface_size, resolution),
@@ -174,12 +227,28 @@ impl GodRays {
             pass.dispatch_workgroups(groups.0, groups.1, 1);
         };
         let (begin, end) = timestamps.map_or((None, None), |(_, b, e)| (Some(b), Some(e)));
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("God Rays Sun Map Pass"),
+                timestamp_writes: timestamps.map(|(query_set, _, _)| {
+                    wgpu::ComputePassTimestampWrites {
+                        query_set,
+                        beginning_of_pass_write_index: begin,
+                        end_of_pass_write_index: None,
+                    }
+                }),
+            });
+            pass.set_pipeline(&self.pipelines.sun_map);
+            pass.set_bind_group(0, &self.pipelines.sun_map_bind_group, &[]);
+            let groups = SUN_MAP_SIZE.div_ceil(8);
+            pass.dispatch_workgroups(groups, groups, 1);
+        }
         run(
             encoder,
             "God Rays March Pass",
             &self.pipelines.march,
             &self.targets.march_bind_group,
-            begin,
+            None,
             None,
         );
         run(
@@ -277,6 +346,7 @@ impl Pipelines {
                     resource: inputs.shadow_grid.header_buffer().as_entire_binding(),
                 },
                 texture_entry(4, &raw_view),
+                texture_entry(11, &self.sun_map_view),
                 params.clone(),
             ],
         });
@@ -305,5 +375,14 @@ impl Pipelines {
             temporal_bind_group,
             denoise_bind_group,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sun_map_size_matches_shader() {
+        let shader = include_str!("../shaders/god_rays.wgsl");
+        assert!(shader.contains(&format!("const SUN_MAP_SIZE: u32 = {}u;", super::SUN_MAP_SIZE)));
     }
 }

@@ -1006,7 +1006,8 @@ mod depth_resolve_tests {
 
     #[test]
     fn composite_shader_parses_and_validates() {
-        let source = include_str!("../shaders/composite.wgsl");
+        let source = crate::app::post::composite_source();
+        let source = source.as_str();
         let module = wgpu::naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{e:?}"));
         wgpu::naga::valid::Validator::new(
             wgpu::naga::valid::ValidationFlags::all(),

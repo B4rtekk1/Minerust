@@ -117,8 +117,11 @@ impl AntiAliasing {
 #[serde(rename_all = "lowercase")]
 pub enum GodRaysResolution {
     Full,
-    Half,
+    /// Default: the march reads a sun-space occluder map instead of tracing
+    /// the voxel grid per sample, so half resolution costs about what
+    /// quarter used to and keeps beam edges sharp.
     #[default]
+    Half,
     Quarter,
 }
 

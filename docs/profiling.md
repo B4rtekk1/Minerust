@@ -30,13 +30,14 @@ MINERUST_AUTOSTART=12345 MINERUST_BENCH=30 cargo run --release
 | `MINERUST_BENCH_VIEW=path` + `MINERUST_BENCH_PATH=x0,y0,z0,x1,y1,z1` | GI stability test, see below |
 | `MINERUST_BENCH_VIEW=room` | Builds a closed plank room with a window towards the sun near spawn and looks at the light shaft (god-rays test; pair with `MINERUST_SUN_ANGLE`, held still during the run). `MINERUST_BENCH_ROOM_CAM=dx,dz,yaw_deg,pitch_deg` moves the camera within the room, e.g. `-1.2,3.0,80,20` stands in the beam looking at the window |
 | `MINERUST_BENCH_VIEW=pose` + `MINERUST_BENCH_POSE=x,y,z,yaw_deg,pitch_deg` | Fixed camera (negative `y` stands on the terrain), e.g. `60,-1,-10,80,8` with `MINERUST_SUN_ANGLE=0.25` for shafts through trees on seed 12345 |
+| `MINERUST_BENCH_ROOM_LIGHT=magma\|lamp\|glowstone\|crystal` | Turns the room into a light-leak test: window closed, a one-block plank wall splits it (door at its +x end), the light sits against the far side; the near side (`dz <= 0`) must only get light through the door. `MINERUST_BENCH_ROOM_DEPTH=<blocks>` buries the room that far below the terrain (a cave), e.g. `24` with `MINERUST_BENCH_ROOM_CAM=-1,-3.5,90,10` looks at the dark side |
 | `MINERUST_GOD_RAYS=quarter\|half\|full` | Overrides the saved god-rays resolution for this run |
 | `MINERUST_BENCH_SHADOWS=off` | Disables sun shadows for the run without saving the setting |
 | `MINERUST_AA=taa\|4x\|2x\|off` | Overrides the saved anti-aliasing for this run (A/B comparisons) |
 
 The GPU line splits `opaque` into the depth prepass, the shadow mask, the
-GI passes and the terrain shading pass (the in-game overlay shows the same
-split).
+GI passes (which include the terrain reflection passes) and the terrain
+shading pass (the in-game overlay shows the same split).
 
 For a reliable A/B comparison run each variant at least twice: run-to-run
 noise is around 0.2 ms, and laptop GPUs drift with temperature.
@@ -83,9 +84,9 @@ can be changed in the menu (anti-aliasing applies at the next start).
 
 | Key | Values | Cost |
 |---|---|---|
-| `anti_aliasing` | `taa`, `4x`, `2x`, `off` | `taa` (default): temporal AA, ~0.6–0.7 ms at 1080p on an RTX 3050 Laptop, smooths texture and shading aliasing too; MSAA 4× costs roughly 1.4 ms and 2× roughly 0.7 ms and only smooths geometry edges |
+| `anti_aliasing` | `taa`, `4x`, `2x`, `off` | `taa` (default): temporal AA, ~0.85 ms at 1080p on an RTX 3050 Laptop including the light-shaft upsampling it takes over from the composite pass, smooths texture and shading aliasing too; MSAA 4× costs roughly 1.4 ms and 2× roughly 0.7 ms and only smooths geometry edges |
 | `shadows` | `on`, `off` | Ray-traced sun shadows (shadow mask pass) |
-| `god_rays` | `quarter`, `half`, `full` | Resolution of the volumetric light shafts. On an RTX 3050 Laptop at 1080p: quarter (default) 0.8 ms in a room / 1.7 ms looking at the sun through trees; half 2.8 / 6.1 ms; full 13 / 24 ms. Half and full are only marginally sharper |
+| `god_rays` | `quarter`, `half`, `full` | Resolution of the volumetric light shafts. On an RTX 3050 Laptop at 1080p: half (default) 0.9 ms in a room and looking at the sun through trees (about 0.2 ms of it builds the sun-space occluder map); quarter about 0.45 ms. Before the occluder map (per-sample voxel traces) quarter cost 0.8 / 1.7 ms and half 2.8 / 6.1 ms |
 | `water` | `realistic`, `classic` | `realistic` traces water reflections and keeps the voxel grid streamed for terrain reflections and GI |
 
 ## Nsight Graphics GPU Trace (NVIDIA, Linux)

@@ -8,7 +8,9 @@
 //! light, `temporal`
 //! (material/depth-validated reprojection with variance clipping), three
 //! variance-guided `atrous` passes, and a camera-following irradiance cache
-//! update. The terrain shading pass reads the result and cache through
+//! update, then the terrain's environment reflections (`reflect_trace`:
+//! one ray per sample around the face's mirror direction, and
+//! `reflect_temporal`). The terrain shading pass reads the result and cache through
 //! [`Gi::terrain_bind_group`] (group 3 of the terrain pipelines).
 //!
 //! Memory at 1080p (960×540 samples): about 46 MB of half-resolution targets
@@ -57,6 +59,8 @@ struct ParityGroups {
     temporal: wgpu::BindGroup,
     atrous: Vec<wgpu::BindGroup>,
     cache_update: wgpu::BindGroup,
+    reflect_trace: wgpu::BindGroup,
+    reflect_temporal: wgpu::BindGroup,
     terrain: wgpu::BindGroup,
 }
 
@@ -73,6 +77,8 @@ pub struct Gi {
     temporal_pipeline: wgpu::ComputePipeline,
     atrous_pipeline: wgpu::ComputePipeline,
     cache_pipeline: wgpu::ComputePipeline,
+    reflect_trace_pipeline: wgpu::ComputePipeline,
+    reflect_temporal_pipeline: wgpu::ComputePipeline,
     terrain_layout: wgpu::BindGroupLayout,
     /// One parameter buffer per pass that needs its own `step`: index 0 for
     /// trace/temporal, 1.. for the à-trous passes.
@@ -194,6 +200,8 @@ impl Gi {
         let temporal_pipeline = pipeline("GI Temporal Pipeline", "temporal");
         let atrous_pipeline = pipeline("GI A-Trous Pipeline", "atrous");
         let cache_pipeline = pipeline("GI Irradiance Cache Pipeline", "update_cache");
+        let reflect_trace_pipeline = pipeline("Reflection Trace Pipeline", "reflect_trace");
+        let reflect_temporal_pipeline = pipeline("Reflection Temporal Pipeline", "reflect_temporal");
         let terrain_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Terrain GI Layout"),
             entries: &[
@@ -229,6 +237,7 @@ impl Gi {
                     },
                     count: None,
                 },
+                unfilterable_texture(5),
             ],
         });
         let params = (0..=ATROUS_STEPS.len())
@@ -253,6 +262,8 @@ impl Gi {
                 &temporal_pipeline,
                 &atrous_pipeline,
                 &cache_pipeline,
+                &reflect_trace_pipeline,
+                &reflect_temporal_pipeline,
             ],
             &terrain_layout,
         );
@@ -263,6 +274,8 @@ impl Gi {
             temporal_pipeline,
             atrous_pipeline,
             cache_pipeline,
+            reflect_trace_pipeline,
+            reflect_temporal_pipeline,
             terrain_layout,
             params,
             targets,
@@ -279,7 +292,7 @@ impl Gi {
         size: [u32; 2],
         inputs: &GiInputs,
         params: &[wgpu::Buffer],
-        [trace, restir_spatial, restir_final, temporal, atrous, cache_update]: [&wgpu::ComputePipeline; 6],
+        [trace, restir_spatial, restir_final, temporal, atrous, cache_update, reflect_trace, reflect_temporal]: [&wgpu::ComputePipeline; 8],
         terrain_layout: &wgpu::BindGroupLayout,
     ) -> Targets {
         let geometry = [0, 1].map(|i| {
@@ -330,6 +343,10 @@ impl Gi {
         let direct_v = view(&create_texture(device, "GI ReSTIR Direct", size, COLOR_FORMAT));
         let filter_a_v = view(&create_texture(device, "GI Filter A", size, COLOR_FORMAT));
         let filter_b_v = view(&create_texture(device, "GI Filter B", size, COLOR_FORMAT));
+        let reflection_raw_v = view(&create_texture(device, "Reflection Raw", size, COLOR_FORMAT));
+        let reflection = [0, 1].map(|i| {
+            view(&create_texture(device, &format!("Reflection History {i}"), size, COLOR_FORMAT))
+        });
 
         // Bindings every pass may use; each pipeline's auto layout keeps only
         // the ones its entry point references.
@@ -467,6 +484,26 @@ impl Gi {
                 ],
                 &params[0],
             );
+            let reflect_trace_group = bind(
+                "Reflection Trace Bind Group",
+                reflect_trace,
+                &[0, 1, 2, 3, 4, 5, 6, 8, 33],
+                vec![(8, tv(geometry_v)), (33, tv(&reflection_raw_v))],
+                &params[0],
+            );
+            let reflect_temporal_group = bind(
+                "Reflection Temporal Bind Group",
+                reflect_temporal,
+                &[0, 1, 6, 8, 9, 34, 35, 36],
+                vec![
+                    (8, tv(geometry_v)),
+                    (9, tv(geometry_prev_v)),
+                    (34, tv(&reflection_raw_v)),
+                    (35, tv(&reflection[1 - p])),
+                    (36, tv(&reflection[p])),
+                ],
+                &params[0],
+            );
             let terrain = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Terrain GI Bind Group"),
                 layout: terrain_layout,
@@ -491,6 +528,10 @@ impl Gi {
                         binding: 4,
                         resource: tv(&cache_direction[p]),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: tv(&reflection[p]),
+                    },
                 ],
             });
             ParityGroups {
@@ -500,6 +541,8 @@ impl Gi {
                 temporal: temporal_group,
                 atrous: atrous_groups,
                 cache_update: cache_update_group,
+                reflect_trace: reflect_trace_group,
+                reflect_temporal: reflect_temporal_group,
                 terrain,
             }
         });
@@ -526,6 +569,8 @@ impl Gi {
                 &self.temporal_pipeline,
                 &self.atrous_pipeline,
                 &self.cache_pipeline,
+                &self.reflect_trace_pipeline,
+                &self.reflect_temporal_pipeline,
             ],
             &self.terrain_layout,
         );
@@ -653,6 +698,20 @@ impl Gi {
                 groups,
             );
         }
+        run(
+            encoder,
+            "Reflection Trace",
+            &self.reflect_trace_pipeline,
+            &set.reflect_trace,
+            groups,
+        );
+        run(
+            encoder,
+            "Reflection Temporal",
+            &self.reflect_temporal_pipeline,
+            &set.reflect_temporal,
+            groups,
+        );
         let cache_groups = [
             CACHE_SIZE[0].div_ceil(CACHE_WORKGROUP),
             CACHE_SIZE[1].div_ceil(CACHE_WORKGROUP),

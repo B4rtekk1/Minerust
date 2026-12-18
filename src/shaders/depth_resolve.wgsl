@@ -16,8 +16,9 @@ var msaa_depth: texture_depth_multisampled_2d;
 @group(0) @binding(1)
 var hiz_seed: texture_storage_2d<r32float, write>;
 
-/// r: nearest depth, g: the face normal code of that sample (1 + index
-/// into NORMALS of terrain.wgsl, 0 for anything but prepass terrain).
+/// r: nearest depth, g: the prepass code of that sample (`prepass_code` in
+/// terrain.wgsl: 1 + index into NORMALS in bits 0..3, the atlas layer
+/// above; 0 for anything but prepass terrain).
 @group(0) @binding(2)
 var resolved_depth: texture_storage_2d<rg32float, write>;
 

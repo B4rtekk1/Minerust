@@ -274,9 +274,13 @@ pub fn merge_minecraft_pbr_maps<P: AsRef<Path>>(
     Ok(out)
 }
 
+/// Perceptual roughness from LabPBR perceptual smoothness, the convention
+/// of every material layer: the shaders square it into the GGX alpha
+/// themselves. (Squaring it here as well made every pack material far
+/// glossier than authored: smoothness 0.5 gave alpha 0.06 instead of 0.25,
+/// tight highlights and sky sheen on stone and dirt, a plastic look.)
 fn labpbr_roughness(smoothness: u8) -> f32 {
-    let roughness = 1.0 - f32::from(smoothness) / 255.0;
-    roughness * roughness
+    1.0 - f32::from(smoothness) / 255.0
 }
 
 fn labpbr_metallic(f0: u8) -> u8 {
@@ -980,6 +984,15 @@ mod pbr_tests {
             .chunks_exact(4)
             .all(|pixel| pixel[3] == 255));
         assert_eq!(data[stone_emission + 3], 0);
+    }
+
+    #[test]
+    fn labpbr_smoothness_maps_to_perceptual_roughness() {
+        // The shaders square roughness into the GGX alpha; the layer must
+        // hold the perceptual value, not alpha.
+        assert_eq!(labpbr_roughness(255), 0.0);
+        assert_eq!(labpbr_roughness(0), 1.0);
+        assert!((labpbr_roughness(128) - 0.498).abs() < 0.002);
     }
 
     #[test]

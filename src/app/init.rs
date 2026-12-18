@@ -870,7 +870,7 @@ impl State {
                     entry_point: Some(fragment_entry),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::R8Uint,
+                        format: wgpu::TextureFormat::R16Uint,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -1472,7 +1472,7 @@ impl State {
         // vignette) and blits the result to the swap-chain surface.
         let composite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Composite Shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/composite.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(super::post::composite_source().into()),
         });
 
         // Intermediate single-sampled color target.  All MSAA-resolved
@@ -1530,7 +1530,7 @@ impl State {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
-                    // Quarter-resolution ray-marched god rays (bilateral upsampled).
+                    // Reduced-resolution ray-marched god rays (bilateral upsampled).
                     wgpu::BindGroupLayoutEntry {
                         binding: 3,
                         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -1586,7 +1586,11 @@ impl State {
             &device,
             &config,
             &scene_color_view,
-            &ssr_hiz_view,
+            &super::post::TaaInputs {
+                resolved_depth: &ssr_hiz_view,
+                uniform_buffer: &uniform_buffer,
+                god_rays: god_rays.output_view(),
+            },
             graphics.anti_aliasing == super::graphics::AntiAliasing::Taa,
         );
         let composite_inputs = super::resize::CompositeInputs {
@@ -1629,7 +1633,13 @@ impl State {
             fragment: Some(wgpu::FragmentState {
                 module: &composite_shader,
                 entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[(
+                        "GOD_RAYS_IN_TAA",
+                        if post.taa_enabled() { 1.0 } else { 0.0 },
+                    )],
+                    ..Default::default()
+                },
                 targets: &[Some(wgpu::ColorTargetState {
                     format: surface_format,
                     blend: None, // opaque blit – no blending needed
@@ -2075,8 +2085,9 @@ impl State {
         depth_texture.create_view(&wgpu::TextureViewDescriptor::default())
     }
 
-    /// Face normal of the depth prepass (`fs_depth_normal` in terrain.wgsl:
-    /// 1 + index into NORMALS, 0 where no terrain was drawn), at the scene's
+    /// Prepass code of the depth prepass (`prepass_code` in terrain.wgsl:
+    /// 1 + index into NORMALS in bits 0..3, the atlas layer above, 0 where
+    /// no terrain was drawn), at the scene's
     /// sample count. The depth resolve copies the nearest sample's code next
     /// to the resolved depth, so the shadow mask and GI use exact normals
     /// instead of reconstructing them from depth differences (which fails
@@ -2097,7 +2108,7 @@ impl State {
                 mip_level_count: 1,
                 sample_count,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Uint,
+                format: wgpu::TextureFormat::R16Uint,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             })

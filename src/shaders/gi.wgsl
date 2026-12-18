@@ -123,6 +123,12 @@ struct GiParams {
 @group(0) @binding(32) var direct_in: texture_2d<f32>;
 /// Final filtered GI and current geometry/variance, read by `update_cache`.
 @group(0) @binding(21) var cache_current: texture_2d<f32>;
+// Traced reflections (section 5): this frame's rays, and the temporally
+// accumulated result the terrain shader reads (ping-pong).
+@group(0) @binding(33) var refl_raw_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(34) var refl_raw_in: texture_2d<f32>;
+@group(0) @binding(35) var refl_history_prev: texture_2d<f32>;
+@group(0) @binding(36) var refl_history_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(22) var variance_current: texture_2d<f32>;
 @group(0) @binding(23) var cache_direction_out: texture_storage_3d<rgba16float, write>;
 
@@ -237,7 +243,7 @@ fn surface_at(pixel: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
     let to_camera = uniforms.camera_pos - c.xyz;
     // Exact face normal from the depth prepass (same code as w below);
     // reconstruct it from depth differences only where it is missing.
-    let code = textureLoad(scene_depth, clamp(pixel, vec2<i32>(0), size - vec2<i32>(1)), 0).g;
+    let code = f32(u32(textureLoad(scene_depth, clamp(pixel, vec2<i32>(0), size - vec2<i32>(1)), 0).g) & 7u);
     if code >= 0.5 && code <= 6.5 {
         return vec4<f32>(c.xyz + to_camera * depth_pullback(to_camera), round(code));
     }
@@ -326,7 +332,15 @@ fn cache_sample(world_pos: vec3<f32>, surface_normal: vec3<f32>) -> vec4<f32> {
             continue;
         }
         let value = textureLoad(cache_prev, cell, 0);
-        let direction = textureLoad(cache_direction_prev, cell, 0).xyz;
+        if value.a <= 0.0 {
+            continue;
+        }
+        let stored = textureLoad(cache_direction_prev, cell, 0);
+        let center = gi.prev_cache_origin + vec3<f32>(cell) * gi.cache_spacing;
+        if !cache_cell_visible(world_pos, surface_normal, center, stored) {
+            continue;
+        }
+        let direction = stored.xyz;
         let axis_weight = mix(vec3<f32>(1.0) - f, f, vec3<f32>(offset));
         let directional_weight = smoothstep(-0.2, 0.65, dot(normalize(direction), surface_normal));
         let weight = axis_weight.x * axis_weight.y * axis_weight.z * value.a * directional_weight;
@@ -373,7 +387,8 @@ const SUN_PROBE_REACH: f32 = 16.0;
 /// jittered every frame. The probes are independent loads instead of a
 /// dependent ray march (the full shadow ray cost three times the rest of
 /// the GI trace), and the temporal accumulation turns the jitter into an
-/// average over the whole segment. Anything beyond the reach counts as lit.
+/// average over the whole segment. Anything beyond the reach counts as lit
+/// unless that point lies under cover (`hit_sky_exposure`).
 fn sun_probe(pos: vec3<f32>, normal: vec3<f32>, sun: vec3<f32>, jitter: f32) -> f32 {
     let origin = pos + normal * 0.05;
     let span = (SUN_PROBE_REACH - 1.0) / f32(SUN_PROBES);
@@ -382,6 +397,12 @@ fn sun_probe(pos: vec3<f32>, normal: vec3<f32>, sun: vec3<f32>, jitter: f32) -> 
         if cell_filled(vec3<i32>(floor(origin + sun * t))) {
             return 0.0;
         }
+    }
+    // Beyond the reach counts as lit only out in the open: a probe that
+    // ends deep under the terrain (a long cave passage towards the sun)
+    // is in the dark.
+    if hit_sky_exposure(origin + sun * SUN_PROBE_REACH, vec3<f32>(0.0)) < HIT_SKY_EXPOSURE * 0.5 {
+        return 0.0;
     }
     return 1.0;
 }
@@ -425,8 +446,8 @@ fn gi_hit_radiance(hit: VoxelHit, origin: vec3<f32>, dir: vec3<f32>, jitter: f32
     if n_dot_l > 0.0 && day_factor > 0.0 {
         sun = n_dot_l * sun_probe(pos, hit.normal, sun_dir, jitter);
     }
-    // Hits are rarely open to the whole sky; take the ambient down a bit.
-    let ambient = fast_global_illumination(hit.normal, sun_dir, day_factor, twilight, 0.75);
+    // Hits are rarely open to the whole sky; none at all under cover.
+    let ambient = fast_global_illumination(hit.normal, sun_dir, day_factor, twilight, hit_sky_exposure(pos, hit.normal));
     let lit = sun_tint_color(day_factor) * (sun * 0.62 * day_factor) + ambient;
     let cached = cache_sample(pos, hit.normal);
     let subsurface = albedo * details.g * sun_tint_color(day_factor)
@@ -814,17 +835,17 @@ fn gi_surface(h: vec2<i32>) -> vec4<f32> {
     return surface;
 }
 
-fn surface_metadata(surface: vec4<f32>) -> vec4<f32> {
+fn surface_metadata(surface: vec4<f32>, h: vec2<i32>) -> vec4<f32> {
     if surface.w < 0.5 {
         return vec4<f32>(0.0);
     }
     let normal = AXIS_NORMALS[u32(surface.w) - 1u];
     let plane = plane_of(surface);
-    return vec4<f32>(
-        plane,
-        length(surface.xyz - uniforms.camera_pos),
-        f32(surface_material_layer(surface.xyz, normal)),
-    );
+    // The exact atlas layer from the depth prepass where it drew this
+    // sample, the shadow grid's per-column estimate elsewhere.
+    let code = u32(textureLoad(scene_depth, h * 2, 0).g);
+    let layer = select(surface_material_layer(surface.xyz, normal), (code >> 3u) + 1u, (code & 7u) != 0u);
+    return vec4<f32>(plane, length(surface.xyz - uniforms.camera_pos), f32(layer));
 }
 
 /// Checkerboard tracing: each invocation owns two horizontally adjacent
@@ -844,7 +865,7 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     let skipped = vec2<i32>(pair.x * 2 + 1 - shift, pair.y);
     if skipped.x < size.x {
         let surface = gi_surface(skipped);
-        let metadata = surface_metadata(surface);
+        let metadata = surface_metadata(surface, skipped);
         textureStore(geometry_out, skipped, metadata);
         textureStore(raw_out, skipped, vec4<f32>(0.0));
         // Every sample keeps a reservoir, traced this frame or not, so
@@ -853,7 +874,7 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     if traced.x < size.x {
         let surface = gi_surface(traced);
-        let metadata = surface_metadata(surface);
+        let metadata = surface_metadata(surface, traced);
         var raw = vec4<f32>(0.0);
         if surface.w > 0.5 && length(surface.xyz - uniforms.camera_pos) <= GI_TRACE_RANGE {
             raw = vec4<f32>(trace_sample(surface, traced), 1.0);
@@ -1134,7 +1155,6 @@ fn update_cache(@builtin(global_invocation_id) id: vec3<u32>) {
             value = textureLoad(cache_prev, old_cell, 0);
             direction_value = textureLoad(cache_direction_prev, old_cell, 0);
             value.a *= CACHE_DECAY;
-            direction_value.a *= CACHE_DECAY;
         }
     }
 
@@ -1165,7 +1185,10 @@ fn update_cache(@builtin(global_invocation_id) id: vec3<u32>) {
                         let radiance = gi_hit_radiance(hit, surface.xyz, vec3<f32>(0.0), jitter) * 0.8;
                         value = vec4<f32>(radiance, 0.2);
                     }
-                    direction_value = vec4<f32>(AXIS_NORMALS[u32(metadata.x) - 1u], value.a);
+                    // The surface's normal and plane offset from the cell
+                    // centre, for the visibility test of `cache_cell_visible`.
+                    let surface_normal = AXIS_NORMALS[u32(metadata.x) - 1u];
+                    direction_value = vec4<f32>(surface_normal, dot(surface_normal, surface.xyz - world_pos));
                 }
             }
         }
@@ -1174,4 +1197,167 @@ fn update_cache(@builtin(global_invocation_id) id: vec3<u32>) {
     value = vec4<f32>(clamp(value.rgb, vec3<f32>(0.0), vec3<f32>(32.0)), value.a);
     textureStore(cache_out, cell, value);
     textureStore(cache_direction_out, cell, direction_value);
+}
+
+// ── 5. Reflections ───────────────────────────────────────────────────── //
+//
+// The terrain shader's environment reflection used to trace its voxel ray
+// in the fragment shader; the tracer's registers slowed the whole terrain
+// pass down (about 1.5 ms at 1080p). Here one ray per half-resolution
+// sample follows the face's mirror direction, jittered within the
+// material's roughness lobe every frame, and `reflect_temporal`
+// accumulates the hits. The terrain shader upsamples the result on the
+// same face plane and adds the sky for the share of rays that missed, with
+// its own normal-mapped direction.
+
+/// Mirror strength below which a sample traces no ray (the terrain shader
+/// skips reflections below 0.012 with its mapped normal; a little margin).
+const REFLECTION_TRACE_STRENGTH: f32 = 0.008;
+const REFLECTION_ROUGHNESS_MARGIN: f32 = 0.25;
+
+struct ReflectionMaterial {
+    roughness: f32,
+    f0: vec3<f32>,
+};
+
+/// Average roughness and F0 of an atlas layer: its 1×1 mip (the terrain
+/// shader uses the per-texel values; a ray only needs the lobe width).
+fn reflection_material(layer: u32) -> ReflectionMaterial {
+    let tile_lod = log2(f32(textureDimensions(texture_atlas, 0).x));
+    let pbr = textureSampleLevel(texture_atlas, texture_sampler, vec2<f32>(0.5), i32(layer + PBR_LAYER_OFFSET), tile_lod);
+    let albedo = textureSampleLevel(texture_atlas, texture_sampler, vec2<f32>(0.5), i32(layer), tile_lod).rgb;
+    var m: ReflectionMaterial;
+    m.roughness = clamp(pbr.b, 0.18, 1.0);
+    m.f0 = mix(vec3<f32>(0.04), albedo, pbr.a);
+    return m;
+}
+
+@compute @workgroup_size(8, 8)
+fn reflect_trace(@builtin(global_invocation_id) id: vec3<u32>) {
+    let h = vec2<i32>(id.xy);
+    if any(h >= half_size()) {
+        return;
+    }
+    let g = textureLoad(geometry, h, 0);
+    var result = vec4<f32>(0.0);
+    if g.x > 0.5 && g.w > 0.5 && g.z < REFLECTION_RANGE {
+        let pos = world_at(h * 2, vec2<i32>(uniforms.screen_size)).xyz;
+        let normal = AXIS_NORMALS[u32(g.x) - 1u];
+        let view_dir = normalize(uniforms.camera_pos - pos);
+        let m = reflection_material(u32(g.w) - 1u);
+        let n_dot_v = clamp(dot(normal, view_dir), 0.001, 1.0);
+        // Single texels are glossier than the layer's average: test with a
+        // smoother surface so no texel the terrain shader reflects on is
+        // left without a ray (it would see open sky instead of its
+        // surroundings).
+        let test_roughness = max(m.roughness - REFLECTION_ROUGHNESS_MARGIN, 0.18);
+        let fresnel = fresnel_rough(m.f0, n_dot_v, test_roughness);
+        let gloss = (1.0 - test_roughness) * (1.0 - test_roughness);
+        if max(fresnel.r, max(fresnel.g, fresnel.b)) * gloss > REFLECTION_TRACE_STRENGTH {
+            let alpha = m.roughness * m.roughness;
+            let frame = f32(gi.frame % 64u);
+            let n1 = fract(ign(vec2<f32>(h)) + frame * 0.618034);
+            let n2 = fract(ign(vec2<f32>(h) + vec2<f32>(37.0, 17.0)) + frame * 0.754878);
+            let n3 = fract(n1 * 7.31 + n2 * 3.17);
+            // The terrain shader's wobble lobe, plus a little spread for the
+            // normal maps the face plane does not see.
+            var dir = reflect(-view_dir, normal);
+            dir = normalize(dir + (vec3<f32>(n1, n2, n3) - 0.5) * (alpha * 0.35 + 0.06));
+            dir = normalize(dir + normal * max(0.0, 0.05 - dot(dir, normal)));
+            let rough = m.roughness >= REFLECTION_ROUGH;
+            let origin = pos + normal * 0.03;
+            let hit = trace_voxel(
+                origin,
+                dir,
+                select(REFLECTION_MAX_T, REFLECTION_ROUGH_MAX_T, rough),
+                select(REFLECTION_STEPS, REFLECTION_ROUGH_STEPS, rough),
+            );
+            // Alpha: ±(1 + roughness), positive for a hit, so the temporal
+            // pass needs no atlas lookup; 0 = no ray traced.
+            result = vec4<f32>(0.0, 0.0, 0.0, -1.0 - m.roughness);
+            if hit.found {
+                result = vec4<f32>(firefly_clamp(hit_radiance(hit, origin, dir)), 1.0 + m.roughness);
+            }
+        }
+    }
+    textureStore(refl_raw_out, h, result);
+}
+
+/// A raw reflection sample as radiance and hit coverage (see `reflect_trace`).
+fn reflection_value(raw: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(raw.rgb, select(0.0, 1.0, raw.a > 0.0));
+}
+
+@compute @workgroup_size(8, 8)
+fn reflect_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = half_size();
+    let h = vec2<i32>(id.xy);
+    if any(h >= size) {
+        return;
+    }
+    let raw = textureLoad(refl_raw_in, h, 0);
+    // No ray here (no surface, out of range, or too matte to reflect).
+    if raw.a == 0.0 {
+        textureStore(refl_history_out, h, vec4<f32>(0.0));
+        return;
+    }
+    let current = reflection_value(raw);
+    let roughness = abs(raw.a) - 1.0;
+    let g = textureLoad(geometry, h, 0);
+    let pos = world_at(h * 2, vec2<i32>(uniforms.screen_size)).xyz;
+    let tolerance = plane_tolerance(pos);
+
+    // This frame's rays around the sample: the box the history may stay in.
+    var lo = current;
+    var hi = current;
+    for (var i = 0; i < 4; i++) {
+        let q = clamp(h + array<vec2<i32>, 4>(vec2<i32>(1, 0), vec2<i32>(-1, 0), vec2<i32>(0, 1), vec2<i32>(0, -1))[i],
+            vec2<i32>(0), size - vec2<i32>(1));
+        let tap = textureLoad(refl_raw_in, q, 0);
+        if tap.a != 0.0 {
+            let v = reflection_value(tap);
+            lo = min(lo, v);
+            hi = max(hi, v);
+        }
+    }
+
+    var result = current;
+    if gi.reset == 0u {
+        let clip = gi.prev_view_proj * vec4<f32>(pos, 1.0);
+        if clip.w > 0.0 {
+            let ndc = clip.xy / clip.w;
+            let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            let p = uv * vec2<f32>(size) - vec2<f32>(0.25);
+            let base = vec2<i32>(floor(p));
+            let f = p - floor(p);
+            let prev_distance = length(pos - gi.prev_camera_pos);
+            var sum = vec4<f32>(0.0);
+            var weight = 0.0;
+            for (var i = 0; i < 4; i++) {
+                let o = vec2<i32>(i & 1, i >> 1);
+                let q = base + o;
+                if any(q < vec2<i32>(0)) || any(q >= size) {
+                    continue;
+                }
+                let old_geometry = textureLoad(geometry_prev, q, 0);
+                let same_depth = abs(prev_distance - old_geometry.z) <= max(0.15, prev_distance * 0.08);
+                if !same_plane(g.xy, old_geometry.xy, tolerance) || !same_depth
+                    || abs(g.w - old_geometry.w) >= 0.5 {
+                    continue;
+                }
+                let w = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
+                sum += textureLoad(refl_history_prev, q, 0) * w;
+                weight += w;
+            }
+            if weight > 0.05 {
+                // Rough lobes average many jittered frames; sharp
+                // reflections keep a short history so they follow the view
+                // without smearing.
+                let keep = mix(0.6, 0.9, smoothstep(0.2, 0.6, roughness));
+                let margin = (hi - lo) * 0.25 + vec4<f32>(0.02);
+                result = mix(current, clamp(sum / weight, lo - margin, hi + margin), keep);
+            }
+        }
+    }
+    textureStore(refl_history_out, h, result);
 }

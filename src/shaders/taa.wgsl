@@ -48,9 +48,40 @@ struct TaaParams {
 @group(0) @binding(4) var linear_sampler: sampler;
 @group(0) @binding(5) var output: texture_storage_2d<rgba16float, write>;
 
+/// The scene uniforms (as in composite.wgsl), for the light shafts.
+struct Uniforms {
+    view_proj:      mat4x4<f32>,
+    inv_view_proj:  mat4x4<f32>,
+    camera_pos:     vec3<f32>,
+    time:           f32,
+    sun_position:   vec3<f32>,
+    is_underwater:  f32,
+    screen_size:    vec2<f32>,
+    water_level:    f32,
+    _pad_water:     f32,
+    moon_position:  vec3<f32>,
+    _pad1_moon:     f32,
+    moon_intensity: f32,
+    wind_dir_x:     f32,
+    wind_dir_z:     f32,
+    wind_speed:     f32,
+    rain_factor:    f32,
+    sky_visibility: f32,
+    menu_blur:      f32,
+    _pad_uniforms:  f32,
+};
+
+@group(0) @binding(6) var<uniform> uniforms: Uniforms;
+/// Light shafts (god_rays.wgsl), added to the scene before the resolve
+/// (`god_rays` in god_rays_apply.wgsl, appended to this shader).
+@group(0) @binding(7) var god_rays_texture: texture_2d<f32>;
+
 /// Weight of the newest frame in a converged, static pixel (≈ the average
-/// of the last 10 frames).
-const BLEND_STATIC: f32 = 0.1;
+/// of the last 20 frames). It must average more than the 16-phase jitter
+/// cycle (`JITTER_PHASES` in post.rs): at 0.1 (≈ 10 frames) sub-pixel
+/// detail such as alpha-tested leaves against the sky pulsed with the
+/// cycle, about 40 % more frame-to-frame change on leaves.
+const BLEND_STATIC: f32 = 0.05;
 /// Weight under fast motion: history is resampled every frame then, and a
 /// shorter memory keeps it from going soft.
 const BLEND_MOVING: f32 = 0.4;
@@ -210,9 +241,15 @@ fn resolve(
 ) {
     let size = vec2<i32>(textureDimensions(current));
     let origin = vec2<i32>(group.xy) * GROUP - vec2<i32>(1);
+    let blur = clamp(uniforms.menu_blur, 0.0, 1.0);
     for (var i = i32(local_index); i < TILE * TILE; i += GROUP * GROUP) {
         let q = clamp(origin + vec2<i32>(i % TILE, i / TILE), vec2<i32>(0), size - vec2<i32>(1));
-        tile_color[i] = rgb_to_ycocg(tonemap(sanitize(textureLoad(current, q, 0).rgb)));
+        // The light shafts join the scene here rather than in the composite
+        // pass: their depth-aware upsampling flips between a leaf and the
+        // sky behind it as the jitter moves, which TAA averages only if it
+        // sees it.
+        let shafts = god_rays((vec2<f32>(q) + vec2<f32>(0.5)) / vec2<f32>(size), blur);
+        tile_color[i] = rgb_to_ycocg(tonemap(sanitize(textureLoad(current, q, 0).rgb + shafts)));
         tile_depth[i] = textureLoad(scene_depth, q, 0).r;
     }
     workgroupBarrier();

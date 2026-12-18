@@ -175,8 +175,8 @@ fn surface_at(pixel: vec2<i32>, size: vec2<i32>) -> Surface {
     s.dy = footprint(c.xyz, world_at(pixel - vec2<i32>(0, 1), size), world_at(pixel + vec2<i32>(0, 1), size));
     let to_camera = uniforms.camera_pos - c.xyz;
     // The depth prepass wrote the exact face normal next to the resolved
-    // depth (0 for geometry it did not draw).
-    let code = u32(textureLoad(scene_depth, clamp(pixel, vec2<i32>(0), size - vec2<i32>(1)), 0).g);
+    // depth (0 for geometry it did not draw; bits 3.. hold the material).
+    let code = u32(textureLoad(scene_depth, clamp(pixel, vec2<i32>(0), size - vec2<i32>(1)), 0).g) & 7u;
     if code >= 1u && code <= 6u {
         s.normal = PREPASS_NORMALS[code - 1u];
         s.pos += to_camera * depth_pullback(to_camera);

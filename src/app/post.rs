@@ -27,7 +27,9 @@ const BLOOM_LEVELS: u32 = 6;
 
 /// Sharpening after TAA (see `sharpen` in composite.wgsl): restores the
 /// contrast the history resampling and the reconstruction filter take away.
-const TAA_SHARPEN: f32 = 0.4;
+/// Kept moderate: it also amplifies what little flicker TAA leaves on
+/// high-contrast sub-pixel detail (leaves against the sky).
+const TAA_SHARPEN: f32 = 0.25;
 
 /// Auto-exposure tuning (see `ExposureParams` in exposure.wgsl).
 const MIN_LOG_LUM: f32 = -12.0;
@@ -187,7 +189,7 @@ impl PostFx {
         device: &Device,
         config: &wgpu::SurfaceConfiguration,
         scene_color: &TextureView,
-        resolved_depth: &TextureView,
+        taa_inputs: &TaaInputs,
         taa: bool,
     ) -> Self {
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -200,7 +202,7 @@ impl PostFx {
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
-        let taa = taa.then(|| Taa::new(device, config, scene_color, resolved_depth, &sampler));
+        let taa = taa.then(|| Taa::new(device, config, scene_color, taa_inputs, &sampler));
         let bloom = Bloom::new(device, config, &sampler, [scene_color, scene_color]);
         let exposure = Exposure::new(device, &bloom.levels[0]);
         let mut post = Self {
@@ -227,10 +229,10 @@ impl PostFx {
         device: &Device,
         config: &wgpu::SurfaceConfiguration,
         scene_color: &TextureView,
-        resolved_depth: &TextureView,
+        taa_inputs: &TaaInputs,
     ) {
         if self.taa.is_some() {
-            self.taa = Some(Taa::new(device, config, scene_color, resolved_depth, &self.sampler));
+            self.taa = Some(Taa::new(device, config, scene_color, taa_inputs, &self.sampler));
         }
         self.bloom = Bloom::new(device, config, &self.sampler, [scene_color, scene_color]);
         self.exposure = Exposure::new(device, &self.bloom.levels[0]);
@@ -473,17 +475,44 @@ fn empty_interval(encoder: &mut wgpu::CommandEncoder, query_set: &wgpu::QuerySet
     });
 }
 
+/// `taa.wgsl` with the shared light-shaft upsampling appended.
+pub(super) fn taa_source() -> String {
+    format!(
+        "{}\n{}",
+        include_str!("../shaders/taa.wgsl"),
+        include_str!("../shaders/god_rays_apply.wgsl")
+    )
+}
+
+/// `composite.wgsl` with the shared light-shaft upsampling appended.
+pub(super) fn composite_source() -> String {
+    format!(
+        "{}\n{}",
+        include_str!("../shaders/composite.wgsl"),
+        include_str!("../shaders/god_rays_apply.wgsl")
+    )
+}
+
+/// What the TAA resolve reads besides the scene and its history.
+pub(super) struct TaaInputs<'a> {
+    pub resolved_depth: &'a TextureView,
+    /// The scene uniforms and the light shafts, added before the resolve.
+    pub uniform_buffer: &'a wgpu::Buffer,
+    pub god_rays: &'a TextureView,
+}
+
 impl Taa {
     fn new(
         device: &Device,
         config: &wgpu::SurfaceConfiguration,
         scene_color: &TextureView,
-        resolved_depth: &TextureView,
+        inputs: &TaaInputs,
         sampler: &Sampler,
     ) -> Self {
+        let resolved_depth = inputs.resolved_depth;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("TAA Shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/taa.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(taa_source().into()),
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("TAA Resolve Pipeline"),
@@ -543,6 +572,14 @@ impl Taa {
                     wgpu::BindGroupEntry {
                         binding: 5,
                         resource: wgpu::BindingResource::TextureView(&history_views[write]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: inputs.uniform_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(inputs.god_rays),
                     },
                 ],
             })
@@ -808,10 +845,11 @@ mod tests {
     #[test]
     fn post_shaders_parse_and_validate() {
         for source in [
-            include_str!("../shaders/taa.wgsl"),
-            include_str!("../shaders/bloom.wgsl"),
-            include_str!("../shaders/exposure.wgsl"),
+            taa_source(),
+            include_str!("../shaders/bloom.wgsl").to_string(),
+            include_str!("../shaders/exposure.wgsl").to_string(),
         ] {
+            let source = source.as_str();
             let module = wgpu::naga::front::wgsl::parse_str(source)
                 .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
             wgpu::naga::valid::Validator::new(

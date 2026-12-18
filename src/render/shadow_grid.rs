@@ -10,7 +10,8 @@
 //! # Making the march cheap
 //!
 //! The near tracer (`trace_sun_near` in terrain.wgsl, shared by the shadow
-//! mask, the terrain fallback rays and the god rays; `trace_reflection` in
+//! mask and the remote player models' own rays; the god rays build their own sun-space
+//! occluder map from the same grid; `trace_reflection` in
 //! water.wgsl follows it) is a two-level DDA, as in a brickmap ray tracer:
 //!
 //! - **Incremental 3-D DDA over 4×4×4 bricks**, one cell word per brick. A
@@ -146,14 +147,16 @@ pub fn emissive_layer_mask() -> [u32; EMISSIVE_LAYER_WORDS] {
     mask
 }
 /// Terrain fragments within this many chunks of the camera that the shadow
-/// mask does not describe (silhouettes, player models) trace their own
-/// exact ray; further away they take the mask as is. The mask itself
+/// mask does not describe (silhouettes) take a neighbouring pixel's mask,
+/// and player models trace their own exact ray; further away they take the
+/// mask as is. The mask itself
 /// reaches [`FAR_SHADOW_DISTANCE`].
 pub const SHADOW_DISTANCE_CHUNKS: i32 = 6;
 /// [`SHADOW_DISTANCE_CHUNKS`] in blocks.
 pub const SHADOW_DISTANCE: f32 = (SHADOW_DISTANCE_CHUNKS * CHUNK_SIZE) as f32;
-/// Pixels within this many blocks may trace their own exact shadow ray in
-/// the terrain fragment shader (mirrors `NEAR_RAY_DISTANCE` in WGSL).
+/// Terrain fragments within this many blocks that the shadow mask does not
+/// describe take a neighbouring pixel's mask (mirrors `NEAR_RAY_DISTANCE`
+/// in WGSL).
 pub const NEAR_RAY_DISTANCE: f32 = SHADOW_DISTANCE;
 /// Chunk columns along each side of the far height field (the whole view
 /// distance around the camera).
@@ -273,13 +276,10 @@ pub fn gi_source() -> String {
     )
 }
 
-/// WGSL of the god-rays passes (`god_rays.wgsl`).
+/// WGSL of the god-rays passes (`god_rays.wgsl`). They read the grid
+/// through their own sun-space occluder map, not the sun tracer.
 pub fn god_rays_source() -> String {
-    format!(
-        "{}\n{}",
-        include_str!("../shaders/god_rays.wgsl"),
-        shadow_trace_block()
-    )
+    include_str!("../shaders/god_rays.wgsl").to_string()
 }
 
 /// `true` if `block` stops direct sunlight.
@@ -1761,6 +1761,18 @@ mod tests {
         assert!(shader.contains(&format!(
             "const EMISSIVE_LAYERS_OFFSET: u32 = {EMISSIVE_LAYERS_OFFSET}u;"
         )));
+        let god_rays = include_str!("../shaders/god_rays.wgsl");
+        for (name, value) in [
+            ("MAP_SLOT_WORDS", WORDS_PER_SLOT),
+            ("MAP_BIT_WORDS", BIT_WORDS),
+            ("MAP_COLUMNS", COLUMNS),
+        ] {
+            let line = format!("const {name}: u32 = {value}u;");
+            assert!(god_rays.contains(&line), "god_rays.wgsl is missing `{line}`");
+        }
+        assert!(god_rays.contains(&format!("slots: array<vec4<i32>, {}>", SHADOW_SLOTS)));
+        let half_extent = SHADOW_GRID_CHUNKS * CHUNK_SIZE / 2;
+        assert!(god_rays.contains(&format!("const GRID_HALF_EXTENT: f32 = {half_extent}.0;")));
         let gi = include_str!("../shaders/gi.wgsl");
         assert!(gi.contains(&format!("const LIGHTS_OFFSET: u32 = {LIGHTS_OFFSET}u;")));
         assert!(gi.contains(&format!("const LIGHT_SLOT_WORDS: u32 = {LIGHT_WORDS_PER_SLOT}u;")));

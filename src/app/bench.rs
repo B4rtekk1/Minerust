@@ -490,6 +490,17 @@ impl State {
     /// the floor height.
     fn build_god_rays_room(&mut self, ox: i32, oz: i32) -> i32 {
         let mut changes = Vec::new();
+        // `MINERUST_BENCH_ROOM_LIGHT=magma|lamp|glowstone|crystal`: a
+        // light-leak test instead of the god-rays room. The window is
+        // closed, a one-block plank wall at dz = 1 splits the room (with a
+        // door at its +x end) and the light sits against its far side; the
+        // near side (dz <= 0) must only get light through the door.
+        let light = std::env::var("MINERUST_BENCH_ROOM_LIGHT").ok().map(|name| match name.as_str() {
+            "lamp" => BlockType::Lamp,
+            "glowstone" => BlockType::Glowstone,
+            "crystal" => BlockType::GlowCrystal,
+            _ => BlockType::Magma,
+        });
         let floor = {
             let mut world = self.world.write();
             let mut top = minerust::SEA_LEVEL;
@@ -499,18 +510,44 @@ impl State {
                 }
             }
             // Above the tree tops, so nothing outside shades the window.
-            let floor = top + 10;
+            // `MINERUST_BENCH_ROOM_DEPTH=<blocks>` buries it that far below
+            // the lowest terrain around instead (a cave for the light-leak
+            // test).
+            let floor = match std::env::var("MINERUST_BENCH_ROOM_DEPTH").ok().and_then(|v| v.parse::<i32>().ok()) {
+                Some(depth) => {
+                    let mut bottom = top;
+                    for dx in -5..=5 {
+                        for dz in -5..=5 {
+                            bottom = bottom.min(world.get_terrain_height(ox + dx, oz + dz));
+                        }
+                    }
+                    bottom - depth
+                }
+                None => top + 10,
+            };
             for dx in -5..=5i32 {
                 for dz in -5..=5i32 {
                     for dy in 0..=6 {
                         let shell = dx.abs() == 5 || dz.abs() == 5 || dy == 0 || dy == 6;
                         let window = dz == 5 && (-1..=0).contains(&dx) && (3..=4).contains(&dy);
                         let table = dy == 1 && (-3..=-2).contains(&dx) && (-1..=0).contains(&dz);
-                        let block = if (shell && !window) || table {
+                        let mut block = if (shell && !window) || table {
                             BlockType::Planks
                         } else {
                             BlockType::Air
                         };
+                        if let Some(light) = light {
+                            let partition = dz == 1 && !(dx == 4 && (1..=2).contains(&dy));
+                            if shell || partition {
+                                block = BlockType::Planks;
+                            } else if (dx, dy, dz) == (-1, 2, 2) {
+                                block = light;
+                            } else if (dx, dy, dz) == (-1, 1, 2) {
+                                block = BlockType::Planks;
+                            } else {
+                                block = BlockType::Air;
+                            }
+                        }
                         let (x, y, z) = (ox + dx, floor + dy, oz + dz);
                         let old = world.get_block(x, y, z);
                         if old != block {

@@ -1,10 +1,11 @@
 // Volumetric light shafts ("god rays"): single scattering of sun (or moon)
 // light in the air, ray-marched against the voxel shadow grid.
 //
-// Runs at full, half or quarter resolution (`GodRaysResolution`). Every
-// texel marches its view ray up to the scene depth; at each sample a ray
-// towards the light through the shadow grid decides whether the air there is
-// lit. Lit air in-scatters sunlight with a forward-peaked (Mie-like) phase
+// Runs at full, half or quarter resolution (`GodRaysResolution`). A
+// sun-space occluder map is first built from the voxel shadow grid
+// (`sun_map_main`); every texel then marches its view ray up to the scene
+// depth and reads that map at each sample to decide whether the air there
+// is lit. Lit air in-scatters sunlight with a forward-peaked (Mie-like) phase
 // function plus an isotropic part, so shafts read from the side as well as
 // towards the sun. Lit air under cover (a roof, leaves, a cave ceiling) is
 // dusty, so beams through windows and canopies stand out as in path traced
@@ -83,6 +84,15 @@ struct TemporalParams {
 @group(0) @binding(9)
 var<uniform> temporal_params: TemporalParams;
 
+// Sun-space occluder map (`sun_map` pass): per texel the light-space depth
+// of the first shadow caster a ray from the light meets. Written by
+// `sun_map_main`, read by the march.
+@group(0) @binding(10)
+var sun_map_out: texture_storage_2d<r32float, write>;
+
+@group(0) @binding(11)
+var sun_map: texture_2d<f32>;
+
 /// Share of the reprojected history kept per frame (about 12 frames).
 const HISTORY_WEIGHT: f32 = 0.92;
 /// History is clipped to the current 3×3 mean ± this many deviations.
@@ -94,52 +104,86 @@ const HISTORY_DISTANCE_TOLERANCE: f32 = 0.12;
 // Same depth weighting as the composite upsample.
 const DENOISE_DEPTH_EXP2_SCALE: f32 = 34.617359;
 
-const SHADOW_TRACE_STEPS: i32 = 16;
-const SHADOW_TRACE_DISTANCE: f32 = 64.0;
-
-// Jittered steps per texel and frame; `temporal` averages ~12 frames.
-const MARCH_STEPS: i32 = 12;
+// Jittered steps per texel and frame; `temporal` averages ~12 frames. The
+// occluder map makes a step a handful of texel reads, so the march can
+// afford enough of them for crisp beams.
+const MARCH_STEPS: i32 = 20;
 const MARCH_DISTANCE: f32 = 96.0;
+
+// ── Sun-space occluder map ────────────────────────────────────────────────
+// An orthographic "shadow map" seen from the light, built every frame from
+// the voxel shadow grid instead of rasterised geometry: one ray per texel
+// falls from above the highest caster along the light direction and stops
+// at the first shadow-casting cell. Air at light-space depth `d` is lit
+// when it lies above that hit. The march then decides visibility with four
+// texel reads (bilinear PCF, soft sub-block beam edges) instead of tracing
+// a ray through the grid at every sample.
+// Shared with `GodRays::SUN_MAP_SIZE` in god_rays.rs.
+const SUN_MAP_SIZE: u32 = 512u;
+/// Half the side of the map in blocks; covers the whole march.
+const SUN_MAP_HALF_EXTENT: f32 = 96.0;
+const SUN_MAP_TEXEL: f32 = 2.0 * SUN_MAP_HALF_EXTENT / f32(SUN_MAP_SIZE);
+/// Stored where the light ray meets nothing: every depth is lit.
+const SUN_MAP_NO_HIT: f32 = -1e30;
+/// Depth bias (blocks) of the visibility test.
+const SUN_MAP_BIAS: f32 = 0.03;
+/// Horizontal half extent of the loaded near grid (16 chunks).
+const GRID_HALF_EXTENT: f32 = 128.0;
+const MAP_TILE_STEPS: i32 = 128;
+
+// Near grid layout (mirrors the `@shadow-trace` block of terrain.wgsl).
+const MAP_SLOT_WORDS: u32 = 2320u;
+const MAP_BIT_WORDS: u32 = 2048u;
+const MAP_COLUMNS: u32 = 256u;
 
 // Scattering coefficient of the air (per block). Lit air with something
 // above it (a roof, a canopy, a cave ceiling or overhang) is "covered" and
 // dusty: a sunbeam through a window or a gap in the leaves is clearly
 // visible, as in path traced renderers. Lit air open to the sky only gets a
-// faint haze: open, uniformly lit air would add a veil that flattens the
+// thin haze: open, uniformly lit air would add a veil that flattens the
 // image, and the terrain's fog already does aerial perspective.
-const OUTDOOR_DENSITY: f32 = 0.010;
-const COVERED_DENSITY: f32 = 0.045;
+const OUTDOOR_DENSITY: f32 = 0.012;
+const COVERED_DENSITY: f32 = 0.05;
 // Covered air beyond this distance (blocks per e-fold) thins back to the
 // outdoor haze: lit pockets under distant canopies would otherwise glow.
-const COVERED_DISTANCE_FADE: f32 = 24.0;
-// Share of the outdoor in-scattering kept for open lit air.
-const OPEN_AIR_SCATTER: f32 = 0.15;
-// How far up a lit sample looks for cover, and the brick steps for it.
+const COVERED_DISTANCE_FADE: f32 = 28.0;
+// Open lit air only scatters through a narrow forward lobe: towards a low
+// sun the shafts between trees and hills glow, elsewhere the open air stays
+// clear (the terrain's aerial fog already hazes the distance; a broad lobe
+// here laid a flat, washed-out veil over the whole image at noon).
+const OPEN_AIR_SCATTER: f32 = 0.30;
+const OPEN_AIR_G: f32 = 0.86;
+// A cover (roof, canopy) higher than this above the sample stops counting.
 const COVER_DISTANCE: f32 = 24.0;
-const COVER_TRACE_STEPS: i32 = 8;
 // Outdoor haze thins with height above the sea (blocks per e-fold).
 const HAZE_HEIGHT: f32 = 48.0;
 // Extinction relative to scattering (albedo of the dust ~0.9).
 const EXTINCTION_SCALE: f32 = 1.1;
 
-// Phase function: a forward Mie lobe and an isotropic part. The isotropic
-// share keeps a shaft seen from the side visible; the lobe makes it glow
-// when looking towards the light.
-const MIE_G: f32 = 0.6;
-const MIE_SHARE: f32 = 0.45;
+// Phase function: a sharp forward Mie lobe, a broad one and a weak
+// isotropic floor (two-lobe Henyey-Greenstein, as in film and path traced
+// renderers). Looking towards the light the beams glow strongly; seen from
+// the side they stay visible but quieter, so outdoor haze does not wash the
+// whole image.
+const MIE_G_SHARP: f32 = 0.82;
+const MIE_G_BROAD: f32 = 0.35;
+const MIE_SHARP_SHARE: f32 = 0.35;
+// Upper limit of the phase (in units of the isotropic phase): a long path
+// along a beam towards the sun must not outshine everything.
+const PHASE_CAP: f32 = 9.0;
 // Brightness of the in-scattered light (1.0 = physically based for the
 // densities above; raised a little for the look).
-const INTENSITY: f32 = 5.0;
+const INTENSITY: f32 = 4.0;
 
 // Faint sky-lit in-scattering in shadowed air outdoors.
-const AMBIENT_SCATTER: f32 = 0.03;
+const AMBIENT_SCATTER: f32 = 0.008;
 // Dust right in front of the eye is not seen: standing inside a beam must
 // not lay a uniform veil over the whole screen.
 const NEAR_SHAFT_FADE_START: f32 = 0.75;
 const NEAR_SHAFT_FADE_END: f32 = 3.5;
 // Soft limit of the in-scattered light (relative to the irradiance):
 // looking along a beam into the sun glows without blowing out to white.
-const SHAFT_KNEE: f32 = 0.9;
+const SHAFT_KNEE: f32 = 1.4;
 // Open-air haze fades with distance into the terrain's aerial fog.
 const OPEN_AIR_DISTANCE_FADE: f32 = 64.0;
 
@@ -149,15 +193,6 @@ const OPEN_AIR_DISTANCE_FADE: f32 = 64.0;
 fn temporal_noise(pixel: vec2<f32>, frame: f32) -> f32 {
     let p = pixel + 5.588238 * frame;
     return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
-}
-
-// 1.0 when `pos` sees the light, 0.0 when a shadow-casting block is in the
-// way: the brick tracer shared with terrain.wgsl (`trace_sun_steps`, appended
-// by `god_rays_source()` in shadow_grid.rs). Out of steps counts as lit, so
-// long grazing traces at a low sun do not turn into false shadows.
-fn light_visible(pos: vec3<f32>, light_dir: vec3<f32>, max_t: f32) -> f32 {
-    // A normal of 4 × the light direction starts the ray 0.04 towards the light.
-    return trace_sun_steps(pos, light_dir * 4.0, light_dir, max_t, SHADOW_TRACE_STEPS);
 }
 
 fn world_from_ndc(ndc: vec2<f32>, depth: f32) -> vec3<f32> {
@@ -205,19 +240,228 @@ fn shaft_light(sun_dir: vec3<f32>) -> f32 {
     return select(sun_strength, moon_strength, use_moon) * (1.0 - 0.65 * rain);
 }
 
+/// Orthographic light-space frame of the occluder map: the light direction,
+/// two axes across it, and the offset that snaps the map to its texel grid
+/// in world space (camera moves then never make the map's beams crawl).
+struct LightFrame {
+    dir: vec3<f32>,
+    right: vec3<f32>,
+    up: vec3<f32>,
+    offset: vec2<f32>,
+};
+
+fn light_direction() -> vec3<f32> {
+    let sun_dir = normalize(uniforms.sun_position);
+    return select(sun_dir, normalize(uniforms.moon_position), sun_dir.y <= 0.02);
+}
+
+fn light_frame() -> LightFrame {
+    var frame: LightFrame;
+    frame.dir = light_direction();
+    let helper = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(frame.dir.z) > 0.9);
+    frame.right = normalize(cross(helper, frame.dir));
+    frame.up = cross(frame.dir, frame.right);
+    let camera = vec2<f32>(dot(uniforms.camera_pos, frame.right), dot(uniforms.camera_pos, frame.up));
+    frame.offset = floor(camera / SUN_MAP_TEXEL) * SUN_MAP_TEXEL - camera;
+    return frame;
+}
+
+/// Shafts are traced at all: a light above the horizon and voxel data.
+fn shafts_active() -> bool {
+    return uniforms.is_underwater < 0.5 && uniforms.menu_blur < 0.999
+        && (shadow_grid.params.x >= 0.5 || shadow_grid.params.w >= 0.5)
+        && light_direction().y > 0.02;
+}
+
+/// Light-space depth (relative to the camera) where the ray falling from the
+/// light through world point `base` (depth 0) meets the first shadow caster
+/// of the near grid, or `SUN_MAP_NO_HIT`. A 3-level DDA over chunks, 4×4
+/// block tiles and columns: a chunk or tile whose highest caster lies below
+/// the ray's lowest point in it is crossed in one step, and the cells a ray crosses
+/// in one column are a masked read of the column's occupancy words.
+fn trace_light_down(base: vec3<f32>, light: vec3<f32>) -> f32 {
+    let top = shadow_grid.params.z;
+    let y_min = max(uniforms.camera_pos.y - MARCH_DISTANCE - 2.0, 0.0);
+    if top <= y_min {
+        return SUN_MAP_NO_HIT;
+    }
+    let d_start = (top + 0.01 - base.y) / light.y;
+    let origin = base + light * d_start;
+    let dir = -light;
+    var t_max = (origin.y - y_min) / light.y;
+
+    let moving = abs(dir.xz) > vec2<f32>(1e-5);
+    let positive = dir.xz > vec2<f32>(0.0);
+    let inv_dir = 1.0 / select(vec2<f32>(1.0), dir.xz, moving);
+
+    // Clip to the loaded window around the camera.
+    let box_min = uniforms.camera_pos.xz - vec2<f32>(GRID_HALF_EXTENT);
+    let box_max = uniforms.camera_pos.xz + vec2<f32>(GRID_HALF_EXTENT);
+    let t0 = (box_min - origin.xz) * inv_dir;
+    let t1 = (box_max - origin.xz) * inv_dir;
+    let inside = (origin.xz >= box_min) & (origin.xz <= box_max);
+    let t_near = select(select(vec2<f32>(1e30), vec2<f32>(-1e30), inside), min(t0, t1), moving);
+    let t_far = select(vec2<f32>(1e30), max(t0, t1), moving);
+    var t = max(max(t_near.x, t_near.y), 0.0);
+    t_max = min(t_max, min(t_far.x, t_far.y));
+    if t >= t_max {
+        return SUN_MAP_NO_HIT;
+    }
+
+    let tile_step = select(vec2<i32>(-1), vec2<i32>(1), positive);
+    let tile_delta = select(vec2<f32>(1e30), abs(inv_dir) * 4.0, moving);
+    let column_delta = select(vec2<f32>(1e30), abs(inv_dir), moving);
+    let bound_offset = select(vec2<f32>(0.0), vec2<f32>(1.0), positive);
+    var tile = vec2<i32>(floor((origin.xz + dir.xz * (t + 1e-3)) / 4.0));
+    var t_tile = select(vec2<f32>(1e30), ((vec2<f32>(tile) + bound_offset) * 4.0 - origin.xz) * inv_dir, moving);
+
+    for (var i = 0; i < MAP_TILE_STEPS; i++) {
+        if t >= t_max {
+            break;
+        }
+        let chunk = tile >> vec2<u32>(2u);
+        let index = (chunk.x & 15) + (chunk.y & 15) * 16;
+        let slot = shadow_grid.slots[index];
+        // A chunk that is not loaded, or whose highest caster lies below the
+        // ray's lowest point in it, is crossed in one step.
+        let t_chunk = select(vec2<f32>(1e30), ((vec2<f32>(chunk) + bound_offset) * 16.0 - origin.xz) * inv_dir, moving);
+        let t_chunk_exit = min(min(t_chunk.x, t_chunk.y), t_max);
+        if slot.x != chunk.x || slot.y != chunk.y || origin.y + dir.y * t_chunk_exit >= f32(slot.z) {
+            t = t_chunk_exit;
+            tile = vec2<i32>(floor((origin.xz + dir.xz * (t + 1e-3)) / 4.0));
+            t_tile = select(vec2<f32>(1e30), ((vec2<f32>(tile) + bound_offset) * 4.0 - origin.xz) * inv_dir, moving);
+            continue;
+        }
+        let t_exit = min(min(t_tile.x, t_tile.y), t_max);
+        // The ray's lowest point in this tile.
+        let y_exit = origin.y + dir.y * t_exit;
+        {
+            let slot_base = u32(index) * MAP_SLOT_WORDS;
+            let tile_local = tile & vec2<i32>(3);
+            let tile_height = f32(shadow_bits[slot_base + MAP_BIT_WORDS + MAP_COLUMNS + u32(tile_local.y * 4 + tile_local.x)]);
+            if y_exit < tile_height {
+                let tile_min = tile * 4;
+                var column = clamp(vec2<i32>(floor(origin.xz + dir.xz * (t + 1e-3))), tile_min, tile_min + vec2<i32>(3));
+                var t_column = select(vec2<f32>(1e30), (vec2<f32>(column) + bound_offset - origin.xz) * inv_dir, moving);
+                var t_in = t;
+                for (var j = 0; j < 8; j++) {
+                    let t_out = min(min(t_column.x, t_column.y), t_exit);
+                    let local = column & vec2<i32>(15);
+                    let column_index = u32(local.y * 16 + local.x);
+                    let height = i32(shadow_bits[slot_base + MAP_BIT_WORDS + column_index] & 0x1ffu);
+                    let y_lo = origin.y + dir.y * t_out;
+                    if y_lo < f32(height) {
+                        let cell_hi = min(i32(floor(origin.y + dir.y * t_in)), height - 1);
+                        let cell_lo = max(i32(floor(y_lo)), 0);
+                        var w = cell_hi >> 5u;
+                        let w_lo = cell_lo >> 5u;
+                        let column_base = slot_base + column_index * 8u;
+                        while cell_hi >= cell_lo && w >= w_lo {
+                            let lo_bit = u32(max(cell_lo - w * 32, 0));
+                            let hi_bit = u32(min(cell_hi - w * 32, 31));
+                            let mask = (0xffffffffu >> (31u - hi_bit)) & (0xffffffffu << lo_bit);
+                            let bits = shadow_bits[column_base + u32(w)] & mask;
+                            if bits != 0u {
+                                let cell = w * 32 + i32(firstLeadingBit(bits));
+                                // Through the cell's top face, or its side.
+                                let t_hit = max(t_in, (origin.y - f32(cell + 1)) / light.y);
+                                return d_start - t_hit;
+                            }
+                            w -= 1;
+                        }
+                    }
+                    if t_out >= t_exit {
+                        break;
+                    }
+                    t_in = t_out;
+                    if t_column.x <= t_column.y {
+                        t_column.x += column_delta.x;
+                        column.x += tile_step.x;
+                    } else {
+                        t_column.y += column_delta.y;
+                        column.y += tile_step.y;
+                    }
+                    if any((column >> vec2<u32>(2u)) != tile) {
+                        break;
+                    }
+                }
+            }
+        }
+        t = t_exit;
+        if t_tile.x <= t_tile.y {
+            t_tile.x += tile_delta.x;
+            tile.x += tile_step.x;
+        } else {
+            t_tile.y += tile_delta.y;
+            tile.y += tile_step.y;
+        }
+    }
+    return SUN_MAP_NO_HIT;
+}
+
+@compute @workgroup_size(8, 8)
+fn sun_map_main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= SUN_MAP_SIZE || id.y >= SUN_MAP_SIZE {
+        return;
+    }
+    var depth = SUN_MAP_NO_HIT;
+    if shafts_active() {
+        let frame = light_frame();
+        let across = (vec2<f32>(id.xy) + vec2<f32>(0.5) - vec2<f32>(f32(SUN_MAP_SIZE) * 0.5)) * SUN_MAP_TEXEL
+            + frame.offset;
+        let base = uniforms.camera_pos + frame.right * across.x + frame.up * across.y;
+        depth = trace_light_down(base, frame.dir);
+    }
+    textureStore(sun_map_out, vec2<i32>(id.xy), vec4<f32>(depth, 0.0, 0.0, 0.0));
+}
+
+/// Light visibility of air at `coord` (map texel coordinates, texel centres
+/// at integers) and light-space `depth`: bilinear PCF over the 2×2 texels.
+/// Outside the map counts as lit.
+fn sun_map_visibility(coord: vec2<f32>, depth: f32) -> f32 {
+    let last = f32(SUN_MAP_SIZE - 1u);
+    if any(coord < vec2<f32>(0.0)) || any(coord >= vec2<f32>(last)) {
+        return 1.0;
+    }
+    let base = vec2<i32>(floor(coord));
+    let f = coord - vec2<f32>(base);
+    let d = depth + SUN_MAP_BIAS;
+    let v00 = select(0.0, 1.0, d >= textureLoad(sun_map, base, 0).r);
+    let v10 = select(0.0, 1.0, d >= textureLoad(sun_map, base + vec2<i32>(1, 0), 0).r);
+    let v01 = select(0.0, 1.0, d >= textureLoad(sun_map, base + vec2<i32>(0, 1), 0).r);
+    let v11 = select(0.0, 1.0, d >= textureLoad(sun_map, base + vec2<i32>(1, 1), 0).r);
+    return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
+}
+
+/// 0..1: how strongly the air at `pos` is under cover (a roof, a canopy, a
+/// cave ceiling or overhang within `COVER_DISTANCE` above it), from the
+/// column height of the near grid: one read instead of an upward trace.
+fn cover_at(pos: vec3<f32>) -> f32 {
+    let column = vec2<i32>(floor(pos.xz));
+    let chunk = column >> vec2<u32>(4u);
+    let index = (chunk.x & 15) + (chunk.y & 15) * 16;
+    let slot = shadow_grid.slots[index];
+    if slot.x != chunk.x || slot.y != chunk.y {
+        return 0.0;
+    }
+    let local = column & vec2<i32>(15);
+    let height = f32(shadow_bits[u32(index) * MAP_SLOT_WORDS + MAP_BIT_WORDS + u32(local.y * 16 + local.x)] & 0x1ffu);
+    let above = height - pos.y;
+    return select(0.0, 1.0 - smoothstep(COVER_DISTANCE * 0.6, COVER_DISTANCE, above), above > 0.5);
+}
+
 fn march(texel: vec2<u32>, out_size: vec2<u32>) -> vec4<f32> {
-    if uniforms.is_underwater > 0.5 || uniforms.menu_blur >= 0.999
-        || (shadow_grid.params.x < 0.5 && shadow_grid.params.w < 0.5) {
+    if !shafts_active() {
         return vec4<f32>(vec3<f32>(0.0), MARCH_DISTANCE);
     }
 
     let sun_dir = normalize(uniforms.sun_position);
-    let use_moon = sun_dir.y <= 0.02;
-    let light_dir = select(sun_dir, normalize(uniforms.moon_position), use_moon);
     let light_strength = shaft_light(sun_dir);
-    if light_dir.y <= 0.02 || light_strength <= 0.001 {
+    if light_strength <= 0.001 {
         return vec4<f32>(vec3<f32>(0.0), MARCH_DISTANCE);
     }
+    let frame = light_frame();
+    let light_dir = frame.dir;
 
     let uv = (vec2<f32>(texel) + vec2<f32>(0.5)) / vec2<f32>(out_size);
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
@@ -236,9 +480,11 @@ fn march(texel: vec2<u32>, out_size: vec2<u32>) -> vec4<f32> {
 
     let cos_theta = clamp(dot(ray_dir, light_dir), -1.0, 1.0);
     // Phase in units of the isotropic phase (1/4π).
-    // The forward lobe is capped: a long path along a beam towards the sun
-    // would otherwise outshine everything.
-    let phase = mix(1.0, min(henyey_greenstein(cos_theta, MIE_G) * 12.566371, 4.0), MIE_SHARE);
+    let lobes = mix(henyey_greenstein(cos_theta, MIE_G_BROAD), henyey_greenstein(cos_theta, MIE_G_SHARP), MIE_SHARP_SHARE);
+    let phase = min(lobes * 12.566371, PHASE_CAP);
+    // Open air: the narrow lobe only, and quieter under a high sun.
+    let open_phase = min(henyey_greenstein(cos_theta, OPEN_AIR_G) * 12.566371, PHASE_CAP)
+        * OPEN_AIR_SCATTER * mix(1.0, 0.3, smoothstep(0.25, 0.75, sun_dir.y));
     // Sky light in shadowed air outdoors, from the camera's smoothed sky
     // visibility (nothing in a closed room or a cave).
     let ambient = AMBIENT_SCATTER * smoothstep(0.15, 0.85, clamp(uniforms.sky_visibility, 0.0, 1.0));
@@ -247,9 +493,14 @@ fn march(texel: vec2<u32>, out_size: vec2<u32>) -> vec4<f32> {
     let haze = (1.0 + 0.8 * (1.0 - smoothstep(0.05, 0.4, sun_dir.y))) * (1.0 + 1.5 * rain);
     let horizon_haze = 1.0 + (1.0 - smoothstep(0.02, 0.35, abs(ray_dir.y))) * 0.35;
 
+    // The ray in the occluder map: map coordinates and light depth are
+    // linear in the distance along it.
+    let map_center = vec2<f32>(f32(SUN_MAP_SIZE) * 0.5 - 0.5);
+    let map_origin = map_center - frame.offset / SUN_MAP_TEXEL;
+    let map_step = vec2<f32>(dot(ray_dir, frame.right), dot(ray_dir, frame.up)) / SUN_MAP_TEXEL;
+    let depth_step = dot(ray_dir, light_dir);
+
     let jitter = temporal_noise(vec2<f32>(texel), temporal_params.frame);
-    let trace_distance = min(shadow_grid.params.y, SHADOW_TRACE_DISTANCE);
-    let up = vec3<f32>(0.0, 1.0, 0.0);
 
     var transmittance = 1.0;
     var scattered = 0.0;
@@ -265,14 +516,13 @@ fn march(texel: vec2<u32>, out_size: vec2<u32>) -> vec4<f32> {
 
         let height = max(sample_pos.y - uniforms.water_level, 0.0);
         let outdoor = OUTDOOR_DENSITY * exp(-height / HAZE_HEIGHT) * horizon_haze;
-        // Samples above every occluder are lit and open; skip the traces.
-        let below_top = sample_pos.y < shadow_grid.params.z;
+        // Samples above every occluder are lit and open.
         var visible = 1.0;
         var covered = 0.0;
-        if below_top {
-            visible = light_visible(sample_pos, light_dir, trace_distance);
-            if visible > 0.5 {
-                covered = 1.0 - trace_sun_steps(sample_pos, vec3<f32>(0.0), up, COVER_DISTANCE, COVER_TRACE_STEPS);
+        if sample_pos.y < shadow_grid.params.z {
+            visible = sun_map_visibility(map_origin + map_step * distance, depth_step * distance);
+            if visible > 0.0 {
+                covered = cover_at(sample_pos);
             }
         }
         covered *= exp(-distance / COVERED_DISTANCE_FADE);
@@ -282,8 +532,8 @@ fn march(texel: vec2<u32>, out_size: vec2<u32>) -> vec4<f32> {
         // analytically against the step's own extinction (energy conserving
         // for any step length).
         let segment = (1.0 - exp(-extinction * step_length)) / EXTINCTION_SCALE;
-        let open_share = OPEN_AIR_SCATTER * exp(-distance / OPEN_AIR_DISTANCE_FADE);
-        let lit = visible * phase * mix(open_share, 1.0, covered);
+        let open_share = open_phase * exp(-distance / OPEN_AIR_DISTANCE_FADE);
+        let lit = visible * mix(open_share, phase, covered);
         let near_fade = smoothstep(NEAR_SHAFT_FADE_START, NEAR_SHAFT_FADE_END, distance);
         scattered += transmittance * segment * (lit + ambient) * near_fade;
         transmittance *= exp(-extinction * step_length);
