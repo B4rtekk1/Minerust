@@ -4,6 +4,7 @@ pub mod indirect;
 pub mod mesh;
 pub mod mesh_loader;
 pub mod quad;
+pub mod shader;
 pub mod shadow_grid;
 pub mod texture;
 

@@ -510,7 +510,7 @@ impl Taa {
         sampler: &Sampler,
     ) -> Self {
         let resolved_depth = inputs.resolved_depth;
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = minerust::render::shader::create_shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("TAA Shader"),
             source: wgpu::ShaderSource::Wgsl(taa_source().into()),
         });
@@ -519,7 +519,12 @@ impl Taa {
             layout: None,
             module: &shader,
             entry_point: Some("resolve"),
-            compilation_options: Default::default(),
+            // Every shared tile entry is written before the barrier, so the
+            // default zero fill of workgroup memory is wasted work.
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
             cache: None,
         });
         let params = device.create_buffer(&wgpu::BufferDescriptor {
@@ -604,7 +609,7 @@ impl Bloom {
         sampler: &Sampler,
         sources: [&TextureView; 2],
     ) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = minerust::render::shader::create_shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("Bloom Shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/bloom.wgsl").into()),
         });
@@ -744,7 +749,7 @@ impl Bloom {
 
 impl Exposure {
     fn new(device: &Device, half_scene: &TextureView) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = minerust::render::shader::create_shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("Auto Exposure Shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/exposure.wgsl").into()),
         });

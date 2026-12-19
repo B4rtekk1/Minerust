@@ -63,8 +63,13 @@ variant (selected beyond 320 blocks), and water.
 
 Terrain and water quads live in large shared, growable arenas
 (`src/render/indirect.rs`) with free-list sub-allocation and compaction,
-instead of one buffer per subchunk. Quads are packed into 12 bytes and
-expanded in the vertex shader (vertex pulling).
+instead of one buffer per subchunk. Quads are packed into 16 bytes and
+expanded in the vertex shader (vertex pulling). The terrain arena starts at
+the size the render distance needs (512 MB at 32 chunks, about 6,000 quads
+per column), so it is reserved while the game loads: growing it mid-play
+copies the whole arena on the GPU, and the background allocation holds
+wgpu's memory-allocator lock, stalling every `write_buffer` on the main
+thread for 6–16 ms.
 
 ## Frame passes
 

@@ -84,7 +84,7 @@ impl GodRays {
         surface_size: [u32; 2],
         resolution: GodRaysResolution,
     ) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = minerust::render::shader::create_shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("God Rays Shader"),
             source: wgpu::ShaderSource::Wgsl(
                 minerust::render::shadow_grid::god_rays_source().into(),

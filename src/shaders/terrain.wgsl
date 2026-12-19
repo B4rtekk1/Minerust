@@ -93,12 +93,12 @@ fn gi_cache_sample(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
         if value.a <= 0.0 {
             continue;
         }
-        let stored = textureLoad(gi_cache_direction, cell, 0);
-        let center = gi_cache_params.cache_origin + vec3<f32>(cell) * gi_cache_params.cache_spacing;
-        if !cache_cell_visible(world_pos, normal, center, stored) {
-            continue;
-        }
-        let direction = stored.xyz;
+        // No `cache_cell_visible` test here: this lookup only serves
+        // fragments with no GI sample on their own face (silhouette slivers;
+        // the GI's own `atrous_final` fills larger areas with the tested
+        // lookup). Its 24 voxel probes made every warp holding one such
+        // pixel pay for them, about 0.2 ms of the pass at 1080p.
+        let direction = textureLoad(gi_cache_direction, cell, 0).xyz;
         let axis_weight = mix(vec3<f32>(1.0) - f, f, vec3<f32>(offset));
         let directional_weight = smoothstep(-0.2, 0.65, dot(normalize(direction), normal));
         let weight = axis_weight.x * axis_weight.y * axis_weight.z * value.a * directional_weight;
@@ -113,9 +113,11 @@ fn gi_cache_sample(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
 
 /// GI at a fragment: the four nearest half-resolution samples, bilinearly
 /// weighted, keeping only those on the fragment's own block face plane so
-/// light never bleeds across an edge. Falls back to the irradiance cache
-/// where none match (silhouettes against the sky, geometry missing from the
-/// depth prepass). Alpha: how converged the result is (0-1), which decides
+/// light never bleeds across an edge. Samples without a GI estimate carry
+/// the irradiance cache (filled by `atrous_final` in gi.wgsl), blended the
+/// same way; where no sample matches at all (silhouettes against the sky,
+/// geometry missing from the half-resolution samples) the cache is looked up
+/// here. Alpha: how converged the result is (0-1), which decides
 /// how much of the flood-filled block light it replaces.
 struct DeferredSample {
     gi: vec4<f32>,
@@ -136,6 +138,9 @@ fn gi_sample(frag_xy: vec2<f32>, world_pos: vec3<f32>, normal: vec3<f32>) -> Def
     var confidence = 0.0;
     var reflection = vec4<f32>(0.0);
     var reflection_weight = 0.0;
+    // Samples the GI had no estimate for carry the irradiance cache instead
+    // (premultiplied, confidence negated in alpha; `atrous_final`).
+    var cached_sum = vec4<f32>(0.0);
     for (var i = 0; i < 4; i++) {
         let o = vec2<i32>(i & 1, i >> 1);
         let q = clamp(base + o, vec2<i32>(0), size - vec2<i32>(1));
@@ -149,6 +154,7 @@ fn gi_sample(frag_xy: vec2<f32>, world_pos: vec3<f32>, normal: vec3<f32>) -> Def
         reflection_weight += w;
         let s = textureLoad(gi_irradiance, q, 0);
         if s.a <= 0.0 {
+            cached_sum += vec4<f32>(s.rgb, -s.a) * w;
             continue;
         }
         sum += s.rgb * w;
@@ -164,6 +170,12 @@ fn gi_sample(frag_xy: vec2<f32>, world_pos: vec3<f32>, normal: vec3<f32>) -> Def
         out.gi = vec4<f32>(sum / weight, 1.0);
         return out;
     }
+    if reflection_weight > 0.0 {
+        out.gi = cached_sum / reflection_weight;
+        return out;
+    }
+    // No sample on this face at all (silhouettes, geometry missing from
+    // the half-resolution samples): look the cache up here.
     let cached = gi_cache_sample(world_pos, normal);
     out.gi = vec4<f32>(cached.rgb * cached.a, cached.a);
     return out;

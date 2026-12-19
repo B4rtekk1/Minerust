@@ -74,6 +74,7 @@ views `237,24,298,237,24,366` (use `MINERUST_BENCH=60`).
 | `MINERUST_SUN_ANGLE=0.35` | Start time of day as the sun angle in radians (0 = sunrise, π/2 = noon), for repeatable captures |
 | `MINERUST_FAR_SHADOWS=off` | Disables the far shadow field (A/B tests) |
 | `WGPU_DEBUG=1` | Enables wgpu debug labels so passes are named in external profilers |
+| `MINERUST_SHADER_CHECKS=1` | Restores wgpu's full shader runtime checks (loop bounding, integer-division guards), which the game turns off for its own shaders (`src/render/shader.rs`, about 0.4 ms of GPU time at 1080p); for A/B tests or chasing a GPU hang |
 | `MINERUST_WAYLAND=1` | Linux: use native Wayland even on NVIDIA, where XWayland is picked by default |
 
 ## Graphics settings
@@ -84,7 +85,7 @@ can be changed in the menu (anti-aliasing applies at the next start).
 
 | Key | Values | Cost |
 |---|---|---|
-| `anti_aliasing` | `taa`, `4x`, `2x`, `off` | `taa` (default): temporal AA, ~0.85 ms at 1080p on an RTX 3050 Laptop including the light-shaft upsampling it takes over from the composite pass, smooths texture and shading aliasing too; MSAA 4× costs roughly 1.4 ms and 2× roughly 0.7 ms and only smooths geometry edges |
+| `anti_aliasing` | `taa`, `4x`, `2x`, `off` | `taa` (default): temporal AA, ~0.65 ms at 1080p on an RTX 3050 Laptop including the light-shaft upsampling it takes over from the composite pass, smooths texture and shading aliasing too; MSAA 4× costs roughly 1.4 ms and 2× roughly 0.7 ms and only smooths geometry edges |
 | `shadows` | `on`, `off` | Ray-traced sun shadows (shadow mask pass) |
 | `god_rays` | `quarter`, `half`, `full` | Resolution of the volumetric light shafts. On an RTX 3050 Laptop at 1080p: half (default) 0.9 ms in a room and looking at the sun through trees (about 0.2 ms of it builds the sun-space occluder map); quarter about 0.45 ms. Before the occluder map (per-sample voxel traces) quarter cost 0.8 / 1.7 ms and half 2.8 / 6.1 ms |
 | `water` | `realistic`, `classic` | `realistic` traces water reflections and keeps the voxel grid streamed for terrain reflections and GI |

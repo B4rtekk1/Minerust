@@ -72,7 +72,7 @@ impl GpuFaceMesher {
                 },
             ],
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = crate::render::shader::create_shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("GPU Face Extraction Shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/face_extract.wgsl").into()),
         });

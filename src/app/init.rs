@@ -355,38 +355,38 @@ impl State {
 
         /// Compiles a WGSL shader from a string literal embedded in the binary.
         // (macro-like helper used only inside this function for brevity)
-        let hiz_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let hiz_shader = minerust::render::shader::create_shader_module(&device, wgpu::ShaderModuleDescriptor {
             label: Some("Hi-Z Shader"),
             // Downsamples the depth buffer into a mip chain for GPU occlusion culling.
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/hiz.wgsl").into()),
         });
-        let terrain_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let terrain_shader = minerust::render::shader::create_shader_module(&device, wgpu::ShaderModuleDescriptor {
             label: Some("Terrain Shader"),
             // Main opaque geometry pass: texture atlas lookup and lighting.
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/terrain.wgsl").into()),
         });
-        let water_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let water_shader = minerust::render::shader::create_shader_module(&device, wgpu::ShaderModuleDescriptor {
             label: Some("Water Shader"),
             // Translucent water pass: SSR, refraction and Fresnel blend.
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/water.wgsl").into()),
         });
-        let ui_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let ui_shader = minerust::render::shader::create_shader_module(&device, wgpu::ShaderModuleDescriptor {
             label: Some("UI Shader"),
             // Renders flat UI geometry (crosshair, hotbar) in screen space with
             // alpha blending; no depth test.
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/ui.wgsl").into()),
         });
-        let outline_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let outline_shader = minerust::render::shader::create_shader_module(&device, wgpu::ShaderModuleDescriptor {
             label: Some("Outline Shader"),
             // Draws the targeted block outline in world space.
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/outline.wgsl").into()),
         });
-        let sun_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let sun_shader = minerust::render::shader::create_shader_module(&device, wgpu::ShaderModuleDescriptor {
             label: Some("Sun Shader"),
             // Renders the sun / moon disc billboard oriented toward the camera.
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/sun.wgsl").into()),
         });
-        let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let sky_shader = minerust::render::shader::create_shader_module(&device, wgpu::ShaderModuleDescriptor {
             label: Some("Sky Shader"),
             // Procedural sky dome rendered at the far plane; uses
             // `LessEqual` depth compare so it appears behind all geometry.
@@ -1381,7 +1381,7 @@ impl State {
         // After the MSAA opaque pass we resolve the multisampled depth buffer
         // directly into the half-resolution conservative Hi-Z seed.
         // The water shader reads opaque color and needs no depth copy.
-        let depth_resolve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let depth_resolve_shader = minerust::render::shader::create_shader_module(&device, wgpu::ShaderModuleDescriptor {
             label: Some("Depth Resolve Shader"),
             source: wgpu::ShaderSource::Wgsl(depth_resolve_source(msaa_sample_count).into()),
         });
@@ -1470,7 +1470,7 @@ impl State {
         // After all scene passes have written to `scene_color_texture`, the
         // composite pass applies any post-processing (e.g., underwater fog,
         // vignette) and blits the result to the swap-chain surface.
-        let composite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let composite_shader = minerust::render::shader::create_shader_module(&device, wgpu::ShaderModuleDescriptor {
             label: Some("Composite Shader"),
             source: wgpu::ShaderSource::Wgsl(super::post::composite_source().into()),
         });

@@ -1144,7 +1144,7 @@ impl ShadowGrid {
                     },
                 ],
             });
-        let sdf_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let sdf_shader = crate::render::shader::create_shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("Voxel SDF Compute Shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/voxel_sdf.wgsl").into()),
         });

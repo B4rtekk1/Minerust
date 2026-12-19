@@ -18,9 +18,12 @@ const MAX_CHUNK_COLUMNS: usize =
     (CHUNK_UNLOAD_DISTANCE as usize * 2 + 1) * (CHUNK_UNLOAD_DISTANCE as usize * 2 + 1);
 const MAX_SUBCHUNKS: usize = MAX_CHUNK_COLUMNS * NUM_SUBCHUNKS as usize;
 
-/// Initial arena sizes. Geometry grows on demand, so render distance does not
-/// translate directly into a permanent VRAM reservation.
+/// Smallest initial arena sizes. Geometry grows on demand beyond them.
 const TERRAIN_INITIAL_ARENA_BYTES: usize = 64 * 1024 * 1024;
+/// Terrain quads (all LOD variants) per loaded chunk column, measured over
+/// generated terrain (seed 12345 and 777, render distance 32: 17.5 to 20.3
+/// million live quads for about 3,300 columns, ~6,000 per column).
+const TERRAIN_QUADS_PER_COLUMN: f64 = 6000.0;
 const WATER_INITIAL_ARENA_BYTES: usize = 6 * 1024 * 1024;
 
 /// Geometry allocation policy for one [`IndirectManager`].
@@ -43,8 +46,27 @@ impl IndirectBufferBudget {
         initial_arena_bytes: WATER_INITIAL_ARENA_BYTES,
     };
 
-    fn initial_quads(&self) -> usize {
-        self.initial_arena_bytes / size_of::<PackedQuad>()
+    /// Starting arena capacity. The terrain arena starts at the power of two
+    /// the doubling growth would reach for the current render distance:
+    /// starting small, it grew three times within the first seconds of a
+    /// world at render distance 32 (64 → 512 MB), each growth a GPU copy of
+    /// the whole arena plus a background allocation that held wgpu's memory
+    /// allocator lock for 6–16 ms, stalling every `write_buffer` on the main
+    /// thread (mesh uploads, uniforms) for as long. The final size is the
+    /// same; it is just reserved while the game loads instead of mid-play.
+    fn initial_quads(&self, device: &wgpu::Device) -> usize {
+        let floor = self.initial_arena_bytes / size_of::<PackedQuad>();
+        if self.label != Self::TERRAIN.label {
+            return floor;
+        }
+        let radius = crate::render_distance() as f64 + 0.5;
+        let expected = std::f64::consts::PI * radius * radius * TERRAIN_QUADS_PER_COLUMN;
+        // Doubling grows once live geometry passes `ARENA_PREGROW_FILL`.
+        let needed = ((expected / ARENA_PREGROW_FILL) as usize).next_power_of_two();
+        let limit = (device.limits().max_storage_buffer_binding_size as u64)
+            .min(device.limits().max_buffer_size) as usize
+            / size_of::<PackedQuad>();
+        needed.min(limit).max(floor)
     }
 
     fn label(&self) -> &'static str {
@@ -627,7 +649,7 @@ impl IndirectManager {
 
     /// Creates a new `IndirectManager` with a custom geometry budget.
     pub fn with_budget(device: &wgpu::Device, budget: IndirectBufferBudget) -> Self {
-        let max_quads = budget.initial_quads();
+        let max_quads = budget.initial_quads(device);
         let label = budget.label();
 
         let unified_quad_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -759,7 +781,7 @@ impl IndirectManager {
             mapped_at_creation: false,
         });
 
-        let cull_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let cull_shader = crate::render::shader::create_shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("Cull Shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/cull.wgsl").into()),
         });

@@ -76,6 +76,9 @@ pub struct Gi {
     restir_final_pipeline: wgpu::ComputePipeline,
     temporal_pipeline: wgpu::ComputePipeline,
     atrous_pipeline: wgpu::ComputePipeline,
+    /// The last à-trous pass, which also fills samples without an estimate
+    /// from the irradiance cache.
+    atrous_final_pipeline: wgpu::ComputePipeline,
     cache_pipeline: wgpu::ComputePipeline,
     reflect_trace_pipeline: wgpu::ComputePipeline,
     reflect_temporal_pipeline: wgpu::ComputePipeline,
@@ -180,7 +183,7 @@ impl Gi {
         config: &wgpu::SurfaceConfiguration,
         inputs: &GiInputs,
     ) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = minerust::render::shader::create_shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("GI Shader"),
             source: wgpu::ShaderSource::Wgsl(gi_source().into()),
         });
@@ -199,6 +202,7 @@ impl Gi {
         let restir_final_pipeline = pipeline("GI ReSTIR Final Pipeline", "restir_final");
         let temporal_pipeline = pipeline("GI Temporal Pipeline", "temporal");
         let atrous_pipeline = pipeline("GI A-Trous Pipeline", "atrous");
+        let atrous_final_pipeline = pipeline("GI A-Trous Final Pipeline", "atrous_final");
         let cache_pipeline = pipeline("GI Irradiance Cache Pipeline", "update_cache");
         let reflect_trace_pipeline = pipeline("Reflection Trace Pipeline", "reflect_trace");
         let reflect_temporal_pipeline = pipeline("Reflection Temporal Pipeline", "reflect_temporal");
@@ -261,6 +265,7 @@ impl Gi {
                 &restir_final_pipeline,
                 &temporal_pipeline,
                 &atrous_pipeline,
+                &atrous_final_pipeline,
                 &cache_pipeline,
                 &reflect_trace_pipeline,
                 &reflect_temporal_pipeline,
@@ -273,6 +278,7 @@ impl Gi {
             restir_final_pipeline,
             temporal_pipeline,
             atrous_pipeline,
+            atrous_final_pipeline,
             cache_pipeline,
             reflect_trace_pipeline,
             reflect_temporal_pipeline,
@@ -292,7 +298,7 @@ impl Gi {
         size: [u32; 2],
         inputs: &GiInputs,
         params: &[wgpu::Buffer],
-        [trace, restir_spatial, restir_final, temporal, atrous, cache_update, reflect_trace, reflect_temporal]: [&wgpu::ComputePipeline; 8],
+        [trace, restir_spatial, restir_final, temporal, atrous, atrous_final, cache_update, reflect_trace, reflect_temporal]: [&wgpu::ComputePipeline; 9],
         terrain_layout: &wgpu::BindGroupLayout,
     ) -> Targets {
         let geometry = [0, 1].map(|i| {
@@ -455,15 +461,21 @@ impl Gi {
                 .iter()
                 .enumerate()
                 .map(|(i, (input, output))| {
+                    // Both entry points share one filter function, so both
+                    // layouts include last frame's cache, which only the
+                    // final pass reads (samples without an estimate).
+                    let last = i + 1 == chain.len();
                     bind(
-                        "GI A-Trous Bind Group",
-                        atrous,
-                        &[0, 1, 6, 8, 14, 15, 16],
+                        if last { "GI A-Trous Final Bind Group" } else { "GI A-Trous Bind Group" },
+                        if last { atrous_final } else { atrous },
+                        &[0, 1, 2, 3, 6, 8, 14, 15, 16, 18, 20],
                         vec![
                             (8, tv(geometry_v)),
                             (14, tv(input)),
                             (15, tv(output)),
                             (16, tv(&variance[p])),
+                            (18, tv(&cache[1 - p])),
+                            (20, tv(&cache_direction[1 - p])),
                         ],
                         &params[i + 1],
                     )
@@ -568,6 +580,7 @@ impl Gi {
                 &self.restir_final_pipeline,
                 &self.temporal_pipeline,
                 &self.atrous_pipeline,
+                &self.atrous_final_pipeline,
                 &self.cache_pipeline,
                 &self.reflect_trace_pipeline,
                 &self.reflect_temporal_pipeline,
@@ -689,11 +702,12 @@ impl Gi {
             &set.temporal,
             groups,
         );
-        for bind_group in &set.atrous {
+        for (i, bind_group) in set.atrous.iter().enumerate() {
+            let last = i + 1 == set.atrous.len();
             run(
                 encoder,
                 "GI A-Trous",
-                &self.atrous_pipeline,
+                if last { &self.atrous_final_pipeline } else { &self.atrous_pipeline },
                 bind_group,
                 groups,
             );

@@ -1085,8 +1085,23 @@ fn firefly_clamp(c: vec3<f32>) -> vec3<f32> {
 
 @compute @workgroup_size(8, 8)
 fn atrous(@builtin(global_invocation_id) id: vec3<u32>) {
+    atrous_filter(vec2<i32>(id.xy), false);
+}
+
+/// The last à-trous pass. Samples left without any estimate (beyond the
+/// trace range, fresh disocclusions) get the irradiance cache instead,
+/// stored premultiplied with the cache confidence negated in alpha, so the
+/// terrain pass blends them with its plane-checked bilinear upsampling
+/// rather than running the 8-cell cache lookup (with 24 voxel visibility
+/// probes) itself for every such full-resolution pixel. `update_cache`
+/// treats alpha <= 0 as no estimate, as before.
+@compute @workgroup_size(8, 8)
+fn atrous_final(@builtin(global_invocation_id) id: vec3<u32>) {
+    atrous_filter(vec2<i32>(id.xy), true);
+}
+
+fn atrous_filter(h: vec2<i32>, final_pass: bool) {
     let size = half_size();
-    let h = vec2<i32>(id.xy);
     if any(h >= size) {
         return;
     }
@@ -1095,7 +1110,8 @@ fn atrous(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(filter_out, h, vec4<f32>(0.0));
         return;
     }
-    let tolerance = plane_tolerance(world_at(h * 2, vec2<i32>(uniforms.screen_size)).xyz);
+    let position = world_at(h * 2, vec2<i32>(uniforms.screen_size)).xyz;
+    let tolerance = plane_tolerance(position);
     let center = textureLoad(filter_in, h, 0);
     let center_variance = textureLoad(variance_prev, h, 0);
     var sum = vec3<f32>(0.0);
@@ -1137,6 +1153,11 @@ fn atrous(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     if weight <= 0.0 {
+        if final_pass {
+            let cached = cache_sample(position, AXIS_NORMALS[u32(g.x) - 1u]);
+            textureStore(filter_out, h, vec4<f32>(cached.rgb * cached.a, -cached.a));
+            return;
+        }
         textureStore(filter_out, h, vec4<f32>(center.rgb, 0.0));
         return;
     }

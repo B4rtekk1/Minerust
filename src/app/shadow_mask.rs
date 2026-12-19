@@ -137,7 +137,7 @@ impl ShadowMask {
         resolved_depth: &wgpu::TextureView,
         shadow_grid: &ShadowGrid,
     ) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = minerust::render::shader::create_shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("Shadow Mask Shader"),
             source: wgpu::ShaderSource::Wgsl(shadow_mask_source().into()),
         });

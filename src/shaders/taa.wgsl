@@ -193,7 +193,7 @@ fn history_catmull_rom(uv: vec2<f32>, size: vec2<f32>) -> vec3<f32> {
     return sanitize(color / total);
 }
 
-/// Whether the history around `history_px` shows a surface that is still
+/// Whether the history around `history_uv` shows a surface that is still
 /// in this pixel's neighbourhood. Each history texel stores the distance of
 /// its own dilated (nearest) surface; it is accepted when that distance
 /// lies anywhere between the nearest and farthest surface of the current
@@ -202,18 +202,13 @@ fn history_catmull_rom(uv: vec2<f32>, size: vec2<f32>) -> vec3<f32> {
 /// whether a thin trunk or ridge is the nearest surface of a neighbourhood
 /// changes with the jitter phase, and a single-distance test would then
 /// throw the history away every few frames (shimmer).
-fn history_matches(history_px: vec2<f32>, near: f32, far: f32, size: vec2<i32>) -> bool {
-    let base = vec2<i32>(floor(history_px - 0.5));
+fn history_matches(history_uv: vec2<f32>, near: f32, far: f32) -> bool {
     let low = near * (1.0 - DISOCCLUSION_TOLERANCE) - 0.05;
     let high = far * (1.0 + DISOCCLUSION_TOLERANCE) + 0.05;
-    for (var i = 0; i < 4; i++) {
-        let q = clamp(base + vec2<i32>(i & 1, i >> 1), vec2<i32>(0), size - vec2<i32>(1));
-        let stored = textureLoad(history, q, 0).a;
-        if stored >= low && stored <= high {
-            return true;
-        }
-    }
-    return false;
+    // The 2×2 texels around the reprojected point (the bilinear footprint,
+    // clamped at the edges by the sampler) in one fetch.
+    let stored = textureGather(3, history, linear_sampler, history_uv);
+    return any((stored >= vec4<f32>(low)) & (stored <= vec4<f32>(high)));
 }
 
 fn unproject(pixel: vec2<i32>, depth: f32, size_f: vec2<f32>) -> vec3<f32> {
@@ -224,13 +219,18 @@ fn unproject(pixel: vec2<i32>, depth: f32, size_f: vec2<f32>) -> vec3<f32> {
 }
 
 /// Threads per workgroup side; the shared tile adds a one-pixel apron.
-const GROUP: i32 = 16;
-const TILE: i32 = GROUP + 2;
+const GROUP: u32 = 16u;
+const TILE: u32 = GROUP + 2u;
+const TILE_TEXELS: u32 = TILE * TILE;
 
 // The 3×3 neighbourhoods of a workgroup overlap almost completely: load
 // each pixel's (tonemapped YCoCg) colour and depth once into shared memory.
-var<workgroup> tile_color: array<vec3<f32>, 324>;
-var<workgroup> tile_depth: array<f32, 324>;
+// One array per channel, so neighbouring threads touch neighbouring 32-bit
+// words (a vec3 array has a 16-byte stride).
+var<workgroup> tile_y: array<f32, TILE_TEXELS>;
+var<workgroup> tile_co: array<f32, TILE_TEXELS>;
+var<workgroup> tile_cg: array<f32, TILE_TEXELS>;
+var<workgroup> tile_depth: array<f32, TILE_TEXELS>;
 
 @compute @workgroup_size(16, 16)
 fn resolve(
@@ -240,17 +240,22 @@ fn resolve(
     @builtin(local_invocation_index) local_index: u32,
 ) {
     let size = vec2<i32>(textureDimensions(current));
-    let origin = vec2<i32>(group.xy) * GROUP - vec2<i32>(1);
-    let blur = clamp(uniforms.menu_blur, 0.0, 1.0);
-    for (var i = i32(local_index); i < TILE * TILE; i += GROUP * GROUP) {
-        let q = clamp(origin + vec2<i32>(i % TILE, i / TILE), vec2<i32>(0), size - vec2<i32>(1));
+    let origin = vec2<i32>(group.xy * GROUP) - vec2<i32>(1);
+    // Frame constants of the light-shaft upsampling, once per thread.
+    let shafts_setup = god_rays_setup(clamp(uniforms.menu_blur, 0.0, 1.0));
+    for (var i = local_index; i < TILE_TEXELS; i += GROUP * GROUP) {
+        let q = clamp(origin + vec2<i32>(vec2<u32>(i % TILE, i / TILE)), vec2<i32>(0), size - vec2<i32>(1));
+        let depth = textureLoad(scene_depth, q, 0).r;
         // The light shafts join the scene here rather than in the composite
         // pass: their depth-aware upsampling flips between a leaf and the
         // sky behind it as the jitter moves, which TAA averages only if it
         // sees it.
-        let shafts = god_rays((vec2<f32>(q) + vec2<f32>(0.5)) / vec2<f32>(size), blur);
-        tile_color[i] = rgb_to_ycocg(tonemap(sanitize(textureLoad(current, q, 0).rgb + shafts)));
-        tile_depth[i] = textureLoad(scene_depth, q, 0).r;
+        let shafts = god_rays_at(shafts_setup, q, depth);
+        let c = rgb_to_ycocg(tonemap(sanitize(textureLoad(current, q, 0).rgb + shafts)));
+        tile_y[i] = c.x;
+        tile_co[i] = c.y;
+        tile_cg[i] = c.z;
+        tile_depth[i] = depth;
     }
     workgroupBarrier();
 
@@ -267,15 +272,14 @@ fn resolve(
     var box_max = vec3<f32>(-1e9);
     var filtered = vec3<f32>(0.0);
     var closest_depth = 2.0;
-    var closest = p;
+    var closest_offset = vec2<i32>(0);
     var farthest_depth = -1.0;
-    var farthest = p;
-    let center = vec2<i32>(local_id.xy) + vec2<i32>(1);
+    var farthest_offset = vec2<i32>(0);
+    let center = (local_id.y + 1u) * TILE + local_id.x + 1u;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
-            let offset = vec2<i32>(x, y);
-            let t = (center.y + y) * TILE + center.x + x;
-            let c = tile_color[t];
+            let t = u32(i32(center) + y * i32(TILE) + x);
+            let c = vec3<f32>(tile_y[t], tile_co[t], tile_cg[t]);
             m1 += c;
             m2 += c * c;
             box_min = min(box_min, c);
@@ -285,23 +289,27 @@ fn resolve(
             let depth = tile_depth[t];
             if depth < closest_depth {
                 closest_depth = depth;
-                closest = clamp(p + offset, vec2<i32>(0), size - vec2<i32>(1));
+                closest_offset = vec2<i32>(x, y);
             }
             if depth > farthest_depth {
                 farthest_depth = depth;
-                farthest = clamp(p + offset, vec2<i32>(0), size - vec2<i32>(1));
+                farthest_offset = vec2<i32>(x, y);
             }
         }
     }
+    let closest = clamp(p + closest_offset, vec2<i32>(0), size - vec2<i32>(1));
+    let farthest = clamp(p + farthest_offset, vec2<i32>(0), size - vec2<i32>(1));
     let mean = m1 / 9.0;
     let sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3<f32>(0.0)));
 
     // ── Reprojection ──────────────────────────────────────────────────── //
     // The depth sample belongs to the jittered image, so it is unprojected
     // with the jittered inverse; motion is measured between the two
-    // unjittered projections of that point.
+    // unjittered projections of that point. The jitter moves the image by
+    // `jitter` pixels (post.rs `next_jitter`), so this frame's unjittered
+    // projection is simply the sample's pixel centre minus the jitter.
     let pos = unproject(closest, closest_depth, size_f);
-    let now_px = project(params.view_proj, pos, size_f);
+    let now_px = vec2<f32>(closest) + 0.5 - params.jitter.xy;
     let prev_px = project(params.prev_view_proj, pos, size_f);
     let motion = now_px - prev_px;
     let history_px = vec2<f32>(p) + 0.5 - motion;
@@ -313,7 +321,7 @@ fn resolve(
     if params.camera_pos.w < 0.5 && on_screen {
         let near = length(pos - params.prev_camera_pos.xyz);
         let far = length(unproject(farthest, farthest_depth, size_f) - params.prev_camera_pos.xyz);
-        if history_matches(history_px, near, max(far, near), size) {
+        if history_matches(history_uv, near, max(far, near)) {
             let motion_px = length(motion);
             let gamma = mix(VARIANCE_GAMMA_STILL, VARIANCE_GAMMA_MOVING,
                 clamp(motion_px / MOTION_TIGHT, 0.0, 1.0));
@@ -321,7 +329,7 @@ fn resolve(
             box_max = min(box_max, mean + gamma * sigma);
             let previous = rgb_to_ycocg(tonemap(history_catmull_rom(history_uv, size_f)));
             let clipped = clip_to_box(previous, box_min, box_max);
-            let blend = mix(BLEND_STATIC, BLEND_MOVING, clamp(length(motion) / MOTION_FULL, 0.0, 1.0));
+            let blend = mix(BLEND_STATIC, BLEND_MOVING, clamp(motion_px / MOTION_FULL, 0.0, 1.0));
             result = mix(clipped, filtered, blend);
         }
     }
