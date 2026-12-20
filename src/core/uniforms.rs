@@ -151,6 +151,9 @@ pub struct Uniforms {
     pub fog_far: f32,
     /// Water reflection trace distance (blocks).
     pub reflection_distance: f32,
+    /// Render distance in chunks: reflections drop hits in columns outside
+    /// the (2r+1)² square around the camera's chunk, which are not drawn.
+    pub render_radius: f32,
     /// Padding to keep the uniform buffer size aligned to 16 bytes.
-    pub _reflection_padding: [f32; 3],
+    pub _reflection_padding: [f32; 2],
 }

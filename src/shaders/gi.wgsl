@@ -52,6 +52,8 @@ struct Uniforms {
     sky_visibility: f32,
     menu_blur:      f32,
     fog_far:        f32,
+    reflection_distance: f32,
+    render_radius:  f32,
 };
 
 struct ShadowGrid {
@@ -1261,6 +1263,15 @@ fn reflection_material(layer: u32) -> ReflectionMaterial {
     return m;
 }
 
+/// Whether the block column at `pos` is within the drawn (2r+1)² chunk square
+/// (`collect_visible_columns` in render.rs).
+fn column_rendered(pos: vec3<f32>) -> bool {
+    let camera_chunk = vec2<i32>(floor(uniforms.camera_pos.xz / 16.0));
+    let d = vec2<i32>(floor(pos.xz / 16.0)) - camera_chunk;
+    let r = i32(uniforms.render_radius);
+    return max(abs(d.x), abs(d.y)) <= r;
+}
+
 @compute @workgroup_size(8, 8)
 fn reflect_trace(@builtin(global_invocation_id) id: vec3<u32>) {
     let h = vec2<i32>(id.xy);
@@ -1279,7 +1290,7 @@ fn reflect_trace(@builtin(global_invocation_id) id: vec3<u32>) {
         // smoother surface so no texel the terrain shader reflects on is
         // left without a ray (it would see open sky instead of its
         // surroundings).
-        let test_roughness = max(m.roughness - REFLECTION_ROUGHNESS_MARGIN, 0.18);
+        let test_roughness = max(min(m.roughness, REFLECTION_MAX_ROUGHNESS) - REFLECTION_ROUGHNESS_MARGIN, 0.18);
         let fresnel = fresnel_rough(m.f0, n_dot_v, test_roughness);
         let gloss = (1.0 - test_roughness) * (1.0 - test_roughness);
         if max(fresnel.r, max(fresnel.g, fresnel.b)) * gloss > REFLECTION_TRACE_STRENGTH {
@@ -1304,9 +1315,12 @@ fn reflect_trace(@builtin(global_invocation_id) id: vec3<u32>) {
             // Alpha: ±(1 + roughness), positive for a hit, so the temporal
             // pass needs no atlas lookup; 0 = no ray traced.
             result = vec4<f32>(0.0, 0.0, 0.0, -1.0 - m.roughness);
-            if hit.found {
+            // Terrain outside the drawn chunk square is not on screen, so
+            // it is not reflected either (the ray leaves for the sky).
+            let drawn = column_rendered(origin + dir * hit.t - hit.normal * 0.01);
+            if hit.found && drawn {
                 result = vec4<f32>(firefly_clamp(hit_radiance(hit, origin, dir)), 1.0 + m.roughness);
-            } else if hit.exhausted {
+            } else if hit.exhausted && drawn {
                 // Out of steps in a tight space: not open sky. A black hit
                 // keeps the terrain pass from filling it with sky colour,
                 // which showed as bright spots in cave corners.

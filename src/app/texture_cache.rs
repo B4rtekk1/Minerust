@@ -255,8 +255,8 @@ pub fn load_or_generate_atlas(
 ) -> (wgpu::Texture, wgpu::TextureView, u32, u32) {
     let cache = TextureAtlasCache::new("assets/texture_atlas.cache");
 
-    let pbr_dir = Path::new("assets/textures-mc/assets/minecraft/textures/block");
-    let (atlas_data, atlas_width, atlas_height) = if pbr_dir.is_dir() {
+    let have_packs = !minerust::core::resource_packs::resource_packs().is_empty();
+    let (atlas_data, atlas_width, atlas_height) = if have_packs {
         let (albedo, width, height) = match load_texture_atlas_from_file("assets/textures.png") {
             Ok((data, width, height)) => (data, width, height),
             Err(error) => {
@@ -277,12 +277,11 @@ pub fn load_or_generate_atlas(
             }
         };
         cache.write(&albedo);
-        let atlas_data = match minerust::texture::merge_minecraft_pbr_maps(&albedo, pbr_dir, width)
-        {
+        let atlas_data = match minerust::texture::merge_resource_pack_maps(&albedo, width) {
             Ok(data) => {
                 log(
                     LogLevel::Info,
-                    &format!("Merged matching Minecraft albedo and LabPBR maps ({width}x{height})"),
+                    &format!("Merged resource-pack textures and material maps ({width}x{height})"),
                 );
                 data
             }

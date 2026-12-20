@@ -132,10 +132,15 @@ pub const TEXTURE_SIZE: u32 = 256;
 /// Tiles per row in `assets/textures.png`; tile `i` is at column
 /// `i % ATLAS_COLUMNS`, row `i / ATLAS_COLUMNS`.
 pub const ATLAS_COLUMNS: u32 = 8;
-/// Layers of the block texture array (the atlas holds exactly this many
-/// tiles; the last few are spare). Regenerate the atlas with
-/// `tools/generate_block_textures.py` when adding textures.
-pub const TEXTURE_LAYERS: u32 = 56;
+/// Layers of the block texture array. `assets/textures.png` holds the first
+/// [`BASE_TEXTURE_LAYERS`] tiles (regenerate it with
+/// `tools/generate_block_textures.py` when adding base textures).
+pub const TEXTURE_LAYERS: u32 = 64;
+/// Layers with a fixed meaning (`MINECRAFT_TEXTURE_NAMES` in texture.rs and
+/// the tiles of `assets/textures.png`). Layers from here up to
+/// [`TEXTURE_LAYERS`] are handed out at startup to textures that resource-pack
+/// models use (see `core::pack_model`).
+pub const BASE_TEXTURE_LAYERS: u32 = 56;
 
 /// Default presentation mode; selects Immediate, Mailbox, or Fifo by support.
 pub const DEFAULT_PRESENT_MODE: wgpu::PresentMode = wgpu::PresentMode::AutoNoVsync;

@@ -67,6 +67,8 @@ pub struct MenuState {
     pub error_message: Option<String>,
     /// A transient status message (e.g. "Connecting…"). `None` when idle.
     pub status_message: Option<String>,
+    /// `true` while the left button holds a slider: cursor motion moves it.
+    pub dragging_slider: bool,
 }
 
 impl Default for MenuState {
@@ -85,6 +87,7 @@ impl Default for MenuState {
             selected_all: false,
             error_message: None,
             status_message: None,
+            dragging_slider: false,
         }
     }
 }
@@ -320,6 +323,8 @@ pub enum MenuAction {
     ToggleShadows,
     ToggleFog,
     ToggleReflectionDistance,
+    /// Render distance slider (chunks in each direction).
+    RenderDistance,
     FocusUsername,
     FocusServerAddress,
 }
@@ -346,6 +351,8 @@ pub enum MenuItemKind {
     Button,
     TextField,
     Text,
+    /// A button-sized row with a draggable track along its bottom edge.
+    Slider,
 }
 
 #[derive(Debug, Clone)]
@@ -516,6 +523,12 @@ impl MenuLayout {
             ],
             MenuScreen::Settings => vec![
                 (
+                    Some(MenuAction::RenderDistance),
+                    MenuItemKind::Slider,
+                    true,
+                    "RENDER DISTANCE".into(),
+                ),
+                (
                     Some(MenuAction::ToggleRenderMode),
                     MenuItemKind::Button,
                     true,
@@ -627,6 +640,13 @@ impl MenuLayout {
         }
     }
 
+    /// The slider row for `action`, if this screen has one.
+    pub fn slider(&self, action: MenuAction) -> Option<&MenuItem> {
+        self.items
+            .iter()
+            .find(|item| item.kind == MenuItemKind::Slider && item.action == Some(action))
+    }
+
     pub fn hit_test(&self, px: f32, py: f32) -> Option<MenuAction> {
         self.items
             .iter()
@@ -635,13 +655,34 @@ impl MenuLayout {
     }
 }
 
+/// Track of a slider row: a thin bar along the bottom of `item`, below the
+/// label. Clicks map their x position along it to the slider's value.
+pub fn slider_track(item: Rect, scale: f32) -> Rect {
+    let inset = 18.0 * scale;
+    let h = (4.0 * scale).max(2.0);
+    Rect {
+        x: item.x + inset,
+        y: item.y + item.h - 10.0 * scale - h * 0.5,
+        w: (item.w - inset * 2.0).max(1.0),
+        h,
+    }
+}
+
+/// Fraction `[0, 1]` along a slider's track at screen x `px`.
+pub fn slider_fraction(item: Rect, scale: f32, px: f32) -> f32 {
+    let track = slider_track(item, scale);
+    ((px - track.x) / track.w).clamp(0.0, 1.0)
+}
+
 /// Builds the layered menu panel and button geometry in screen-space pixels.
+/// `slider_value` is the `[0, 1]` position of every slider's knob.
 pub fn build_menu_geometry(
     width: u32,
     height: u32,
     layout: &MenuLayout,
     hovered: Option<MenuAction>,
     focused: MenuField,
+    slider_value: f32,
 ) -> (Vec<Vertex>, Vec<u32>) {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
@@ -752,6 +793,29 @@ pub fn build_menu_geometry(
             },
             fill,
         );
+        if item.kind == MenuItemKind::Slider {
+            let track = slider_track(item.rect, layout.scale);
+            let value = slider_value.clamp(0.0, 1.0);
+            add_rect(track, [0.04, 0.06, 0.08, 0.95]);
+            add_rect(
+                Rect {
+                    w: (track.w * value).max(1.0),
+                    ..track
+                },
+                [0.44, 0.70, 0.82, 1.0],
+            );
+            let knob_w = 8.0 * layout.scale;
+            let knob_h = 14.0 * layout.scale;
+            add_rect(
+                Rect {
+                    x: track.x + track.w * value - knob_w * 0.5,
+                    y: track.y + track.h * 0.5 - knob_h * 0.5,
+                    w: knob_w,
+                    h: knob_h,
+                },
+                [0.86, 0.93, 0.96, 1.0],
+            );
+        }
     }
     (vertices, indices)
 }

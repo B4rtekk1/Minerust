@@ -52,7 +52,10 @@
     "tuff": 49,
     "basalt_side": 50,
     "basalt_top": 51,
-    "obsidian": 52
+    "obsidian": 52,
+    "torch": 53,
+    "ladder": 54,
+    "crystal_cluster": 55
   },
   "blocks": [
     {
@@ -185,10 +188,15 @@
       "name": "Dead Bush",
       "solid": false,
       "transparent": true,
-      "break_time": 0.0,
+      "break_time": 0.05,
       "textures": {"all": "dead_bush"},
       "color": [0.55, 0.4, 0.25],
-      "roughness": 1.0
+      "roughness": 1.0,
+      "shape": "model",
+      "model": [
+        {"from": [8, 0, 0], "to": [8, 16, 16]},
+        {"from": [0, 0, 8], "to": [16, 16, 8]}
+      ]
     },
     {
       "key": "minerust:wood_stairs",
@@ -996,6 +1004,230 @@
       "axis": "z",
       "half": "top",
       "family": "cobblestone_vertical_slab"
+    },
+    {
+      "key": "minerust:torch",
+      "name": "Torch",
+      "solid": false,
+      "transparent": true,
+      "break_time": 0.05,
+      "light": 12,
+      "light_color": [1.0, 0.7, 0.4],
+      "textures": {"all": "torch"},
+      "color": [0.9, 0.7, 0.4],
+      "roughness": 0.9,
+      "shape": "model",
+      "attach": "floor",
+      "family": "minerust:torch",
+      "model": [
+        {"from": [7, 0, 7], "to": [9, 10, 9], "uv": {"top": [7, 6], "bottom": [7, 13]}}
+      ]
+    },
+    {
+      "key": "minerust:wall_torch_north",
+      "name": "Torch",
+      "solid": false,
+      "transparent": true,
+      "break_time": 0.05,
+      "light": 12,
+      "light_color": [1.0, 0.7, 0.4],
+      "textures": {"all": "torch"},
+      "color": [0.9, 0.7, 0.4],
+      "roughness": 0.9,
+      "shape": "model",
+      "attach": "wall",
+      "facing": "north",
+      "family": "minerust:torch",
+      "model": [
+        {"from": [7, 3, 14], "to": [9, 13, 16], "uv": {"side": [7, 6], "top": [7, 6], "bottom": [7, 13]}}
+      ]
+    },
+    {
+      "key": "minerust:wall_torch_east",
+      "name": "Torch",
+      "solid": false,
+      "transparent": true,
+      "break_time": 0.05,
+      "light": 12,
+      "light_color": [1.0, 0.7, 0.4],
+      "textures": {"all": "torch"},
+      "color": [0.9, 0.7, 0.4],
+      "roughness": 0.9,
+      "shape": "model",
+      "attach": "wall",
+      "facing": "east",
+      "family": "minerust:torch",
+      "model": [
+        {"from": [7, 3, 14], "to": [9, 13, 16], "uv": {"side": [7, 6], "top": [7, 6], "bottom": [7, 13]}}
+      ]
+    },
+    {
+      "key": "minerust:wall_torch_south",
+      "name": "Torch",
+      "solid": false,
+      "transparent": true,
+      "break_time": 0.05,
+      "light": 12,
+      "light_color": [1.0, 0.7, 0.4],
+      "textures": {"all": "torch"},
+      "color": [0.9, 0.7, 0.4],
+      "roughness": 0.9,
+      "shape": "model",
+      "attach": "wall",
+      "facing": "south",
+      "family": "minerust:torch",
+      "model": [
+        {"from": [7, 3, 14], "to": [9, 13, 16], "uv": {"side": [7, 6], "top": [7, 6], "bottom": [7, 13]}}
+      ]
+    },
+    {
+      "key": "minerust:wall_torch_west",
+      "name": "Torch",
+      "solid": false,
+      "transparent": true,
+      "break_time": 0.05,
+      "light": 12,
+      "light_color": [1.0, 0.7, 0.4],
+      "textures": {"all": "torch"},
+      "color": [0.9, 0.7, 0.4],
+      "roughness": 0.9,
+      "shape": "model",
+      "attach": "wall",
+      "facing": "west",
+      "family": "minerust:torch",
+      "model": [
+        {"from": [7, 3, 14], "to": [9, 13, 16], "uv": {"side": [7, 6], "top": [7, 6], "bottom": [7, 13]}}
+      ]
+    },
+    {
+      "key": "minerust:ladder",
+      "name": "Ladder",
+      "solid": false,
+      "transparent": true,
+      "break_time": 0.6,
+      "textures": {"all": "ladder"},
+      "color": [0.6, 0.45, 0.25],
+      "roughness": 0.8,
+      "tags": ["climbable"],
+      "shape": "model",
+      "attach": "wall",
+      "facing": "north",
+      "family": "minerust:ladder",
+      "model": [
+        {"from": [0, 0, 15], "to": [16, 16, 16]}
+      ]
+    },
+    {
+      "key": "minerust:ladder_east",
+      "name": "Ladder",
+      "solid": false,
+      "transparent": true,
+      "break_time": 0.6,
+      "textures": {"all": "ladder"},
+      "color": [0.6, 0.45, 0.25],
+      "roughness": 0.8,
+      "tags": ["climbable"],
+      "shape": "model",
+      "attach": "wall",
+      "facing": "east",
+      "family": "minerust:ladder",
+      "model": [
+        {"from": [0, 0, 15], "to": [16, 16, 16]}
+      ]
+    },
+    {
+      "key": "minerust:ladder_south",
+      "name": "Ladder",
+      "solid": false,
+      "transparent": true,
+      "break_time": 0.6,
+      "textures": {"all": "ladder"},
+      "color": [0.6, 0.45, 0.25],
+      "roughness": 0.8,
+      "tags": ["climbable"],
+      "shape": "model",
+      "attach": "wall",
+      "facing": "south",
+      "family": "minerust:ladder",
+      "model": [
+        {"from": [0, 0, 15], "to": [16, 16, 16]}
+      ]
+    },
+    {
+      "key": "minerust:ladder_west",
+      "name": "Ladder",
+      "solid": false,
+      "transparent": true,
+      "break_time": 0.6,
+      "textures": {"all": "ladder"},
+      "color": [0.6, 0.45, 0.25],
+      "roughness": 0.8,
+      "tags": ["climbable"],
+      "shape": "model",
+      "attach": "wall",
+      "facing": "west",
+      "family": "minerust:ladder",
+      "model": [
+        {"from": [0, 0, 15], "to": [16, 16, 16]}
+      ]
+    },
+    {
+      "key": "minerust:crystal_cluster",
+      "name": "Crystal Cluster",
+      "solid": false,
+      "transparent": true,
+      "break_time": 1.0,
+      "light": 7,
+      "light_color": [0.72, 0.45, 1.0],
+      "textures": {"all": "crystal_cluster"},
+      "color": [0.7, 0.5, 0.9],
+      "roughness": 0.15,
+      "shape": "model",
+      "attach": "floor",
+      "model": [
+        {"from": [8, 0, 0], "to": [8, 16, 16]},
+        {"from": [0, 0, 8], "to": [16, 16, 8]}
+      ]
+    },
+    {
+      "key": "minerust:short_grass",
+      "name": "Short Grass",
+      "solid": false,
+      "transparent": true,
+      "break_time": 0.05,
+      "textures": {"all": "dead_bush"},
+      "color": [0.35, 0.62, 0.25],
+      "roughness": 1.0,
+      "shape": "model",
+      "attach": "floor",
+      "pack_model": "short_grass"
+    },
+    {
+      "key": "minerust:tall_grass",
+      "name": "Tall Grass",
+      "solid": false,
+      "transparent": true,
+      "break_time": 0.05,
+      "textures": {"all": "dead_bush"},
+      "color": [0.35, 0.62, 0.25],
+      "roughness": 1.0,
+      "shape": "model",
+      "attach": "floor",
+      "pack_model": "tall_grass[half=lower]"
+    },
+    {
+      "key": "minerust:tall_grass_top",
+      "name": "Tall Grass",
+      "solid": false,
+      "transparent": true,
+      "break_time": 0.05,
+      "textures": {"all": "dead_bush"},
+      "color": [0.35, 0.62, 0.25],
+      "roughness": 1.0,
+      "shape": "model",
+      "attach": "floor",
+      "pack_model": "tall_grass[half=upper]",
+      "family": "minerust:tall_grass"
     }
   ]
 }

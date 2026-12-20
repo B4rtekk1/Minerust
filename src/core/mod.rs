@@ -2,6 +2,8 @@ pub mod biome;
 pub mod block;
 pub mod chunk;
 pub mod item;
+pub mod pack_model;
+pub mod resource_packs;
 pub mod quad;
 pub mod uniforms;
 pub mod vertex;
@@ -11,7 +13,7 @@ pub use quad::PackedQuad;
 pub mod mobs;
 
 pub use biome::Biome;
-pub use block::{Axis, BlockBox, BlockShape, BlockType, Facing, Half};
+pub use block::{Attach, Axis, BlockBox, BlockShape, BlockType, Facing, Half, ModelBox};
 pub use chunk::{Chunk, SubChunk, SubChunkStorage};
 pub use item::{
     FoodItem, ItemDefinition, ItemId, ItemKind, ItemRegistry, ItemStack, ItemState, LootEntry,

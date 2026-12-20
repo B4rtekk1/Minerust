@@ -60,10 +60,18 @@
     {"key": "minerust:blue_glass", "name": "Blue Stained Glass", "max_stack": 64, "block": "minerust:blue_glass"},
     {"key": "minerust:purple_glass", "name": "Purple Stained Glass", "max_stack": 64, "block": "minerust:purple_glass"},
     {"key": "minerust:pink_glass", "name": "Pink Stained Glass", "max_stack": 64, "block": "minerust:pink_glass"},
+    {"key": "minerust:torch", "name": "Torch", "max_stack": 64, "block": "minerust:torch"},
+    {"key": "minerust:ladder", "name": "Ladder", "max_stack": 64, "block": "minerust:ladder"},
+    {"key": "minerust:crystal_cluster", "name": "Crystal Cluster", "max_stack": 64, "block": "minerust:crystal_cluster"},
+    {"key": "minerust:short_grass", "name": "Short Grass", "max_stack": 64, "block": "minerust:short_grass"},
     {"key": "minerust:iron_pickaxe", "name": "Iron Pickaxe", "max_stack": 1, "tool": {"type": "Pickaxe", "mining_speed": 6.0, "harvest_level": 2, "attack_damage": 4.0, "max_durability": 250}},
     {"key": "minerust:apple", "name": "Apple", "max_stack": 16, "food": {"hunger": 4.0, "saturation": 2.4}}
   ],
   "start_inventory": [
+    {"item": "minerust:torch", "count": 64},
+    {"item": "minerust:ladder", "count": 64},
+    {"item": "minerust:crystal_cluster", "count": 64},
+    {"item": "minerust:short_grass", "count": 64},
     {"item": "minerust:lamp", "count": 64},
     {"item": "minerust:glass", "count": 64},
     {"item": "minerust:red_glass", "count": 64},

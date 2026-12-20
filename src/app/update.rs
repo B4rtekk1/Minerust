@@ -453,7 +453,11 @@ impl State {
             + (minerust::SUN_MOVEMENT_SPEED + self.sun_scrub * minerust::SUN_SCRUB_SPEED) * dt)
             .rem_euclid(std::f32::consts::TAU);
 
-        if self.game_state != GameState::Playing {
+        // Paused over a loaded world (pause menu, settings): the game stands
+        // still, but chunks keep streaming and meshing, so the world catches
+        // up with the render distance slider while the menu is open.
+        let paused = self.game_state != GameState::Playing;
+        if paused && !self.has_entered_world {
             self.input.jump = false;
             self.highlighted_block = None;
             self.is_underwater = 0.0;
@@ -499,7 +503,7 @@ impl State {
                 }
             }
 
-            if chunks_loaded {
+            if chunks_loaded && !paused {
                 self.camera.update(&*world, dt, &self.input);
             }
 
@@ -548,7 +552,9 @@ impl State {
 
         // Drops are simulated after camera physics, so distance tests use the
         // player's current position and terrain is only read-locked briefly.
-        self.update_item_entities(dt);
+        if !paused {
+            self.update_item_entities(dt);
+        }
 
         self.highlighted_block = snapshot
             .raycast_result
@@ -660,6 +666,8 @@ impl State {
         // contention with background generation and mesh threads.
         let section_start = Instant::now();
         let broke_block = write_ops.block_break.is_some();
+        // Detail models (torches, ladders) that lost their support this frame.
+        let mut detached_models: Vec<(BlockType, i32, i32, i32)> = Vec::new();
         if !write_ops.completed_chunks.is_empty()
             || write_ops.block_break.is_some()
             || !write_ops.block_places.is_empty()
@@ -728,12 +736,36 @@ impl State {
                         block_type: BlockType::Air.id(),
                     });
                 }
+                // Torches, ladders and crystals resting on the broken block
+                // drop with it.
+                for (dx, dy, dz) in [(0, 1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)] {
+                    let (nx, ny, nz) = (bx + dx, by + dy, bz + dz);
+                    let neighbor = world.get_block(nx, ny, nz);
+                    if !neighbor.is_model()
+                        || !neighbor.facing().rests_on(neighbor.attach(), -dx, -dy, -dz)
+                    {
+                        continue;
+                    }
+                    world.set_block_player(nx, ny, nz, BlockType::Air);
+                    lighting_changes.push((nx, ny, nz, neighbor, BlockType::Air));
+                    write_ops.mark_dirty.push((nx, ny, nz));
+                    detached_models.push((neighbor, nx, ny, nz));
+                    if let Some(tx) = &self.network_tx {
+                        let _ = tx.send(crate::multiplayer::protocol::Packet::BlockChange {
+                            x: nx,
+                            y: ny,
+                            z: nz,
+                            block_type: BlockType::Air.id(),
+                        });
+                    }
+                }
             }
 
             for (px, py, pz, block_to_place) in std::mem::take(&mut write_ops.block_places) {
                 let old_block = world.get_block(px, py, pz);
                 let covered_grass = block_to_place != BlockType::Air
                     && !block_to_place.is_water()
+                    && !block_to_place.is_model()
                     && py > 0
                     && world.get_block(px, py - 1, pz) == BlockType::Grass;
 
@@ -789,6 +821,9 @@ impl State {
         // Cost of the batch commit window: this is what the adaptive chunk
         // commit allowance reacts to on the next frame.
         self.frame_profile.chunk_commit_ms = section_start.elapsed().as_secs_f32() * 1000.0;
+        for (block, x, y, z) in detached_models {
+            self.spawn_block_drop(block, x, y, z);
+        }
         // Placement is committed above before touching the selected stack.
         // `update_held_block_placement` only yields a block backed by it.
         if placed_from_inventory {
@@ -811,7 +846,9 @@ impl State {
         self.rebuild_player_dirty_meshes_now(&player_dirty_blocks);
 
         // --- 7b. Dynamic water ---
-        self.update_fluids(dt);
+        if !paused {
+            self.update_fluids(dt);
+        }
 
         // Update the underwater post-process uniform.
         self.is_underwater = if snapshot.eye_block.is_water() {

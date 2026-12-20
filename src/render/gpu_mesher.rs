@@ -113,7 +113,7 @@ impl GpuFaceMesher {
         snapshot
             .block_cache
             .iter()
-            .all(|block| !block.is_water() && !block.is_partial())
+            .all(|block| !block.is_water() && !block.is_partial() && block.pack_variants().is_empty())
     }
 
     /// Counts the output capacity using the same visibility rules as the GPU.

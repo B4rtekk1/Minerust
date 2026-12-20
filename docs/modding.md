@@ -123,8 +123,11 @@ in the texture array) and a `blocks` list:
 | `light_color` | `[1.0, 0.72, 0.42]` | RGB tint of emitted block light; each channel is clamped to `0`–`1` |
 | `textures` | layer 0 | See below |
 | `axis` | `"y"` | `"y"`, `"x"` or `"z"`: the axis a slab is cut along, or the direction of horizontal blocks such as fallen logs |
-| `shape` | `"cube"` | `"cube"`, `"stairs"` or `"slab"`; non-cube shapes are partial blocks |
-| `facing` | `"south"` | `"north"`, `"east"`, `"south"` or `"west"`: the direction stairs ascend towards |
+| `shape` | `"cube"` | `"cube"`, `"stairs"`, `"slab"` or `"model"`; non-cube shapes are partial blocks |
+| `facing` | `"south"` | `"north"`, `"east"`, `"south"` or `"west"`: the direction stairs ascend towards, or the direction a wall-mounted model faces (away from its wall) |
+| `model` | — | Boxes of a `"model"` block, see [Detail models](#detail-models) |
+| `attach` | `"floor"` | `"floor"` or `"wall"`: what a `"model"` block rests on |
+| `pack_model` | — | Minecraft blockstate to take the model from, see [Resource-pack models](#resource-pack-models) |
 | `half` | `"bottom"` | `"bottom"` or `"top"`: lower/upper horizontal slab, or normal/upside-down stairs. For vertical slabs (`axis` `"x"`/`"z"`) it selects the low or high half of the axis |
 | `family` | the key | Groups orientation variants so they share an item and loot drop; the first block of a family is its base item |
 | `color` | `[0.5, 0.5, 0.5]` | Linear RGB, used for inventory icons and dropped items |
@@ -151,6 +154,7 @@ in the texture array) and a `blocks` list:
 | `log` | Tree trunk |
 | `stone_like` | Stone family that ores and cave decoration may replace |
 | `partial` | Does not fill its cell (like stairs), so neighbouring faces are drawn; set automatically for non-cube shapes |
+| `climbable` | The player climbs it like a ladder (walk forward or hold jump to go up, sneak to hold on) |
 
 ### Stairs and slabs
 
@@ -182,6 +186,94 @@ side face, while top/bottom clicks put them on the side of the new cell
 nearest the clicked edge of the face. A family must contain the base variant
 (`half: "bottom"`, `facing: "south"` for stairs, `axis: "y"` for horizontal
 slabs); this is the block that `placed_block` falls back to.
+
+### Detail models
+
+`"shape": "model"` draws small geometry with 1/16-block precision: torches,
+ladders, crystals, plants. `model` is a list of boxes with corners in pixels
+(`0`–`16`); a box that is flat along one axis is a double-sided plane, so two
+crossed planes make a plant:
+
+```json
+[
+  { "key": "ruby_torch", "solid": false, "transparent": true, "light": 12,
+    "textures": { "all": "ruby_torch" }, "shape": "model", "attach": "floor",
+    "family": "ruby_torch",
+    "model": [ { "from": [7, 0, 7], "to": [9, 10, 9], "uv": { "top": [7, 6] } } ] },
+  { "key": "ruby_wall_torch_east", "solid": false, "transparent": true, "light": 12,
+    "textures": { "all": "ruby_torch" }, "shape": "model", "attach": "wall",
+    "facing": "east", "family": "ruby_torch",
+    "model": [ { "from": [7, 3, 14], "to": [9, 13, 16], "uv": { "side": [7, 6] } } ] },
+  { "key": "ruby_flower", "solid": false, "transparent": true,
+    "textures": { "all": "ruby_flower" }, "shape": "model",
+    "model": [ { "from": [8, 0, 0], "to": [8, 16, 16] }, { "from": [0, 0, 8], "to": [16, 16, 8] } ] }
+]
+```
+
+A face shows the part of the texture under its position in the cell, like a
+full block would; `uv` overrides the texture pixel at the top-left corner of
+the `top`, `bottom` or `side` faces (a torch's top shows its flame). Write
+wall models as if they hung on the wall on their +Z side (facing north); the
+engine turns them for the other facings. When placed, a side click picks the
+family's wall variant that faces away from the clicked block, any other click
+the floor variant (a family with only wall variants faces the player). A
+model breaks and drops when the block it rests on is broken.
+
+Models never hide neighbouring faces and cast no sun shadow (glowing ones are
+kept in the GI's voxel grid as light sources). Their bounding box is what the
+player aims at, and what collides when the block is `solid`. Textures with
+transparent pixels need an alpha-tested layer (`is_cutout_material` in
+`src/render/quad.rs`).
+
+### Resource packs
+
+Put resource packs in `assets/text/` (one folder per pack, used in name
+order, before the bundled `assets/textures-mc`). Each block texture comes
+from the first pack that has it:
+
+- **Java** packs (`pack.mcmeta`): `textures/block/*.png` with LabPBR `_n`
+  and `_s` maps, plus block models and blockstates.
+- **Bedrock** packs (`manifest.json`, e.g. RTX packs): `textures/blocks/`
+  `.tga`/`.png` with `texture_set.json` (MER/MERS, `normal` or `heightmap`),
+  converted to the engine's LabPBR layout. Java texture names are mapped to
+  Bedrock ones (`grass_block_top` → `grass_top`, `torch` → `torch_on`, …;
+  `bedrock_aliases` in `src/core/resource_packs.rs`), and the pack's
+  `terrain_texture.json` overrides are honoured. Bedrock has no block models
+  (its block shapes are built into that game), so models keep coming from
+  Java packs or the embedded vanilla copies.
+
+Animated (flipbook) textures use their first frame.
+
+### Resource-pack models
+
+`"pack_model"` takes a block's geometry from the first Java resource pack
+that has it (blockstates, then models, then textures), e.g.
+`"oak_leaves"` or, to pick a blockstate variant, `"tall_grass[half=lower]"`.
+Every face of every element is baked at startup: parent models, `#texture`
+references, per-face `uv`, `rotation`, `cullface` and `tintindex`, element
+rotations (classic `axis`/`angle`/`rescale` and the free `x`/`y`/`z` Euler
+form of newer Blockbench exports), and weighted blockstate variants with
+`x`/`y` turns, one picked per block position. Elements may reach outside the
+cell and face any direction.
+
+- On a `"cube"` block (leaves), a full-cube element is left to the ordinary
+  block and only the other elements are added, and only on blocks that
+  border open space: this is how "3D leaves" packs work.
+- On a `"model"` block every element is drawn and the block is aimed at by
+  the model's bounds.
+- Files the pack does not have fall back to embedded vanilla copies
+  (`block`, `cube`, `cube_all`, `leaves`, `cross`, `tinted_cross`, and the
+  grass, fern and tall-grass models and blockstates). A missing or broken
+  file only logs a warning and the block keeps its `blocks.json` look; a
+  missing texture uses the block's own `textures`.
+- Textures that are not one of the base layers get one of 8 spare layers
+  (alpha-tested, climate-tinted where `tintindex` is set); up to 4096 baked
+  faces fit in the model table.
+
+```json
+{ "key": "ruby_grass", "solid": false, "transparent": true, "break_time": 0.05,
+  "textures": { "all": "dead_bush" }, "shape": "model", "pack_model": "short_grass" }
+```
 
 ## Items
 

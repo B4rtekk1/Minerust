@@ -3,7 +3,7 @@ use crate::constants::{MAX_PENDING_CHUNKS, generation_distance};
 use crate::constants::GENERATION_DISTANCE;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use crossbeam_channel::{Receiver, TryRecvError, bounded};
@@ -63,15 +63,27 @@ impl Ord for ChunkGenRequest {
 }
 
 // Reuse one deterministic near-to-far order across frames and loader instances.
-static GENERATION_OFFSETS: LazyLock<Vec<(i32, i32, i32)>> = LazyLock::new(|| {
+// Rebuilt when the render distance (and so the generation distance) changes.
+static GENERATION_OFFSETS: Mutex<Option<(i32, Arc<Vec<(i32, i32, i32)>>)>> = Mutex::new(None);
+
+/// The generation square around a center, nearest first, for the current
+/// generation distance.
+fn generation_offsets() -> Arc<Vec<(i32, i32, i32)>> {
     let radius = generation_distance();
+    let mut cache = GENERATION_OFFSETS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((r, offsets)) = cache.as_ref()
+        && *r == radius
+    {
+        return offsets.clone();
+    }
     let mut offsets: Vec<_> = (-radius..=radius)
         .flat_map(|dx| (-radius..=radius).map(move |dz| (dx, dz, dx * dx + dz * dz)))
-        .filter(|&(_, _, d2)| d2 <= radius * radius)
         .collect();
     offsets.sort_unstable_by_key(|&(dx, dz, priority)| (priority, dx, dz));
+    let offsets = Arc::new(offsets);
+    *cache = Some((radius, offsets.clone()));
     offsets
-});
+}
 
 struct RequestQueue {
     requests: BinaryHeap<ChunkGenRequest>,
@@ -137,6 +149,9 @@ pub struct ChunkLoader {
     worker_count: usize,
     scan_center: Option<(i32, i32)>,
     scan_cursor: usize,
+    /// Offsets of the scan in progress; replaced (restarting the scan) when
+    /// the generation distance changes.
+    scan_offsets: Arc<Vec<(i32, i32, i32)>>,
 }
 
 impl ChunkLoader {
@@ -270,6 +285,7 @@ impl ChunkLoader {
             worker_count: num_workers,
             scan_center: None,
             scan_cursor: 0,
+            scan_offsets: generation_offsets(),
         }
     }
 
@@ -309,6 +325,16 @@ impl ChunkLoader {
         max_requests: usize,
         mut is_loaded: impl FnMut(i32, i32) -> bool,
     ) {
+        let offsets = generation_offsets();
+        if !Arc::ptr_eq(&offsets, &self.scan_offsets) {
+            // Render distance changed: rescan the new square, and drop
+            // queued work that fell outside it.
+            self.scan_offsets = offsets;
+            if self.scan_center.is_some() {
+                self.refresh_queued_requests(center);
+            }
+            self.scan_center = None;
+        }
         if self.scan_center != Some(center) {
             if self.scan_center.is_some() {
                 self.refresh_queued_requests(center);
@@ -318,8 +344,8 @@ impl ChunkLoader {
         }
         let budget = max_requests.min(MAX_PENDING_CHUNKS.saturating_sub(self.pending.len()));
         let mut submitted = 0;
-        while submitted < budget && self.scan_cursor < GENERATION_OFFSETS.len() {
-            let (dx, dz, priority) = GENERATION_OFFSETS[self.scan_cursor];
+        while submitted < budget && self.scan_cursor < self.scan_offsets.len() {
+            let (dx, dz, priority) = self.scan_offsets[self.scan_cursor];
             self.scan_cursor += 1;
             let (cx, cz) = (center.0 + dx, center.1 + dz);
             if self.is_pending(cx, cz) || is_loaded(cx, cz) {
@@ -556,13 +582,13 @@ mod tests {
                 true
             });
         }
-        assert_eq!(checks.get(), GENERATION_OFFSETS.len());
+        assert_eq!(checks.get(), generation_offsets().len());
         assert_eq!(loader.pending_count(), 0);
         loader.request_missing_chunks((-1, 1), 8, |_, _| {
             checks.set(checks.get() + 1);
             true
         });
-        assert_eq!(checks.get(), 2 * GENERATION_OFFSETS.len());
+        assert_eq!(checks.get(), 2 * generation_offsets().len());
     }
 
     #[test]
@@ -700,7 +726,7 @@ mod tests {
     fn benchmark_loaded_generation_scan() {
         use std::hint::black_box;
         use std::time::Instant;
-        let loaded: HashSet<_> = GENERATION_OFFSETS.iter().map(|&(x, z, _)| (x, z)).collect();
+        let loaded: HashSet<_> = generation_offsets().iter().map(|&(x, z, _)| (x, z)).collect();
         let iterations = 20_000;
         let start = Instant::now();
         for _ in 0..iterations {

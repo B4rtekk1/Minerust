@@ -129,6 +129,41 @@ const LIGHTS_TOTAL_WORDS: usize = SHADOW_SLOTS * LIGHT_WORDS_PER_SLOT;
 /// those faces (the GI never lights an emitter by itself).
 pub const EMISSIVE_LAYERS_OFFSET: usize = LIGHTS_OFFSET + LIGHTS_TOTAL_WORDS;
 const EMISSIVE_LAYER_WORDS: usize = 8;
+/// Baked resource-pack model quads (`BlockRegistry::model_quads`), read by
+/// `quad_corner` in terrain.wgsl for model quads: per quad four corners of
+/// (x, y, z, u, v) as floats, then a word with the axis normal (bits 0-2)
+/// and the foliage-tint flag (bit 3), padded to [`MODEL_QUAD_WORDS`].
+pub const MODEL_QUADS_OFFSET: usize = EMISSIVE_LAYERS_OFFSET + EMISSIVE_LAYER_WORDS;
+pub const MODEL_QUAD_WORDS: usize = 24;
+const MODEL_QUADS_TOTAL_WORDS: usize =
+    crate::core::block::MAX_MODEL_QUADS * MODEL_QUAD_WORDS;
+
+/// The GPU form of the baked model table (see [`MODEL_QUADS_OFFSET`]).
+/// Quads of leaves take the foliage tint, others the grass tint.
+pub fn model_quad_table() -> Vec<u32> {
+    let registry = crate::core::block::block_registry();
+    let mut foliage = vec![false; registry.model_quads().len()];
+    for block in BlockType::all() {
+        if block.is_leaves() {
+            for variant in block.pack_variants() {
+                for index in variant.start..variant.start + variant.count {
+                    foliage[index as usize] = true;
+                }
+            }
+        }
+    }
+    let mut words = Vec::with_capacity(registry.model_quads().len() * MODEL_QUAD_WORDS);
+    for (quad, foliage) in registry.model_quads().iter().zip(foliage) {
+        for corner in 0..4 {
+            let [x, y, z] = quad.corners[corner];
+            let [u, v] = quad.uvs[corner];
+            words.extend([x, y, z, u, v].map(f32::to_bits));
+        }
+        words.push(u32::from(quad.normal_index) | (u32::from(foliage) << 3));
+        words.resize(words.len() + MODEL_QUAD_WORDS - 21, 0);
+    }
+    words
+}
 
 /// [`EMISSIVE_LAYERS_OFFSET`]'s bit mask.
 pub fn emissive_layer_mask() -> [u32; EMISSIVE_LAYER_WORDS] {
@@ -284,7 +319,11 @@ pub fn god_rays_source() -> String {
 
 /// `true` if `block` stops direct sunlight.
 pub fn casts_shadow(block: BlockType) -> bool {
-    block.is_solid_opaque() || block.is_leaves() || block.is_partial()
+    // Detail models (ladders, plants) are too thin to shadow a whole voxel.
+    // Glowing ones (torches, crystals) stay in the grid: the GI finds and
+    // keeps emitters by their occupied cell.
+    (block.is_solid_opaque() || block.is_leaves() || block.is_partial())
+        && (!block.is_model() || block.light_emission() > 0)
 }
 
 /// [`casts_shadow`] for every block id, so the per-block test in
@@ -1087,7 +1126,8 @@ impl ShadowGrid {
                 + SDF_TOTAL_WORDS
                 + GLASS_TOTAL_WORDS
                 + LIGHTS_TOTAL_WORDS
-                + EMISSIVE_LAYER_WORDS)
+                + EMISSIVE_LAYER_WORDS
+                + MODEL_QUADS_TOTAL_WORDS)
                 * 4) as u64,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
@@ -1304,6 +1344,14 @@ impl ShadowGrid {
                 (EMISSIVE_LAYERS_OFFSET * 4) as u64,
                 bytemuck::cast_slice(&emissive_layer_mask()),
             );
+            let table = model_quad_table();
+            if !table.is_empty() {
+                queue.write_buffer(
+                    &self.bits,
+                    (MODEL_QUADS_OFFSET * 4) as u64,
+                    bytemuck::cast_slice(&table),
+                );
+            }
         }
         let enabled = shadows || reflections;
         if world.instance_id != self.world_id {
@@ -1774,6 +1822,8 @@ mod tests {
             "const GLASS_SLOT_WORDS: u32 = {GLASS_WORDS_PER_SLOT}u;"
         )));
         assert!(shader.contains(&format!("const GLASS_PLANE_WORDS: u32 = {BIT_WORDS}u;")));
+        assert!(shader.contains(&format!("const MODEL_QUADS_OFFSET: u32 = {MODEL_QUADS_OFFSET}u;")));
+        assert!(shader.contains(&format!("const MODEL_QUAD_WORDS: u32 = {MODEL_QUAD_WORDS}u;")));
         assert!(shader.contains(&format!(
             "const EMISSIVE_LAYERS_OFFSET: u32 = {EMISSIVE_LAYERS_OFFSET}u;"
         )));

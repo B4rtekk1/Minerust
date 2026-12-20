@@ -598,9 +598,9 @@ fn fast_global_illumination(
 // ── Physically based shading, ray-marched reflections and GI ──────────────── //
 // After albedo: PBR (normal xy, roughness, metallic), emissive (RGB + strength),
 // then detail (porosity, subsurface, AO, height).
-const PBR_LAYER_OFFSET: u32 = 56u;
-const EMISSIVE_LAYER_OFFSET: u32 = 112u;
-const MATERIAL_DETAIL_LAYER_OFFSET: u32 = 168u;
+const PBR_LAYER_OFFSET: u32 = 64u;
+const EMISSIVE_LAYER_OFFSET: u32 = 128u;
+const MATERIAL_DETAIL_LAYER_OFFSET: u32 = 192u;
 /// Pixels further than this (blocks) get no traced reflection / bounce.
 const REFLECTION_RANGE: f32 = 80.0;
 const GI_RANGE: f32 = 112.0;
@@ -613,6 +613,11 @@ const REFLECTION_ROUGH: f32 = 0.45;
 const REFLECTION_ROUGH_STEPS: i32 = 8;
 const REFLECTION_ROUGH_MAX_T: f32 = 8.0;
 const REFLECTION_MAX_T: f32 = 64.0;
+/// Roughness the environment reflection treats as its roughest: matte
+/// materials (stone, dirt, leaves) still show a dim, blurred reflection of
+/// their surroundings, strongest at grazing angles, instead of none.
+/// Shared with `reflect_trace` in gi.wgsl so those pixels get a ray.
+const REFLECTION_MAX_ROUGHNESS: f32 = 0.6;
 const GI_STEPS: i32 = 18;
 const GI_MAX_T: f32 = 18.0;
 /// Irradiance of the sun in the units of the diffuse lighting above
@@ -785,15 +790,87 @@ fn pow5(x: f32) -> f32 {
     return x2 * x2 * x;
 }
 
+// ── Sky palette ─────────────────────────────────────────────────────────── //
+// SHARED with terrain.wgsl and water.wgsl: keep the three copies identical.
+struct SkyPalette {
+    zenith:      vec3<f32>,
+    horizon:     vec3<f32>,
+    /// Sunrise / sunset fan colour and strength.
+    glow:        vec3<f32>,
+    glow_amount: f32,
+};
+
+/// Sky colours for a sun height (`sun_y`, -1..1) and rain (0..1). Keyframes:
+/// night, blue hour, sunrise, golden hour, full day.
+fn sky_palette(sun_y: f32, rain: f32) -> SkyPalette {
+    let t0 = smoothstep(-0.32, -0.12, sun_y);
+    let t1 = smoothstep(-0.12, 0.00, sun_y);
+    let t2 = smoothstep(0.00, 0.16, sun_y);
+    let t3 = smoothstep(0.16, 0.45, sun_y);
+
+    var z = mix(vec3<f32>(0.0035, 0.0055, 0.0150), vec3<f32>(0.020, 0.030, 0.085), t0);
+    z = mix(z, vec3<f32>(0.060, 0.100, 0.260), t1);
+    z = mix(z, vec3<f32>(0.090, 0.200, 0.520), t2);
+    z = mix(z, vec3<f32>(0.100, 0.240, 0.620), t3);
+
+    var h = mix(vec3<f32>(0.0110, 0.0160, 0.0360), vec3<f32>(0.085, 0.080, 0.150), t0);
+    h = mix(h, vec3<f32>(0.420, 0.360, 0.420), t1);
+    h = mix(h, vec3<f32>(0.560, 0.580, 0.660), t2);
+    h = mix(h, vec3<f32>(0.480, 0.620, 0.840), t3);
+
+    var p: SkyPalette;
+    p.glow_amount = smoothstep(-0.24, -0.03, sun_y) * (1.0 - smoothstep(0.03, 0.30, sun_y));
+    p.glow = mix(vec3<f32>(0.85, 0.22, 0.08), vec3<f32>(1.10, 0.55, 0.22), smoothstep(-0.14, 0.10, sun_y));
+
+    // Overcast: desaturated, darker zenith, flat grey horizon.
+    let zl = dot(z, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let hl = dot(h, vec3<f32>(0.2126, 0.7152, 0.0722));
+    z = mix(z, vec3<f32>(zl) * vec3<f32>(0.80, 0.86, 0.95), rain * 0.85);
+    h = mix(h, vec3<f32>(hl) * vec3<f32>(0.78, 0.82, 0.88), rain * 0.80);
+    p.zenith = z;
+    p.horizon = h;
+    p.glow_amount *= 1.0 - 0.85 * rain;
+    return p;
+}
+
+/// Sky along `dir` without the sun's own glow. At `dir.y == 0` this is the
+/// fog colour the terrain fades into.
+fn sky_base(dir: vec3<f32>, sun_dir: vec3<f32>, rain: f32) -> vec3<f32> {
+    let p = sky_palette(sun_dir.y, rain);
+    let y = clamp(dir.y, 0.0, 1.0);
+    let u = 1.0 - y;
+    // Broad gradient plus a brighter band hugging the horizon.
+    let w = max(u * u * u * u, exp2(-y * 16.0));
+    var col = mix(p.zenith, p.horizon, w);
+
+    // Sunrise / sunset fan: strongest on the horizon under the sun, it wraps
+    // a little around the sky and fades with height.
+    let flat_v = normalize(vec3<f32>(dir.x, 0.0, dir.z) + vec3<f32>(1e-4, 0.0, 0.0));
+    let flat_s = normalize(vec3<f32>(sun_dir.x, 0.0, sun_dir.z) + vec3<f32>(1e-4, 0.0, 0.0));
+    let facing = dot(flat_v, flat_s) * 0.5 + 0.5;
+    let f2 = facing * facing;
+    let fan = (f2 * f2 * 0.85 + facing * 0.15) * exp2(-y * 6.0);
+    col = mix(col, p.glow, clamp(fan * p.glow_amount, 0.0, 0.92));
+    // Faint pink band opposite the sun (Belt of Venus).
+    let anti = (1.0 - facing) * (1.0 - facing);
+    col += vec3<f32>(0.10, 0.05, 0.08) * anti * exp2(-y * 9.0) * p.glow_amount;
+    return col;
+}
+
+/// Colour of direct sunlight after its path through the air: white at noon,
+/// orange-red near the horizon.
+fn sun_light_color(sun_y: f32) -> vec3<f32> {
+    let air_mass = clamp(1.0 / max(sun_y + 0.12, 0.12), 1.0, 8.5);
+    return exp(-vec3<f32>(0.025, 0.070, 0.170) * air_mass);
+}
+// ── End of shared sky palette ───────────────────────────────────────────── //
+
 /// Sky seen along `dir` (also what reflections and bounce rays that leave
 /// the world see).
 fn sky_color(dir: vec3<f32>) -> vec3<f32> {
     let sun_dir = uniforms.sun_dir;
     let day = smoothstep(-0.10, 0.20, sun_dir.y);
-    let horizon = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
-    let day_sky = mix(vec3<f32>(0.52, 0.78, 0.96), vec3<f32>(0.08, 0.30, 0.70), horizon);
-    let night_sky = mix(vec3<f32>(0.006, 0.010, 0.024), vec3<f32>(0.001, 0.003, 0.012), horizon);
-    var sky = mix(night_sky, day_sky, day);
+    var sky = sky_base(dir, sun_dir, uniforms.rain_factor);
     let glow = max(dot(dir, sun_dir), 0.0);
     let glow2 = glow * glow;
     let glow4 = glow2 * glow2;
@@ -963,22 +1040,12 @@ fn luminance(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
-// ── Aerial perspective ────────────────────────────────────────────────────── //
-// Distant terrain fades towards the horizon sky colour. A gentle exponential
-// term gives depth at mid range; a steeper ramp near `fog_far` hides the edge
-// of the loaded world, so chunks no longer pop in against a blank sky.
+
+// Fog colour: the sky right at the horizon in the view's azimuth
+// (`sky_base` with the elevation flattened), so fogged terrain and the sky
+// meet without a seam.
 fn horizon_color(view_dir: vec3<f32>, sun_dir: vec3<f32>) -> vec3<f32> {
-    let day   = smoothstep(-0.02, 0.22, sun_dir.y);
-    let dusk  = 1.0 - smoothstep(0.02, 0.34, abs(sun_dir.y));
-    let night = clamp(-sun_dir.y * 4.0 - 0.05, 0.0, 1.0);
-    var color = vec3<f32>(0.70, 0.84, 0.98) * day
-        + vec3<f32>(0.010, 0.014, 0.034) * night
-        + vec3<f32>(0.96, 0.52, 0.30) * dusk * 0.55;
-    // Forward scattering: haze glows warmer when looking towards the sun.
-    let towards_sun = max(dot(normalize(vec3<f32>(view_dir.x, 0.0, view_dir.z)),
-                              normalize(vec3<f32>(sun_dir.x, 0.0, sun_dir.z) + vec3<f32>(1e-4))), 0.0);
-    color += vec3<f32>(1.0, 0.72, 0.42) * pow(towards_sun, 6.0) * (0.10 * day + 0.35 * dusk);
-    return color;
+    return sky_base(vec3<f32>(view_dir.x, 0.0, view_dir.z), sun_dir, uniforms.rain_factor);
 }
 
 /// Haze colour and amount for a point, evaluated per vertex.
@@ -1149,6 +1216,16 @@ struct QuadCorner {
     width: f32,
     height: f32,
     world_position: vec3<f32>,
+    /// Fine detail-model quad (bit 31, see `PackedQuad::fine` in quad.rs):
+    /// 1/16-block origin offset and size, texture origin in the AO bits,
+    /// no AO and no vertex colour.
+    fine: bool,
+    /// Resource-pack model quad (face 6, see `PackedQuad::model`): corners
+    /// and UVs from the baked table; no AO and no vertex colour.
+    model: bool,
+    model_uv: vec2<f32>,
+    /// Model quad of leaves (foliage tint rather than grass tint).
+    foliage: bool,
 };
 
 /// Position of one pulled quad corner; shared by `vs_main` and `vs_depth`
@@ -1156,15 +1233,43 @@ struct QuadCorner {
 fn quad_corner(vertex_id: u32, subchunk_id: u32) -> QuadCorner {
     var c: QuadCorner;
     c.quad = quads[vertex_id / 4u];
-    let diagonal = (c.quad.origin_and_face >> 30u) & 0x1u;
+    let bits = c.quad.origin_and_face;
+    c.fine = (bits >> 31u) != 0u;
+    let diagonal = select((bits >> 30u) & 0x1u, 0u, c.fine);
     c.corner = (vertex_id + diagonal) % 4u;
-    c.n_idx = (c.quad.origin_and_face >> 18u) & 0x7u;
+    c.n_idx = (bits >> 18u) & 0x7u;
+    c.model = c.n_idx == MODEL_QUAD_FACE;
+    c.model_uv = vec2<f32>(0.0);
+    c.foliage = false;
+    if c.model {
+        let size_bits = c.quad.size_material_ao;
+        let id = (size_bits & 0xfffu) | (((size_bits >> 20u) & 0xffu) << 12u);
+        let base = MODEL_QUADS_OFFSET + id * MODEL_QUAD_WORDS;
+        let k = base + c.corner * 5u;
+        let cell = vec3<f32>(f32(bits & 0x3fu), f32((bits >> 6u) & 0x3fu), f32((bits >> 12u) & 0x3fu)) * 0.5;
+        let p = vec3<f32>(bitcast<f32>(shadow_bits[k]), bitcast<f32>(shadow_bits[k + 1u]), bitcast<f32>(shadow_bits[k + 2u]));
+        c.model_uv = vec2<f32>(bitcast<f32>(shadow_bits[k + 3u]), bitcast<f32>(shadow_bits[k + 4u]));
+        let quad_meta = shadow_bits[base + 20u];
+        c.n_idx = quad_meta & 0x7u;
+        c.foliage = ((quad_meta >> 3u) & 1u) != 0u;
+        c.t_idx = (size_bits >> 12u) & 0xffu;
+        c.width = 1.0;
+        c.height = 1.0;
+        c.world_position = subchunks[subchunk_id].aabb_min.xyz + cell + p;
+        return c;
+    }
     c.t_idx = (c.quad.size_material_ao >> 12u) & 0xffu;
-    c.width = f32(c.quad.size_material_ao & 0x3fu) * 0.5;
-    c.height = f32((c.quad.size_material_ao >> 6u) & 0x3fu) * 0.5;
+    let size_unit = select(0.5, 0.0625, c.fine);
+    c.width = f32(c.quad.size_material_ao & 0x3fu) * size_unit;
+    c.height = f32((c.quad.size_material_ao >> 6u) & 0x3fu) * size_unit;
+    let fine_offset = select(
+        vec3<f32>(0.0),
+        vec3<f32>(f32((bits >> 21u) & 0x7u), f32((bits >> 24u) & 0x7u), f32((bits >> 27u) & 0x7u)) * 0.0625,
+        c.fine,
+    );
     let local_origin = vec3<f32>(
-        f32(c.quad.origin_and_face & 0x3fu), f32((c.quad.origin_and_face >> 6u) & 0x3fu), f32((c.quad.origin_and_face >> 12u) & 0x3fu),
-    ) * 0.5;
+        f32(bits & 0x3fu), f32((bits >> 6u) & 0x3fu), f32((bits >> 12u) & 0x3fu),
+    ) * 0.5 + fine_offset;
     let edge_u = array<vec3<f32>, 6>(vec3(0.,0.,1.), vec3(0.,0.,-1.), vec3(0.,0.,-1.), vec3(0.,0.,1.), vec3(-1.,0.,0.), vec3(1.,0.,0.))[c.n_idx];
     let edge_v = array<vec3<f32>, 6>(vec3(0.,1.,0.), vec3(0.,1.,0.), vec3(1.,0.,0.), vec3(1.,0.,0.), vec3(0.,1.,0.), vec3(0.,1.,0.))[c.n_idx];
     let position_corners = array<vec2<f32>, 4>(vec2(0.,0.), vec2(1.,0.), vec2(1.,1.), vec2(0.,1.));
@@ -1174,8 +1279,17 @@ fn quad_corner(vertex_id: u32, subchunk_id: u32) -> QuadCorner {
 }
 
 fn corner_uv(c: QuadCorner) -> vec2<f32> {
+    if c.model {
+        return c.model_uv;
+    }
     let texture_corners = array<vec2<f32>, 4>(vec2(0.,1.), vec2(1.,1.), vec2(1.,0.), vec2(0.,0.));
-    return texture_corners[c.corner] * vec2(c.width, c.height);
+    // Fine quads start at their own texture pixel (top-left corner).
+    let origin = select(
+        vec2<f32>(0.0),
+        vec2<f32>(f32((c.quad.size_material_ao >> 20u) & 0xfu), f32((c.quad.size_material_ao >> 24u) & 0xfu)) * 0.0625,
+        c.fine,
+    );
+    return origin + texture_corners[c.corner] * vec2(c.width, c.height);
 }
 
 fn pulled_vertex(vertex_id: u32, draw_instance_id: u32) -> VertexOutput {
@@ -1189,8 +1303,9 @@ fn pulled_vertex(vertex_id: u32, draw_instance_id: u32) -> VertexOutput {
     // pattern (0,1,2)(0,2,3). Rotating the corners by one turns that into
     // the other diagonal (1,2,3)(1,3,0), so AO-driven diagonal flips need no
     // second index pattern.
-    let ao_raw = (quad.size_material_ao >> (20u + corner * 2u)) & 0x3u;
-    let color_bits = (quad.origin_and_face >> 21u) & 0x1ffu;
+    let plain = c.fine || c.model;
+    let ao_raw = select((quad.size_material_ao >> (20u + corner * 2u)) & 0x3u, 3u, plain);
+    let color_bits = select((quad.origin_and_face >> 21u) & 0x1ffu, 0x1ffu, plain);
     let color = vec3<f32>(
         f32(color_bits & 0x7u),
         f32((color_bits >> 3u) & 0x7u),
@@ -1203,7 +1318,8 @@ fn pulled_vertex(vertex_id: u32, draw_instance_id: u32) -> VertexOutput {
     out.uv = corner_uv(c);
     out.tex_index = t_idx;
     out.tint = quad.size_material_ao >> 28u;
-    out.tint_color = climate_tint_color(t_idx, out.tint);
+    // Model quads tint like leaves (layer 8) or grass (layer 0).
+    out.tint_color = climate_tint_color(select(t_idx, select(0u, 8u, c.foliage), c.model), out.tint);
     let normal = NORMALS[n_idx % 6u];
     let ambient_occlusion = mix(0.52, 1.0, f32(ao_raw) / 3.0);
     let sky_level = f32((quad.light >> (corner * 4u)) & 0xfu) / 15.0;
@@ -1257,7 +1373,10 @@ fn vs_depth(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) subc
 /// Deterministically rotate grass and dirt tiles by a quarter turn per block.
 /// The same world-space hash is used by depth, albedo, and PBR sampling.
 fn block_texture_uv(uv: vec2<f32>, world_pos: vec3<f32>, normal_index: u32, tex_index: u32) -> vec2<f32> {
-    let tile_uv = fract(uv);
+    // Repeat across merged quads, but clamp a single tile's edge: a quad
+    // ending exactly at uv = 1 (detail-model planes) would otherwise wrap
+    // its last pixels onto the opposite texture edge.
+    let tile_uv = select(fract(uv), min(uv, vec2<f32>(0.99999)), uv < vec2<f32>(1.0001));
     if tex_index > 2u {
         return tile_uv;
     }
@@ -1316,7 +1435,9 @@ fn apply_climate_tint(color: vec3<f32>, in: VertexOutput) -> vec3<f32> {
         // Only the green fringe of the grass side; the dirt stays untouched.
         return color;
     }
-    if in.tex_index != 0u && in.tex_index != 1u && in.tex_index != 8u {
+    // Grass, grass side, leaves, and resource-pack model layers (56 and up,
+    // `BASE_TEXTURE_LAYERS`), whose tint the mesher set from `tintindex`.
+    if in.tex_index != 0u && in.tex_index != 1u && in.tex_index != 8u && in.tex_index < 56u {
         return color;
     }
     // An average texel maps exactly onto the target colour; brighter and
@@ -1447,6 +1568,13 @@ fn underwater_backdrop(frag_xy: vec2<f32>, world_pos: vec3<f32>) -> vec3<f32> {
 /// Bit mask of the atlas layers shown by light-emitting blocks, in the
 /// shadow-grid bits buffer (`emissive_layer_mask` in shadow_grid.rs).
 const EMISSIVE_LAYERS_OFFSET: u32 = 2560004u;
+/// Baked resource-pack model quads in `shadow_bits` (`MODEL_QUADS_OFFSET`
+/// in shadow_grid.rs): four corners of (x, y, z, u, v), then the axis normal
+/// (bits 0-2) and the foliage-tint flag (bit 3).
+const MODEL_QUADS_OFFSET: u32 = 2560012u;
+const MODEL_QUAD_WORDS: u32 = 24u;
+/// Face value marking a model quad (`MODEL_QUAD_FACE` in quad.rs).
+const MODEL_QUAD_FACE: u32 = 6u;
 
 fn layer_emits(layer: u32) -> bool {
     if layer >= 256u {
@@ -1558,11 +1686,14 @@ fn shade(in: VertexOutput, texel: vec3<f32>, traced: f32, pbr: vec4<f32>, emissi
     }
     // Environment reflection: a traced ray where the surface is shiny
     // enough (or seen at a grazing angle) to show one, the sky otherwise.
-    let fresnel_env = fresnel_rough(f0, n_dot_v, roughness);
+    // Every block reflects: roughness is capped for the environment term so
+    // matte materials keep a faint, blurred reflection (see
+    // `REFLECTION_MAX_ROUGHNESS`).
+    let env_roughness = min(roughness, REFLECTION_MAX_ROUGHNESS);
+    let fresnel_env = fresnel_rough(f0, n_dot_v, env_roughness);
     // A rough lobe averages sky, ground and nearby blocks, so it reflects far
-    // less than the sharp sky colour; fall off quadratically so matte
-    // materials (leaves, dirt, stone) get no plastic sheen.
-    let gloss = (1.0 - roughness) * (1.0 - roughness);
+    // less than the sharp sky colour; fall off quadratically.
+    let gloss = (1.0 - env_roughness) * (1.0 - env_roughness);
     let strength = max(fresnel_env.r, max(fresnel_env.g, fresnel_env.b)) * gloss;
     if strength > 0.012 {
         var refl_dir = reflect(-view_dir, normal);

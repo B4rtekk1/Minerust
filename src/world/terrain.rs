@@ -1293,6 +1293,144 @@ impl World {
                 }
             };
 
+        // Detail models (torches, ladders, crystals, plants): every box face
+        // as a fine 1/16-block quad, lit by the model's own cell. Flat boxes
+        // are double-sided planes; box faces on the cell boundary are culled
+        // against neighbours like any other face.
+        let emit_model_block =
+            |quads: &mut Vec<PackedQuad>, block: BlockType, wx: i32, wy: i32, wz: i32| {
+                const NORMALS: [[i32; 3]; 6] =
+                    [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
+                // Edge directions of each face, as in `quad_corner` (terrain.wgsl).
+                const U_AXIS: [(usize, bool); 6] =
+                    [(2, true), (2, false), (2, false), (2, true), (0, false), (0, true)];
+                const V_AXIS: [usize; 6] = [1, 1, 0, 0, 1, 1];
+                let light = light_at(wx, wy, wz).unwrap_or(skylight::MAX_SKY_LIGHT);
+                let block_light = block_light_at(wx, wy, wz).unwrap_or([0; 3]);
+                let lx = (wx - base_x) as usize;
+                let lz = (wz - base_z) as usize;
+                let cell16 = [
+                    ((wx - subchunk_origin[0]) * 16) as u32,
+                    ((wy - subchunk_origin[1]) * 16) as u32,
+                    ((wz - subchunk_origin[2]) * 16) as u32,
+                ];
+                let px = |v: f32| (v * 16.0).round() as i32;
+                for model_box in block.model_boxes() {
+                    let (min, max) = (&model_box.min, &model_box.max);
+                    let flat = model_box.flat_axis();
+                    for (face, normal) in NORMALS.iter().enumerate() {
+                        let axis = face / 2;
+                        if flat.is_some_and(|flat| flat != axis) {
+                            continue;
+                        }
+                        if flat.is_none() && face_is_boundary(min, max, face) {
+                            let neighbor =
+                                get_block_world(wx + normal[0], wy + normal[1], wz + normal[2]);
+                            if !block.should_render_face_against(neighbor) {
+                                continue;
+                            }
+                        }
+                        let (u_axis, u_positive) = U_AXIS[face];
+                        let v_axis = V_AXIS[face];
+                        let width = px(max[u_axis]) - px(min[u_axis]);
+                        let height = px(max[v_axis]) - px(min[v_axis]);
+                        if width <= 0 || height <= 0 {
+                            continue;
+                        }
+                        // Corner where the quad's u and v start (see emit_box_face).
+                        let mut origin = [min[0], min[1], min[2]];
+                        if face % 2 == 1 {
+                            origin[axis] = max[axis];
+                        }
+                        if !u_positive {
+                            origin[u_axis] = max[u_axis];
+                        }
+                        let uv = model_box.uv[face].unwrap_or_else(|| {
+                            let u = if u_positive {
+                                px(min[u_axis])
+                            } else {
+                                16 - px(max[u_axis])
+                            };
+                            let v = 16 - px(max[v_axis]);
+                            [u.clamp(0, 15) as u8, v.clamp(0, 15) as u8]
+                        });
+                        let material = block.tex_for_face(face as i32) as u8;
+                        let tint = if crate::core::biome::tint_applies(material) {
+                            snapshot.tint_cache[lx * CHUNK_SIZE as usize + lz]
+                        } else {
+                            0
+                        };
+                        quads.push(PackedQuad::fine(
+                            [
+                                cell16[0] + px(origin[0]) as u32,
+                                cell16[1] + px(origin[1]) as u32,
+                                cell16[2] + px(origin[2]) as u32,
+                            ],
+                            face as u8,
+                            width as u32,
+                            height as u32,
+                            material,
+                            uv,
+                            [light; 4],
+                            [block_light; 4],
+                            tint,
+                        ));
+                    }
+                }
+            };
+
+        // Resource-pack models: every baked face of the variant picked for
+        // this position, lit by the block's own cell. For a cube block (3D
+        // leaves) these are only the extra elements around the cube, and
+        // only where the block borders open space; faces with a `cullface`
+        // are hidden like ordinary faces.
+        let model_table = crate::core::block::block_registry().model_quads();
+        let emit_pack_block =
+            |quads: &mut Vec<PackedQuad>, block: BlockType, wx: i32, wy: i32, wz: i32| {
+                const NORMALS: [[i32; 3]; 6] =
+                    [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]];
+                let Some(variant) = block.pack_variant_at(wx, wy, wz) else {
+                    return;
+                };
+                if !block.is_partial() {
+                    let exposed = NORMALS.iter().any(|n| {
+                        let neighbor = get_block_world(wx + n[0], wy + n[1], wz + n[2]);
+                        neighbor == BlockType::Air
+                            || (neighbor.is_transparent() && !neighbor.is_leaves())
+                    });
+                    if !exposed {
+                        return;
+                    }
+                }
+                let light = light_at(wx, wy, wz).unwrap_or(skylight::MAX_SKY_LIGHT);
+                let block_light = block_light_at(wx, wy, wz).unwrap_or([0; 3]);
+                let tint_index = snapshot.tint_cache
+                    [(wx - base_x) as usize * CHUNK_SIZE as usize + (wz - base_z) as usize];
+                let cell = [
+                    (wx - subchunk_origin[0]) as u32,
+                    (wy - subchunk_origin[1]) as u32,
+                    (wz - subchunk_origin[2]) as u32,
+                ];
+                for index in variant.start..variant.start + variant.count {
+                    let quad = &model_table[index as usize];
+                    if let Some(face) = quad.cullface {
+                        let n = NORMALS[face as usize];
+                        let neighbor = get_block_world(wx + n[0], wy + n[1], wz + n[2]);
+                        if !block.should_render_face_against(neighbor) {
+                            continue;
+                        }
+                    }
+                    quads.push(PackedQuad::model(
+                        cell,
+                        index,
+                        quad.material,
+                        [light; 4],
+                        [block_light; 4],
+                        if quad.tint { tint_index } else { 0 },
+                    ));
+                }
+            };
+
         // ── Pass 1: partial-shape custom geometry ────────────────────────── //
         let empty_face = FaceAttrs::default();
         let mut mask = [empty_face; (CHUNK_SIZE as usize) * (SUBCHUNK_HEIGHT as usize)];
@@ -1308,7 +1446,11 @@ impl World {
                     let world_x = base_x + lx;
                     let world_z = base_z + lz;
                     let block = get_block_world(world_x, y, world_z);
-                    if block.is_partial() {
+                    if !block.pack_variants().is_empty() {
+                        emit_pack_block(&mut terrain_quads, block, world_x, y, world_z);
+                    } else if block.is_model() {
+                        emit_model_block(&mut terrain_quads, block, world_x, y, world_z);
+                    } else if block.is_partial() {
                         emit_partial_block(&mut terrain_quads, block, world_x, y, world_z);
                     }
                 }
@@ -1921,7 +2063,8 @@ fn build_lod_terrain_quads(
                 for dz in 0..SCALE {
                     let local = [x * SCALE + dx, y * SCALE + dy, z * SCALE + dz];
                     let block = block_at(local[0], local[1], local[2]);
-                    if block == BlockType::Air || block.is_translucent() {
+                    // Detail models are too small to show in the LOD ring.
+                    if block == BlockType::Air || block.is_translucent() || block.is_model() {
                         continue;
                     }
                     let index = block.index();
@@ -2460,7 +2603,9 @@ impl MeshSourceRegion {
                         {
                             has_blocks = true;
                         }
-                        has_partial_blocks |= block.is_partial();
+                        // Pass 1 also draws resource-pack model quads.
+                        has_partial_blocks |=
+                            block.is_partial() || !block.pack_variants().is_empty();
                         snapshot.block_cache[cache_row + (z + MESH_CACHE_PAD as i32) as usize] = block;
                     }
                 }

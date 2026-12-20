@@ -66,7 +66,7 @@ mod shader_utils;
 pub use constants::*;
 pub use constants::{get_chunk_worker_count, get_mesh_worker_count};
 pub use core::{
-    Axis, Biome, BlockBox, BlockShape, BlockType, Chunk, Facing, FoodItem, Half, ItemDefinition,
+    Attach, Axis, Biome, BlockBox, BlockShape, BlockType, Chunk, Facing, FoodItem, Half, ItemDefinition,
     ItemId, ItemKind, ItemRegistry, ItemStack, ItemState, LootEntry, LootTable, SubChunk,
     SubChunkStorage, ToolItem, ToolType, Uniforms, Vertex, item_registry,
 };

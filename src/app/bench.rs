@@ -32,7 +32,10 @@
 //! `MINERUST_BENCH_VIEW=horizon` instead hovers high above the spawn and
 //! slowly turns a full circle looking at the horizon (open-landscape
 //! rendering cost, no streaming once loaded). `MINERUST_BENCH_SHADOWS=off`
-//! disables sun shadows for the run (not saved). GPU pass times are
+//! disables sun shadows for the run (not saved).
+//! `MINERUST_BENCH_RENDER_DISTANCE=<chunks>` switches the render distance
+//! 5 s in, like the settings slider (not saved); the report then lists how
+//! many chunks were loaded, visible and meshed. GPU pass times are
 //! reported when the adapter supports timestamp queries.
 
 use std::time::Instant;
@@ -83,6 +86,9 @@ pub struct Bench {
     /// Time of day held during the run (`MINERUST_SUN_ANGLE`).
     sun_angle: Option<f32>,
     shadows: Option<bool>,
+    /// Render distance switched to after 5 s, as the settings slider does
+    /// (`MINERUST_BENCH_RENDER_DISTANCE`, not saved).
+    render_distance: Option<i32>,
     start: Option<(Instant, glam::Vec3)>,
     samples: Vec<Sample>,
     /// Camera position set for this frame, restored after the physics step
@@ -184,6 +190,7 @@ impl Bench {
             fixed_pose,
             sun_angle,
             shadows,
+            render_distance: std::env::var("MINERUST_BENCH_RENDER_DISTANCE").ok().and_then(|s| s.parse().ok()),
             start: None,
             samples: Vec::new(),
             pose: None,
@@ -365,6 +372,10 @@ impl State {
         }
         let (start, origin) = *bench.start.get_or_insert((Instant::now(), self.camera.position));
         let t = start.elapsed().as_secs_f32();
+        if t >= 5.0 && let Some(chunks) = bench.render_distance.take() {
+            self.set_render_distance(chunks, false);
+            return;
+        }
         if let Some(angle) = bench.sun_angle {
             self.sun_angle = angle;
         }
@@ -557,6 +568,32 @@ impl State {
                     }
                 }
             }
+            // `MINERUST_BENCH_ROOM_DETAILS=1`: detail-model test props
+            // (torches on the table and walls, a ladder, crystals, a bush).
+            if std::env::var("MINERUST_BENCH_ROOM_DETAILS").is_ok() {
+                let props = [
+                    ((-3, 2, -1), BlockType::Torch),
+                    ((-2, 2, 0), BlockType::Torch),
+                    ((-4, 3, 2), BlockType::WallTorchEast),
+                    ((-4, 3, -3), BlockType::WallTorchEast),
+                    ((0, 3, -4), BlockType::WallTorchSouth),
+                    ((4, 1, -1), BlockType::LadderWest),
+                    ((4, 2, -1), BlockType::LadderWest),
+                    ((4, 3, -1), BlockType::LadderWest),
+                    ((4, 4, -1), BlockType::LadderWest),
+                    ((4, 5, -1), BlockType::LadderWest),
+                    ((0, 1, -3), BlockType::CrystalCluster),
+                    ((1, 1, -3), BlockType::CrystalCluster),
+                    ((2, 1, -2), BlockType::CrystalCluster),
+                    ((-1, 1, 3), BlockType::DeadBush),
+                ];
+                for ((dx, dy, dz), block) in props {
+                    let (x, y, z) = (ox + dx, floor + dy, oz + dz);
+                    let old = world.get_block(x, y, z);
+                    world.set_block(x, y, z, block);
+                    changes.push((x, y, z, old, block));
+                }
+            }
             floor
         };
         let positions: Vec<_> = changes.iter().map(|&(x, y, z, ..)| (x, y, z)).collect();
@@ -597,6 +634,21 @@ impl State {
             return false;
         }
         let report = bench.report();
+        let (loaded, span) = {
+            let world = self.world.read();
+            let (cx, cz) = (
+                (self.camera.position.x / minerust::CHUNK_SIZE as f32).floor() as i32,
+                (self.camera.position.z / minerust::CHUNK_SIZE as f32).floor() as i32,
+            );
+            let span = world.chunks.keys().map(|&(x, z)| (x - cx).abs().max((z - cz).abs())).max();
+            (world.chunks.len(), span.unwrap_or(0))
+        };
+        println!(
+            "World: render distance {}, {loaded} chunks loaded (out to {span}), {} columns visible, {} meshed",
+            minerust::render_distance(),
+            self.visible_chunk_columns.len(),
+            self.chunks_rendered,
+        );
         println!("{report}");
         log(LogLevel::Info, &report);
         true

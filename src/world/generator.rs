@@ -1818,6 +1818,45 @@ impl ChunkGenerator {
                 }
             }
         }
+
+        // Grass plants on open grass blocks, after trees and boulders.
+        for lx in 0..CHUNK_SIZE {
+            for lz in 0..CHUNK_SIZE {
+                let col = &columns[(lx * CHUNK_SIZE + lz) as usize];
+                let (x, z, y) = (base_x + lx, base_z + lz, col.surface + 1);
+                let density = match col.biome {
+                    Biome::Meadow => 0.42,
+                    Biome::Plains => 0.30,
+                    Biome::Jungle => 0.30,
+                    Biome::Savanna => 0.24,
+                    Biome::CherryGrove => 0.24,
+                    Biome::BirchForest => 0.20,
+                    Biome::Forest => 0.18,
+                    Biome::Swamp => 0.14,
+                    Biome::OldGrowthTaiga => 0.10,
+                    Biome::Taiga => 0.07,
+                    Biome::Mountains => 0.05,
+                    _ => 0.0,
+                };
+                if density == 0.0
+                    || !(2..WORLD_HEIGHT - 2).contains(&y)
+                    || footprints.iter().any(|r| r.contains(x, z))
+                    || writer.chunk.get_block(lx, y - 1, lz) != BlockType::Grass
+                {
+                    continue;
+                }
+                let roll = unit(self.hash2(x, z, 31));
+                if roll >= density {
+                    continue;
+                }
+                if roll < density * 0.12 && writer.chunk.get_block(lx, y + 1, lz) == BlockType::Air {
+                    writer.put(x, y, z, BlockType::TallGrass, Place::Soft);
+                    writer.put(x, y + 1, z, BlockType::TallGrassTop, Place::Soft);
+                } else {
+                    writer.put(x, y, z, BlockType::ShortGrass, Place::Soft);
+                }
+            }
+        }
     }
 
     fn choose_feature(&self, x: i32, z: i32, col: &Column) -> Option<Feature> {

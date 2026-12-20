@@ -424,7 +424,8 @@ impl State {
                 menu_blur: 1.0,
                 fog_far: if game_options.fog { (minerust::render_distance() * minerust::CHUNK_SIZE) as f32 } else { 0.0 },
                 reflection_distance: (minerust::render_distance() * minerust::CHUNK_SIZE) as f32 * 0.5,
-                _reflection_padding: [0.0; 3],
+                render_radius: minerust::render_distance() as f32,
+                _reflection_padding: [0.0; 2],
             }]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -510,10 +511,11 @@ impl State {
                         count: None,
                     },
                     // 3 – Voxel sun-shadow occupancy bits (fragment)
-                    // 4 – Shadow grid header and slot table (fragment)
+                    // 4 – Shadow grid header and slot table (fragment; the
+                    //     vertex stage reads baked model quads from it)
                     wgpu::BindGroupLayoutEntry {
                         binding: 3,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Storage { read_only: true },
                             has_dynamic_offset: false,
@@ -1144,8 +1146,9 @@ impl State {
         });
 
         // --- Sun / Moon billboard ---
-        // Rendered as a quad in world space; alpha-blended and depth-tested
-        // (but no depth write) so the disc clips correctly behind terrain.
+        // Two instanced quads in world space (sun, moon); premultiplied alpha
+        // (opaque disc, additive corona) and depth-tested without depth write
+        // so the disc clips correctly behind terrain.
         let sun_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Sun Pipeline"),
             layout: Some(&pipeline_layout),
@@ -1162,7 +1165,7 @@ impl State {
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: hdr_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),

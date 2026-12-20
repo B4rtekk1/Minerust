@@ -144,6 +144,20 @@ impl Camera {
         feet_block.is_water() || body_block.is_water()
     }
 
+    /// `true` when the player's feet or body are in a climbable block (a
+    /// ladder).
+    fn check_on_ladder(&self, world: &World) -> bool {
+        [0.0, 0.9].iter().any(|dy| {
+            world
+                .get_block(
+                    self.position.x.floor() as i32,
+                    (self.position.y + dy).floor() as i32,
+                    self.position.z.floor() as i32,
+                )
+                .is_climbable()
+        })
+    }
+
     /// Returns `true` if the block at the eye position is [`BlockType::Water`].
     ///
     /// Used by the renderer to apply underwater post-processing effects.
@@ -247,6 +261,19 @@ impl Camera {
                 self.velocity.y *= vertical_drag;
             }
             self.velocity.y = self.velocity.y.clamp(-max_fall_speed * 2.0, jump_velocity);
+        } else if self.check_on_ladder(world) {
+            // Ladders: walking into them or holding jump climbs, sneaking
+            // holds on, otherwise the player slides down slowly.
+            const CLIMB_SPEED: f32 = 2.4;
+            const SLIDE_SPEED: f32 = 1.6;
+            self.jump_buffer_timer = 0.0;
+            if input.forward || input.jump_held {
+                self.velocity.y = CLIMB_SPEED;
+            } else if self.is_crouching {
+                self.velocity.y = 0.0;
+            } else {
+                self.velocity.y = (self.velocity.y - gravity * dt).max(-SLIDE_SPEED);
+            }
         } else {
             if self.jump_buffer_timer > 0.0 && self.on_ground {
                 self.velocity.y = jump_velocity;
@@ -514,7 +541,8 @@ pub fn raycast_blocks(world: &World, origin: Vec3, dir: Vec3, max_dist: f32) -> 
 
     loop {
         let block = world.get_block(cell[0], cell[1], cell[2]);
-        if block.is_solid() {
+        // Detail models (torches, ladders) are aimed at by their bounding box.
+        if block.is_targetable() {
             let base = [cell[0] as f32, cell[1] as f32, cell[2] as f32];
             // Nearest box entry in this cell: (t, entry axis or None if the
             // eye is inside the box).

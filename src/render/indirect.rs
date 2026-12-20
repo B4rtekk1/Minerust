@@ -59,8 +59,8 @@ impl IndirectBufferBudget {
         if self.label != Self::TERRAIN.label {
             return floor;
         }
-        let radius = crate::render_distance() as f64 + 0.5;
-        let expected = std::f64::consts::PI * radius * radius * TERRAIN_QUADS_PER_COLUMN;
+        let side = 2.0 * crate::render_distance() as f64 + 1.0;
+        let expected = side * side * TERRAIN_QUADS_PER_COLUMN;
         // Doubling grows once live geometry passes `ARENA_PREGROW_FILL`.
         let needed = ((expected / ARENA_PREGROW_FILL) as usize).next_power_of_two();
         let limit = (device.limits().max_storage_buffer_binding_size as u64)
@@ -211,9 +211,35 @@ fn quad_extent(quad: &PackedQuad, margin: i32) -> ([i32; 3], [i32; 3]) {
         [[0, 1, 0], [0, 1, 0], [1, 0, 0], [1, 0, 0], [0, 1, 0], [0, 1, 0]];
     let bits = quad.origin_and_face;
     let origin = [(bits & 63) as i32, ((bits >> 6) & 63) as i32, ((bits >> 12) & 63) as i32];
+    if quad.is_model() {
+        // Exact extent of the baked corners (they may leave the cell).
+        let table = crate::core::block::block_registry().model_quads();
+        let mut lo = [i32::MAX; 3];
+        let mut hi = [i32::MIN; 3];
+        if let Some(model) = table.get(quad.model_quad_index() as usize) {
+            for corner in &model.corners {
+                for axis in 0..3 {
+                    let half = corner[axis] * 2.0;
+                    lo[axis] = lo[axis].min(origin[axis] + half.floor() as i32 - margin);
+                    hi[axis] = hi[axis].max(origin[axis] + half.ceil() as i32 + margin);
+                }
+            }
+        } else {
+            lo = origin.map(|o| o - margin);
+            hi = origin.map(|o| o + 2 + margin);
+        }
+        return (lo, hi);
+    }
     let face = ((bits >> 18) & 7) as usize % 6;
-    let width = (quad.size_material_ao & 63) as i32;
-    let height = ((quad.size_material_ao >> 6) & 63) as i32;
+    let mut width = (quad.size_material_ao & 63) as i32;
+    let mut height = ((quad.size_material_ao >> 6) & 63) as i32;
+    if quad.is_fine() {
+        // Fine quads (detail models): sizes are in 1/16 blocks and the
+        // origin has a sub-half-block offset; round the extent up to whole
+        // half blocks from the coarse origin, which covers both.
+        width = (width + 7 + 7) / 8;
+        height = (height + 7 + 7) / 8;
+    }
     let mut lo = [0; 3];
     let mut hi = [0; 3];
     for axis in 0..3 {
@@ -221,6 +247,11 @@ fn quad_extent(quad: &PackedQuad, margin: i32) -> ([i32; 3], [i32; 3]) {
         let dv = EDGE_V[face][axis] * height;
         lo[axis] = origin[axis] + du.min(0) + dv.min(0) - margin;
         hi[axis] = origin[axis] + du.max(0) + dv.max(0) + margin;
+        if quad.is_fine() {
+            // The 1/16 offset can push the quad up to half a block past
+            // its coarse origin on every axis.
+            hi[axis] += 1;
+        }
     }
     (lo, hi)
 }

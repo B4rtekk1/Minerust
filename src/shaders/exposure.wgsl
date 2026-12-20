@@ -36,6 +36,10 @@ struct ExposureState {
 };
 
 const BINS: u32 = 256u;
+/// Average log2 luminance of a typical daylight frame (exposure ≈ 1.1 with
+/// the 0.34 key); darker scenes adapt only by `DIM_ADAPTATION` of the gap.
+const DIM_REFERENCE_LOG_LUM: f32 = -1.7;
+const DIM_ADAPTATION: f32 = 0.75;
 
 @group(0) @binding(0) var<uniform> params: ExposureParams;
 @group(0) @binding(1) var source: texture_2d<f32>;
@@ -115,8 +119,16 @@ fn average(@builtin(local_invocation_index) local: u32) {
         below += count;
     }
     let average_log_lum = sum / max(weight, 1.0);
+    // Below daylight levels the eye adapts only partly: a torch-lit room or
+    // a cave is opened up, but still reads darker than day instead of being
+    // normalised to the same brightness.
+    let adapted_log_lum = select(
+        average_log_lum,
+        DIM_REFERENCE_LOG_LUM + (average_log_lum - DIM_REFERENCE_LOG_LUM) * DIM_ADAPTATION,
+        average_log_lum < DIM_REFERENCE_LOG_LUM,
+    );
     let target_exposure = clamp(
-        params.key / exp2(average_log_lum),
+        params.key / exp2(adapted_log_lum),
         params.min_exposure,
         params.max_exposure,
     );

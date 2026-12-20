@@ -28,7 +28,7 @@ bytemuck = { version = "1.25.0", features = ["derive"] }
 glam = { version = "0.33.6", features = ["bytemuck", "serde"] }
 jiff = "1.1.1"
 glyphon = "0.12.0"
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "tga"] }
 sysinfo = "0.39.6"
 serde = { version = "1.0", features = ["derive"] }
 postcard = { version = "1.1", default-features = false, features = ["use-std"] }

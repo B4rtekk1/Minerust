@@ -61,6 +61,18 @@ impl Default for GameOptions {
 
 const fn default_fog() -> bool { true }
 
+/// Knob position `[0, 1]` of the render distance slider for `chunks`.
+pub fn render_distance_fraction(chunks: i32) -> f32 {
+    let (lo, hi) = (minerust::MIN_RENDER_DISTANCE, minerust::RENDER_DISTANCE);
+    (chunks - lo) as f32 / (hi - lo).max(1) as f32
+}
+
+/// Render distance (chunks) at slider position `fraction`.
+pub fn render_distance_at(fraction: f32) -> i32 {
+    let (lo, hi) = (minerust::MIN_RENDER_DISTANCE, minerust::RENDER_DISTANCE);
+    lo + (fraction.clamp(0.0, 1.0) * (hi - lo) as f32).round() as i32
+}
+
 impl GameOptions {
     /// Mouse-look radians per pixel of mouse movement.
     pub fn look_radians_per_pixel(&self) -> f32 {
@@ -166,6 +178,15 @@ impl Settings {
 mod tests {
     use super::*;
     use crate::app::graphics::{AntiAliasing, WaterQuality};
+
+    #[test]
+    fn render_distance_slider_round_trips_every_value() {
+        for chunks in minerust::MIN_RENDER_DISTANCE..=minerust::RENDER_DISTANCE {
+            assert_eq!(render_distance_at(render_distance_fraction(chunks)), chunks);
+        }
+        assert_eq!(render_distance_at(-1.0), minerust::MIN_RENDER_DISTANCE);
+        assert_eq!(render_distance_at(2.0), minerust::RENDER_DISTANCE);
+    }
 
     #[test]
     fn settings_round_trip_and_fill_defaults() {

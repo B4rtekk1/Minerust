@@ -33,6 +33,7 @@ struct Uniforms {
     menu_blur:      f32,
     fog_far:        f32,
     reflection_distance: f32,
+    render_radius:  f32,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -439,6 +440,27 @@ fn trace_reflection_far(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> Reflec
 /// Exact near voxels first, then the coarse full-range height field from the
 /// precise handoff distance. Short rays retain the old, fast path.
 fn trace_reflection(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> ReflectionHit {
+    var hit = trace_reflection_grids(origin, dir, max_t);
+    // The grids hold every loaded chunk (generation reaches past the render
+    // distance), but only the square of `render_radius` chunks is drawn: a
+    // hit beyond it would reflect terrain that is not on screen. Rays start
+    // inside the square, so one that left it never comes back: it sees sky.
+    if hit.found && !column_rendered(origin + dir * hit.t - hit.normal * 0.01) {
+        hit.found = false;
+    }
+    return hit;
+}
+
+/// Whether the block column at `pos` is within the drawn (2r+1)² chunk square
+/// (`collect_visible_columns` in render.rs).
+fn column_rendered(pos: vec3<f32>) -> bool {
+    let camera_chunk = vec2<i32>(floor(uniforms.camera_pos.xz / 16.0));
+    let d = vec2<i32>(floor(pos.xz / 16.0)) - camera_chunk;
+    let r = i32(uniforms.render_radius);
+    return max(abs(d.x), abs(d.y)) <= r;
+}
+
+fn trace_reflection_grids(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> ReflectionHit {
     let near = trace_reflection_near(origin, dir, max_t);
     if near.found || near.t >= max_t || dir.y <= 0.0 {
         return near;
@@ -460,7 +482,7 @@ fn trace_reflection(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> Reflection
 // fading out towards the screen edges and wherever the screen shows
 // something else in front of the hit.
 
-const EMISSIVE_LAYER_OFFSET: u32 = 112u;
+const EMISSIVE_LAYER_OFFSET: u32 = 128u;
 const TANGENT_U = array<vec3<f32>, 6>(
     vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 0.0, -1.0), vec3<f32>(0.0, 0.0, -1.0),
     vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(-1.0, 0.0, 0.0), vec3<f32>(1.0, 0.0, 0.0),
@@ -749,11 +771,7 @@ fn pow8(x: f32) -> f32 {
 fn sky_reflection_color(view_dir: vec3<f32>, sun_dir: vec3<f32>, moon_intensity: f32) -> vec3<f32> {
     let day = smoothstep(-0.10, 0.20, sun_dir.y);
     let night = 1.0 - day;
-    let horizon = clamp(view_dir.y * 0.5 + 0.5, 0.0, 1.0);
-
-    let day_sky = mix(vec3<f32>(0.52, 0.78, 0.96), vec3<f32>(0.08, 0.30, 0.70), horizon);
-    let night_sky = mix(vec3<f32>(0.006, 0.010, 0.024), vec3<f32>(0.001, 0.003, 0.012), horizon);
-    var sky = mix(night_sky, day_sky, day);
+    var sky = sky_base(view_dir, sun_dir, uniforms.rain_factor);
 
     let sun_glow = max(dot(view_dir, sun_dir), 0.0);
     sky += vec3<f32>(1.0, 0.58, 0.24) * pow8(sun_glow) * day * 0.20;
@@ -762,19 +780,86 @@ fn sky_reflection_color(view_dir: vec3<f32>, sun_dir: vec3<f32>, moon_intensity:
     return sky;
 }
 
-// Same aerial perspective as `terrain.wgsl`, so distant water and land fade
-// into the horizon together.
+// ── Sky palette ─────────────────────────────────────────────────────────── //
+// SHARED with terrain.wgsl and water.wgsl: keep the three copies identical.
+struct SkyPalette {
+    zenith:      vec3<f32>,
+    horizon:     vec3<f32>,
+    /// Sunrise / sunset fan colour and strength.
+    glow:        vec3<f32>,
+    glow_amount: f32,
+};
+
+/// Sky colours for a sun height (`sun_y`, -1..1) and rain (0..1). Keyframes:
+/// night, blue hour, sunrise, golden hour, full day.
+fn sky_palette(sun_y: f32, rain: f32) -> SkyPalette {
+    let t0 = smoothstep(-0.32, -0.12, sun_y);
+    let t1 = smoothstep(-0.12, 0.00, sun_y);
+    let t2 = smoothstep(0.00, 0.16, sun_y);
+    let t3 = smoothstep(0.16, 0.45, sun_y);
+
+    var z = mix(vec3<f32>(0.0035, 0.0055, 0.0150), vec3<f32>(0.020, 0.030, 0.085), t0);
+    z = mix(z, vec3<f32>(0.060, 0.100, 0.260), t1);
+    z = mix(z, vec3<f32>(0.090, 0.200, 0.520), t2);
+    z = mix(z, vec3<f32>(0.100, 0.240, 0.620), t3);
+
+    var h = mix(vec3<f32>(0.0110, 0.0160, 0.0360), vec3<f32>(0.085, 0.080, 0.150), t0);
+    h = mix(h, vec3<f32>(0.420, 0.360, 0.420), t1);
+    h = mix(h, vec3<f32>(0.560, 0.580, 0.660), t2);
+    h = mix(h, vec3<f32>(0.480, 0.620, 0.840), t3);
+
+    var p: SkyPalette;
+    p.glow_amount = smoothstep(-0.24, -0.03, sun_y) * (1.0 - smoothstep(0.03, 0.30, sun_y));
+    p.glow = mix(vec3<f32>(0.85, 0.22, 0.08), vec3<f32>(1.10, 0.55, 0.22), smoothstep(-0.14, 0.10, sun_y));
+
+    // Overcast: desaturated, darker zenith, flat grey horizon.
+    let zl = dot(z, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let hl = dot(h, vec3<f32>(0.2126, 0.7152, 0.0722));
+    z = mix(z, vec3<f32>(zl) * vec3<f32>(0.80, 0.86, 0.95), rain * 0.85);
+    h = mix(h, vec3<f32>(hl) * vec3<f32>(0.78, 0.82, 0.88), rain * 0.80);
+    p.zenith = z;
+    p.horizon = h;
+    p.glow_amount *= 1.0 - 0.85 * rain;
+    return p;
+}
+
+/// Sky along `dir` without the sun's own glow. At `dir.y == 0` this is the
+/// fog colour the terrain fades into.
+fn sky_base(dir: vec3<f32>, sun_dir: vec3<f32>, rain: f32) -> vec3<f32> {
+    let p = sky_palette(sun_dir.y, rain);
+    let y = clamp(dir.y, 0.0, 1.0);
+    let u = 1.0 - y;
+    // Broad gradient plus a brighter band hugging the horizon.
+    let w = max(u * u * u * u, exp2(-y * 16.0));
+    var col = mix(p.zenith, p.horizon, w);
+
+    // Sunrise / sunset fan: strongest on the horizon under the sun, it wraps
+    // a little around the sky and fades with height.
+    let flat_v = normalize(vec3<f32>(dir.x, 0.0, dir.z) + vec3<f32>(1e-4, 0.0, 0.0));
+    let flat_s = normalize(vec3<f32>(sun_dir.x, 0.0, sun_dir.z) + vec3<f32>(1e-4, 0.0, 0.0));
+    let facing = dot(flat_v, flat_s) * 0.5 + 0.5;
+    let f2 = facing * facing;
+    let fan = (f2 * f2 * 0.85 + facing * 0.15) * exp2(-y * 6.0);
+    col = mix(col, p.glow, clamp(fan * p.glow_amount, 0.0, 0.92));
+    // Faint pink band opposite the sun (Belt of Venus).
+    let anti = (1.0 - facing) * (1.0 - facing);
+    col += vec3<f32>(0.10, 0.05, 0.08) * anti * exp2(-y * 9.0) * p.glow_amount;
+    return col;
+}
+
+/// Colour of direct sunlight after its path through the air: white at noon,
+/// orange-red near the horizon.
+fn sun_light_color(sun_y: f32) -> vec3<f32> {
+    let air_mass = clamp(1.0 / max(sun_y + 0.12, 0.12), 1.0, 8.5);
+    return exp(-vec3<f32>(0.025, 0.070, 0.170) * air_mass);
+}
+// ── End of shared sky palette ───────────────────────────────────────────── //
+
+// Fog colour: the sky right at the horizon in the view's azimuth
+// (`sky_base` with the elevation flattened), so fogged terrain and the sky
+// meet without a seam.
 fn horizon_color(view_dir: vec3<f32>, sun_dir: vec3<f32>) -> vec3<f32> {
-    let day   = smoothstep(-0.02, 0.22, sun_dir.y);
-    let dusk  = 1.0 - smoothstep(0.02, 0.34, abs(sun_dir.y));
-    let night = clamp(-sun_dir.y * 4.0 - 0.05, 0.0, 1.0);
-    var color = vec3<f32>(0.70, 0.84, 0.98) * day
-        + vec3<f32>(0.010, 0.014, 0.034) * night
-        + vec3<f32>(0.96, 0.52, 0.30) * dusk * 0.55;
-    let towards_sun = max(dot(normalize(vec3<f32>(view_dir.x, 0.0, view_dir.z)),
-                              normalize(vec3<f32>(sun_dir.x, 0.0, sun_dir.z) + vec3<f32>(1e-4))), 0.0);
-    color += vec3<f32>(1.0, 0.72, 0.42) * pow(towards_sun, 6.0) * (0.10 * day + 0.35 * dusk);
-    return color;
+    return sky_base(vec3<f32>(view_dir.x, 0.0, view_dir.z), sun_dir, uniforms.rain_factor);
 }
 
 fn aerial_perspective(color: vec3<f32>, world_pos: vec3<f32>, sun_dir: vec3<f32>) -> vec3<f32> {

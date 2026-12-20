@@ -359,6 +359,7 @@ pub struct MenuGeometryKey {
     pub save_available: bool,
     pub active: Option<MenuAction>,
     pub focused: MenuField,
+    pub render_distance: i32,
 }
 
 /// Cached GPU buffers holding the current menu geometry.
@@ -394,6 +395,7 @@ pub struct MenuTextSignature {
     pub shadows: bool,
     pub fog: bool,
     pub full_reflection_distance: bool,
+    pub render_distance: i32,
 }
 
 /// Central application state owned by the main thread.

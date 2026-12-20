@@ -4,6 +4,12 @@ use crate::core::vertex::Vertex;
 
 /// Compact, procedurally expanded terrain face. Coordinates and dimensions are
 /// expressed in half-block units relative to the owning subchunk.
+///
+/// A *fine* quad ([`FINE_QUAD_FLAG`], used by detail models such as torches)
+/// reuses the tint and AO bits: its origin gains a 3-bit 1/16-block offset
+/// per axis (bits 21..30), its width and height are in 1/16 blocks, and the
+/// AO byte holds the texture pixel of its top-left corner (`u | v << 4`).
+/// Fine quads are always white and unoccluded.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub struct PackedQuad {
@@ -18,7 +24,100 @@ pub struct PackedQuad {
     pub light_rgb: u32,
 }
 
+/// Bit of `origin_and_face` marking a fine (1/16-block) quad.
+pub const FINE_QUAD_FLAG: u32 = 1 << 31;
+
+/// Face value of a resource-pack model quad. Its origin is the block's
+/// cell (half-block units, as usual); the 20-bit index of its corners in the
+/// baked model table (`BlockRegistry::model_quads`, uploaded to the GPU by
+/// the shadow grid) is split over the width/height bits (low 12) and the AO
+/// byte (high 8).
+pub const MODEL_QUAD_FACE: u8 = 6;
+
 impl PackedQuad {
+    /// Builds a fine detail-model quad. `origin` is in 1/16 blocks relative
+    /// to the owning subchunk, `width`/`height` in 1/16 blocks (`1..=63`),
+    /// `uv` the texture pixel (`0..16`) at the quad's top-left corner.
+    pub fn fine(
+        origin: [u32; 3],
+        face: u8,
+        width: u32,
+        height: u32,
+        material: u8,
+        uv: [u8; 2],
+        light: [u8; 4],
+        block_light: [[u8; 3]; 4],
+        tint: u8,
+    ) -> Self {
+        let mut quad = Self::terrain(
+            [origin[0] / 8, origin[1] / 8, origin[2] / 8],
+            face,
+            1,
+            1,
+            material,
+            [0; 3],
+            [3; 4],
+            light,
+            block_light,
+            tint,
+        );
+        let fine = (origin[0] % 8) | ((origin[1] % 8) << 3) | ((origin[2] % 8) << 6);
+        quad.origin_and_face = (quad.origin_and_face & 0x1f_ffff) | (fine << 21) | FINE_QUAD_FLAG;
+        let uv = u32::from(uv[0].min(15)) | (u32::from(uv[1].min(15)) << 4);
+        quad.size_material_ao = width.clamp(1, 63)
+            | (height.clamp(1, 63) << 6)
+            | (quad.size_material_ao & 0x000f_f000)
+            | (uv << 20)
+            | (quad.size_material_ao & 0xf000_0000);
+        quad
+    }
+
+    /// Builds a resource-pack model quad: corners `model_quad` of the baked
+    /// table, placed in the block cell `cell` (whole blocks relative to the
+    /// owning subchunk).
+    pub fn model(
+        cell: [u32; 3],
+        model_quad: u32,
+        material: u8,
+        light: [u8; 4],
+        block_light: [[u8; 3]; 4],
+        tint: u8,
+    ) -> Self {
+        let mut quad = Self::terrain(
+            [cell[0] * 2, cell[1] * 2, cell[2] * 2],
+            MODEL_QUAD_FACE,
+            1,
+            1,
+            material,
+            [7; 3],
+            [3; 4],
+            light,
+            block_light,
+            tint,
+        );
+        quad.origin_and_face &= 0x1f_ffff; // no colour, no diagonal flip
+        quad.size_material_ao = (model_quad & 0xfff)
+            | (quad.size_material_ao & 0x000f_f000)
+            | (((model_quad >> 12) & 0xff) << 20)
+            | (quad.size_material_ao & 0xf000_0000);
+        quad
+    }
+
+    /// `true` for a resource-pack model quad (see [`Self::model`]).
+    pub fn is_model(&self) -> bool {
+        self.face() == MODEL_QUAD_FACE as usize
+    }
+
+    /// Baked-table index of a model quad.
+    pub fn model_quad_index(&self) -> u32 {
+        (self.size_material_ao & 0xfff) | (((self.size_material_ao >> 20) & 0xff) << 12)
+    }
+
+    /// `true` for a fine detail-model quad (see [`Self::fine`]).
+    pub fn is_fine(&self) -> bool {
+        self.origin_and_face & FINE_QUAD_FLAG != 0
+    }
+
     /// Builds a terrain descriptor directly, without transient vertex or index
     /// buffers. `origin` and dimensions are in half-block units relative to
     /// the owning subchunk.
@@ -124,9 +223,13 @@ pub const TERRAIN_GROUPS: usize = 7;
 /// Index of the alpha-tested (cutout) group.
 pub const CUTOUT_GROUP: usize = 6;
 
-/// Atlas layers drawn with alpha testing (leaves, dead bush, cherry leaves).
+/// Atlas layers drawn with alpha testing (leaves, dead bush, cherry leaves,
+/// torch, ladder, crystal cluster, and every layer handed to a
+/// resource-pack model texture).
 pub fn is_cutout_material(tex_index: u8) -> bool {
-    matches!(tex_index, 8 | 15 | 36)
+    matches!(tex_index, 8 | 15 | 36 | 53 | 54 | 55)
+        || (crate::constants::BASE_TEXTURE_LAYERS..crate::constants::TEXTURE_LAYERS)
+            .contains(&u32::from(tex_index))
 }
 
 impl PackedQuad {
@@ -142,7 +245,8 @@ impl PackedQuad {
 
     /// Draw group of a terrain quad (see [`TERRAIN_GROUPS`]).
     pub fn terrain_group(&self) -> usize {
-        if is_cutout_material(self.material()) {
+        // Model quads face any direction and may have holes.
+        if is_cutout_material(self.material()) || self.is_model() {
             CUTOUT_GROUP
         } else {
             self.face().min(5)
@@ -232,6 +336,24 @@ pub fn pack_quad_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fine_quads_pack_sixteenth_origin_size_and_texture_origin() {
+        // Origin (7, 0, 14)/16 + one block in x, 2×10 pixels, texture at (7, 6).
+        let quad = PackedQuad::fine([23, 0, 14], 4, 2, 10, 53, [7, 6], [15; 4], [[14, 9, 5]; 4], 0);
+        assert!(quad.is_fine());
+        let bits = quad.origin_and_face;
+        // Coarse half-block origin plus the 1/16 remainder.
+        assert_eq!([bits & 63, (bits >> 6) & 63, (bits >> 12) & 63], [2, 0, 1]);
+        assert_eq!([(bits >> 21) & 7, (bits >> 24) & 7, (bits >> 27) & 7], [7, 0, 6]);
+        assert_eq!(quad.face(), 4);
+        assert_eq!(quad.material(), 53);
+        assert_eq!(quad.size_material_ao & 63, 2);
+        assert_eq!((quad.size_material_ao >> 6) & 63, 10);
+        assert_eq!((quad.size_material_ao >> 20) & 0xff, 7 | (6 << 4));
+        assert_eq!(quad.terrain_group(), CUTOUT_GROUP);
+        assert!(!PackedQuad::terrain([0; 3], 0, 1, 1, 3, [7; 3], [3; 4], [15; 4], [[0; 3]; 4], 0).is_fine());
+    }
 
     #[test]
     fn descriptor_is_sixteen_bytes_and_preserves_half_block_geometry() {

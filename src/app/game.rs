@@ -577,6 +577,12 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
                                     );
                                     state.menu_state.move_selection(1, &layout);
                                 }
+                                KeyCode::ArrowLeft => {
+                                    state.step_menu_slider(-1);
+                                }
+                                KeyCode::ArrowRight => {
+                                    state.step_menu_slider(1);
+                                }
                                 KeyCode::ArrowUp => {
                                     let layout = MenuLayout::new(
                                         state.config.width,
@@ -831,6 +837,9 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
                     state.last_input_time = Instant::now();
                     let pressed = btn_state == ElementState::Pressed;
 
+                    if !pressed && button == winit::event::MouseButton::Left {
+                        state.release_menu_slider();
+                    }
                     if state.game_state != GameState::Playing {
                         if state.game_state == GameState::Menu
                             && pressed
@@ -886,6 +895,9 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
                     ..
                 } => {
                     state.cursor_position = Some((position.x as f32, position.y as f32));
+                    if state.menu_state.dragging_slider {
+                        state.drag_menu_slider(position.x as f32);
+                    }
                 }
 
                 // ── Raw mouse motion → camera rotation ────────────────────── //

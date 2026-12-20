@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use glam::{Mat4, Vec3};
@@ -61,15 +61,27 @@ fn write_empty_gpu_interval(
 
 // Sorting relative coordinates once preserves the previous distance/tie order
 // without sorting thousands of visible columns after each streamed insertion.
-static RENDER_OFFSETS: LazyLock<Vec<(i32, i32)>> = LazyLock::new(|| {
+// Rebuilt when the render distance changes (settings slider).
+static RENDER_OFFSETS: Mutex<Option<(i32, Arc<Vec<(i32, i32)>>)>> = Mutex::new(None);
+
+/// The full (2r+1)² square around the camera's chunk, as in Minecraft,
+/// nearest first, for the current render distance.
+fn render_offsets() -> Arc<Vec<(i32, i32)>> {
     let radius = minerust::render_distance();
+    let mut cache = RENDER_OFFSETS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((r, offsets)) = cache.as_ref()
+        && *r == radius
+    {
+        return offsets.clone();
+    }
     let mut offsets: Vec<_> = (-radius..=radius)
         .flat_map(|dx| (-radius..=radius).map(move |dz| (dx, dz)))
-        .filter(|&(dx, dz)| dx * dx + dz * dz <= radius * radius)
         .collect();
     offsets.sort_by_key(|&(dx, dz)| dx * dx + dz * dz);
+    let offsets = Arc::new(offsets);
+    *cache = Some((radius, offsets.clone()));
     offsets
-});
+}
 
 fn collect_visible_columns(
     out: &mut Vec<(i32, i32)>,
@@ -77,7 +89,7 @@ fn collect_visible_columns(
     mut is_loaded: impl FnMut(i32, i32) -> bool,
 ) {
     out.clear();
-    for &(dx, dz) in RENDER_OFFSETS.iter() {
+    for &(dx, dz) in render_offsets().iter() {
         let (cx, cz) = (center.0 + dx, center.1 + dz);
         if is_loaded(cx, cz) {
             out.push((cx, cz));
@@ -351,8 +363,9 @@ impl State {
         let section_start = Instant::now();
         let aspect = self.config.width as f32 / self.config.height as f32;
         // Extend the far plane beyond RENDER_DISTANCE so chunks at the horizon
-        // are not clipped by the projection; 400 blocks is a sensible floor.
-        let far_plane = (minerust::render_distance() as f32 * CHUNK_SIZE as f32 * 1.5).max(400.0);
+        // are not clipped by the projection: the square's corner chunks reach
+        // about √2·(r + 1) chunks away. 400 blocks is a sensible floor.
+        let far_plane = (minerust::render_distance() as f32 * CHUNK_SIZE as f32 * 1.6).max(400.0);
         let proj = Mat4::perspective_rh(self.game_options.fov_radians(), aspect, 0.1, far_plane);
         let view_mat = self.camera.view_matrix();
         // `glam`'s RH projection helpers already use WebGPU's [0, 1] depth range.
@@ -456,7 +469,8 @@ impl State {
                     } else {
                         0.5
                     },
-                _reflection_padding: [0.0; 3],
+                render_radius: minerust::render_distance() as f32,
+                _reflection_padding: [0.0; 2],
             }]),
         );
         self.frame_profile.uniform_upload_ms = section_start.elapsed().as_secs_f32() * 1000.0;
@@ -807,12 +821,13 @@ impl State {
             // --- Sun / moon billboard ---
             // No depth write; depth test enabled so the disc is occluded by
             // terrain on the horizon.
+            // Instance 0 is the sun, instance 1 the moon (sun.wgsl).
             opaque_pass.set_pipeline(&self.sun_pipeline);
             opaque_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
             opaque_pass.set_vertex_buffer(0, self.sun_vertex_buffer.slice(..));
             opaque_pass
                 .set_index_buffer(self.sun_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            opaque_pass.draw_indexed(0..6, 0, 0..1);
+            opaque_pass.draw_indexed(0..6, 0, 0..2);
         }
 
         self.copy_single_sample_color(&mut encoder, &self.ssr_color_view);
@@ -1066,6 +1081,7 @@ impl State {
                     save_available: self.save_available,
                     active,
                     focused: self.menu_state.selected_field,
+                    render_distance: self.game_options.render_distance,
                 };
                 if self
                     .menu_geometry_cache
@@ -1078,6 +1094,7 @@ impl State {
                         &layout,
                         active,
                         self.menu_state.selected_field,
+                        super::settings::render_distance_fraction(self.game_options.render_distance),
                     );
                     rewrite_menu_geometry(
                         &self.device,
@@ -1596,7 +1613,9 @@ impl State {
                     text_areas.push(TextArea {
                         buffer,
                         left: item.rect.x + (item.rect.w - line_width) * 0.5,
-                        top: item.rect.y + (item.rect.h - 32.0 * scale) * 0.5,
+                        // Slider labels sit above their track.
+                        top: item.rect.y + (item.rect.h - 32.0 * scale) * 0.5
+                            - if item.kind == MenuItemKind::Slider { 6.0 * scale } else { 0.0 },
                         scale,
                         bounds,
                         default_color: color,
@@ -2022,6 +2041,7 @@ impl State {
             && sig.shadows == self.graphics.shadows
             && sig.fog == self.game_options.fog
             && sig.full_reflection_distance == self.game_options.full_reflection_distance
+            && sig.render_distance == self.game_options.render_distance
     }
 
     pub fn prepare_menu_text(&mut self) {
@@ -2095,6 +2115,10 @@ impl State {
                 Some(MenuAction::ToggleFog) => {
                     format!("FOG: {}", if self.game_options.fog { "ON" } else { "OFF" })
                 }
+                Some(MenuAction::RenderDistance) => {
+                    let n = self.game_options.render_distance;
+                    format!("RENDER DISTANCE: {n} CHUNKS ({0}x{0})", 2 * n + 1)
+                }
                 Some(MenuAction::ToggleReflectionDistance) => format!(
                     "WATER REFLECTIONS: {}",
                     if self.game_options.full_reflection_distance {
@@ -2153,6 +2177,7 @@ impl State {
             shadows: self.graphics.shadows,
             fog: self.game_options.fog,
             full_reflection_distance: self.game_options.full_reflection_distance,
+            render_distance: self.game_options.render_distance,
         });
     }
 
@@ -2189,10 +2214,7 @@ mod tests {
                 let mut expected = Vec::new();
                 for cx in center.0 - RENDER_DISTANCE..=center.0 + RENDER_DISTANCE {
                     for cz in center.1 - RENDER_DISTANCE..=center.1 + RENDER_DISTANCE {
-                        let (dx, dz) = (cx - center.0, cz - center.1);
-                        if dx * dx + dz * dz <= RENDER_DISTANCE * RENDER_DISTANCE
-                            && is_loaded(cx, cz)
-                        {
+                        if is_loaded(cx, cz) {
                             expected.push((cx, cz));
                         }
                     }

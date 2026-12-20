@@ -1,13 +1,13 @@
 use image::GenericImageView;
 use std::path::Path;
 
-use crate::constants::{ATLAS_COLUMNS, TEXTURE_LAYERS, TEXTURE_SIZE};
+use crate::constants::{ATLAS_COLUMNS, BASE_TEXTURE_LAYERS, TEXTURE_LAYERS, TEXTURE_SIZE};
 
 /// Minecraft block texture names for the engine texture layers, in the same
 /// order as `TEX_*` and `assets/atlas_map_structure.json`. A matching `_n.png`
 /// or `_s.png` file supplies LabPBR data; absent maps keep albedo-derived
 /// material data and block-defined emission.
-const MINECRAFT_TEXTURE_NAMES: [Option<&str>; TEXTURE_LAYERS as usize] = [
+const MINECRAFT_TEXTURE_NAMES: [Option<&str>; BASE_TEXTURE_LAYERS as usize] = [
     Some("grass_block_top"),      // grass_top (0)
     Some("grass_block_side"),     // grass_side (1)
     Some("dirt"),                 // dirt (2)
@@ -61,10 +61,30 @@ const MINECRAFT_TEXTURE_NAMES: [Option<&str>; TEXTURE_LAYERS as usize] = [
     Some("basalt_side"),          // basalt_side (50)
     Some("basalt_top"),           // basalt_top (51)
     Some("obsidian"),             // obsidian (52)
-    None,                         // unused (53)
-    None,                         // unused (54)
-    None,                         // unused (55)
+    Some("torch"),                // torch (53)
+    Some("ladder"),               // ladder (54)
+    Some("amethyst_cluster"),     // crystal_cluster (55), alpha-tested
 ];
+
+/// Base layer whose resource-pack texture is `name` (`oak_leaves` → 8).
+pub fn base_layer_named(name: &str) -> Option<u8> {
+    MINECRAFT_TEXTURE_NAMES
+        .iter()
+        .position(|n| *n == Some(name))
+        .map(|layer| layer as u8)
+}
+
+/// Resource-pack texture name of any layer: the fixed base names, then the
+/// textures that pack models were given at startup.
+fn layer_texture_name(layer: usize) -> Option<String> {
+    if layer < BASE_TEXTURE_LAYERS as usize {
+        return MINECRAFT_TEXTURE_NAMES[layer].map(str::to_string);
+    }
+    crate::core::block::block_registry()
+        .extra_textures()
+        .get(layer - BASE_TEXTURE_LAYERS as usize)
+        .cloned()
+}
 
 /// Loads the block texture atlas from disk and extracts its tiles into a
 /// flat, layer-ordered byte array suitable for upload as a `Texture2DArray`.
@@ -88,7 +108,9 @@ pub fn load_texture_atlas_from_file<P: AsRef<Path>>(
     let rgba = img.to_rgba8();
     let (width, height) = img.dimensions();
 
-    let rows = TEXTURE_LAYERS.div_ceil(ATLAS_COLUMNS);
+    // The image holds the base layers; the spare layers for resource-pack
+    // model textures start out empty (transparent).
+    let rows = BASE_TEXTURE_LAYERS.div_ceil(ATLAS_COLUMNS);
     if width % ATLAS_COLUMNS != 0 || height % rows != 0 {
         return Err(format!(
             "Texture atlas {}x{} is not a {}x{} tile grid (re-run tools/generate_block_textures.py)",
@@ -110,6 +132,10 @@ pub fn load_texture_atlas_from_file<P: AsRef<Path>>(
 
     // Extract each tile in row-major order and append it as a contiguous layer.
     for i in 0..TEXTURE_LAYERS {
+        if i >= BASE_TEXTURE_LAYERS {
+            layers.resize(layers.len() + (tile_w * tile_h * 4) as usize, 0);
+            continue;
+        }
         let col = i % ATLAS_COLUMNS;
         let row = i / ATLAS_COLUMNS;
         let start_x = col * tile_w;
@@ -134,7 +160,22 @@ pub fn load_texture_atlas_from_file<P: AsRef<Path>>(
     Ok((layers, tile_w, tile_h))
 }
 
-/// Merges matching Minecraft albedo and LabPBR maps into the engine's layer order.
+/// Merges block textures from the resource packs (`assets/text/*`, then the
+/// bundled `assets/textures-mc`; see [`crate::core::resource_packs`]) into
+/// the engine's layer order. Java LabPBR and Bedrock RTX texture sets are
+/// both converted to LabPBR maps first. Layers no pack provides keep the
+/// fallback atlas and generated material data.
+pub fn merge_resource_pack_maps(albedo: &[u8], size: u32) -> Result<Vec<u8>, String> {
+    if crate::core::resource_packs::resource_packs().is_empty() {
+        return Err("no resource pack found".to_string());
+    }
+    merge_pack_textures(albedo, size, |name| {
+        crate::core::resource_packs::load_texture(name, size)
+    })
+}
+
+/// Merges matching Minecraft albedo and LabPBR maps from one Java pack's
+/// `textures/block` folder into the engine's layer order.
 ///
 /// Albedo, normal, and specular maps are loaded as a set so their pixel
 /// patterns stay aligned. LabPBR `_s` maps provide smoothness, metal
@@ -154,6 +195,30 @@ pub fn merge_minecraft_pbr_maps<P: AsRef<Path>>(
             block_dir.display()
         ));
     }
+    let load_map = |path: &Path| -> Option<image::RgbaImage> {
+        let rgba = image::open(path).ok()?.to_rgba8();
+        Some(if rgba.width() == size && rgba.height() == size {
+            rgba
+        } else {
+            image::imageops::resize(&rgba, size, size, image::imageops::FilterType::Nearest)
+        })
+    };
+    merge_pack_textures(albedo, size, |name| {
+        Some(crate::core::resource_packs::PackTexture {
+            albedo: load_map(&block_dir.join(format!("{name}.png")))?,
+            normal: load_map(&block_dir.join(format!("{name}_n.png"))),
+            specular: load_map(&block_dir.join(format!("{name}_s.png"))),
+            kind: crate::core::resource_packs::PackKind::Java,
+        })
+    })
+}
+
+/// Shared merge: `load` returns a layer's pack maps by texture name.
+fn merge_pack_textures(
+    albedo: &[u8],
+    size: u32,
+    load: impl Fn(&str) -> Option<crate::core::resource_packs::PackTexture>,
+) -> Result<Vec<u8>, String> {
     let fallback_layer_bytes = (size * size * 4) as usize;
     let expected_albedo_bytes = fallback_layer_bytes * TEXTURE_LAYERS as usize;
     if albedo.len() != expected_albedo_bytes {
@@ -164,42 +229,30 @@ pub fn merge_minecraft_pbr_maps<P: AsRef<Path>>(
     }
 
     let mut merged_albedo = albedo.to_vec();
-    let mut has_pack_albedo = [false; TEXTURE_LAYERS as usize];
-    let load_map = |path: &Path| -> Result<Option<image::RgbaImage>, String> {
-        if !path.exists() {
-            return Ok(None);
-        }
-        let rgba = image::open(path)
-            .map_err(|error| format!("Failed to decode {}: {error}", path.display()))?
-            .to_rgba8();
-        let rgba = if rgba.width() == size && rgba.height() == size {
-            rgba
-        } else {
-            image::imageops::resize(&rgba, size, size, image::imageops::FilterType::Nearest)
-        };
-        Ok(Some(rgba))
-    };
+    let mut pack_maps: Vec<Option<(Option<image::RgbaImage>, Option<image::RgbaImage>)>> =
+        (0..TEXTURE_LAYERS).map(|_| None).collect();
 
+    let names: Vec<Option<String>> = (0..TEXTURE_LAYERS as usize).map(layer_texture_name).collect();
     for layer in 0..TEXTURE_LAYERS as usize {
-        let name = match MINECRAFT_TEXTURE_NAMES[layer] {
+        let name = match &names[layer] {
             Some(name) => name,
             None => continue,
         };
-
-        let albedo_path = block_dir.join(format!("{name}.png"));
-        if let Some(mut pack_albedo) = load_map(&albedo_path)? {
-            if !crate::render::quad::is_cutout_material(layer as u8)
-                && layer != crate::constants::TEX_WATER as usize
-            {
-                for pixel in pack_albedo.pixels_mut() {
-                    pixel[3] = 255;
-                }
+        let Some(texture) = load(name) else {
+            continue;
+        };
+        let mut pack_albedo = texture.albedo;
+        if !crate::render::quad::is_cutout_material(layer as u8)
+            && layer != crate::constants::TEX_WATER as usize
+        {
+            for pixel in pack_albedo.pixels_mut() {
+                pixel[3] = 255;
             }
-            let layer_start = layer * fallback_layer_bytes;
-            merged_albedo[layer_start..layer_start + fallback_layer_bytes]
-                .copy_from_slice(pack_albedo.as_raw());
-            has_pack_albedo[layer] = true;
         }
+        let layer_start = layer * fallback_layer_bytes;
+        merged_albedo[layer_start..layer_start + fallback_layer_bytes]
+            .copy_from_slice(pack_albedo.as_raw());
+        pack_maps[layer] = Some((texture.normal, texture.specular));
     }
 
     let mut out = build_pbr_layers(&merged_albedo, size);
@@ -207,15 +260,10 @@ pub fn merge_minecraft_pbr_maps<P: AsRef<Path>>(
     let auxiliary_offset = pbr_offset * 2;
     let subsurface_offset = pbr_offset * 3;
 
-    for (layer, has_albedo) in has_pack_albedo.into_iter().enumerate() {
-        if !has_albedo {
+    for (layer, maps) in pack_maps.into_iter().enumerate() {
+        let Some((normal, specular)) = maps else {
             continue;
-        }
-        let name = MINECRAFT_TEXTURE_NAMES[layer].expect("pack albedo has a texture name");
-        let normal_path = block_dir.join(format!("{name}_n.png"));
-        let specular_path = block_dir.join(format!("{name}_s.png"));
-        let normal = load_map(&normal_path)?;
-        let specular = load_map(&specular_path)?;
+        };
         if normal.is_none() && specular.is_none() {
             continue;
         }
@@ -952,12 +1000,6 @@ mod pbr_tests {
             pack_stone.as_raw()
         );
 
-        let unused_layer = 53 * (size * size * 4) as usize;
-        assert_eq!(
-            &data[unused_layer..unused_layer + (size * size * 4) as usize],
-            &albedo[unused_layer..unused_layer + (size * size * 4) as usize]
-        );
-
         let specular = image::open(format!("{block_dir}/stone_s.png"))
             .expect("stone LabPBR map should exist")
             .to_rgba8();
@@ -1065,6 +1107,6 @@ mod pbr_tests {
         assert!(shader.contains(&format!(
             "const MATERIAL_DETAIL_LAYER_OFFSET: u32 = {SUBSURFACE_LAYER_OFFSET}u;"
         )));
-        assert_eq!(MATERIAL_LAYER_COUNT, 224);
+        assert_eq!(MATERIAL_LAYER_COUNT, 256);
     }
 }

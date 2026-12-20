@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::content::{self, ContentPack};
+use crate::core::pack_model::{self, BakedQuad};
 use crate::logger::{LogLevel, log};
 
 /// Colour that light picks up when it passes through each glass palette
@@ -44,9 +45,9 @@ pub const MAX_BLOCK_TYPES: usize = 256;
 
 /// Geometry a block occupies inside its cell.
 ///
-/// `Cube` blocks fill the whole cell. `Stairs` and `Slab` blocks are *partial*
-/// shapes: they are drawn with custom geometry, let light through and are
-/// skipped by the greedy mesher, which cannot merge their faces.
+/// `Cube` blocks fill the whole cell. `Stairs`, `Slab` and `Model` blocks are
+/// *partial* shapes: they are drawn with custom geometry, let light through
+/// and are skipped by the greedy mesher, which cannot merge their faces.
 #[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum BlockShape {
@@ -57,6 +58,42 @@ pub enum BlockShape {
     Stairs,
     /// One half of the cell along [`Axis`].
     Slab,
+    /// Small detail geometry (torches, ladders, crystals, plants): a list of
+    /// boxes in 1/16-block units from the block's `model` entry. Boxes with
+    /// zero thickness are double-sided planes. Models are drawn with fine
+    /// quads, never hide neighbouring faces and cast no sun shadow.
+    Model,
+}
+
+/// Where a [`BlockShape::Model`] block rests.
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Attach {
+    /// Stands on the block below (torch, crystal cluster, plant).
+    #[default]
+    Floor,
+    /// Hangs on a wall. The model is authored facing north (against the wall
+    /// on its +Z side) and turned to the block's [`Facing`], which points
+    /// away from the wall.
+    Wall,
+}
+
+/// One box of a [`BlockShape::Model`], in cell-local `0..=1` units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModelBox {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    /// Texture pixel (`0..16`) at the top-left corner of each face, in face
+    /// order (`-X, +X, -Y, +Y, -Z, +Z`). `None` maps the face's position in
+    /// the cell onto the texture, as for full blocks.
+    pub uv: [Option<[u8; 2]>; 6],
+}
+
+impl ModelBox {
+    /// Axis along which the box is flat (a double-sided plane), if any.
+    pub fn flat_axis(&self) -> Option<usize> {
+        (0..3).find(|&axis| (self.max[axis] - self.min[axis]).abs() < SHAPE_EPS)
+    }
 }
 
 /// Horizontal direction a stair block ascends towards (its full-height side).
@@ -75,6 +112,29 @@ pub enum Facing {
 }
 
 impl Facing {
+    /// Unit step `(dx, dz)` this direction points along.
+    pub fn offset(self) -> (i32, i32) {
+        match self {
+            Facing::North => (0, -1),
+            Facing::East => (1, 0),
+            Facing::South => (0, 1),
+            Facing::West => (-1, 0),
+        }
+    }
+
+    /// `true` when a model block at `block` (with this facing, mounted as
+    /// `attach`) rests on the block at offset `(dx, dy, dz)` from it.
+    pub fn rests_on(self, attach: Attach, dx: i32, dy: i32, dz: i32) -> bool {
+        match attach {
+            Attach::Floor => (dx, dy, dz) == (0, -1, 0),
+            // A wall block faces away from its wall.
+            Attach::Wall => {
+                let (fx, fz) = self.offset();
+                (dx, dy, dz) == (-fx, 0, -fz)
+            }
+        }
+    }
+
     /// Cardinal direction closest to a horizontal vector. Used to orient
     /// newly placed stairs from the player's view.
     pub fn from_horizontal(x: f32, z: f32) -> Self {
@@ -183,7 +243,7 @@ pub fn neighbour_covers_face(
     max: &[f32; 3],
     face: usize,
 ) -> bool {
-    if !neighbor.is_partial() || !neighbor.is_solid() {
+    if !neighbor.is_partial() || !neighbor.is_solid() || neighbor.is_model() {
         return false;
     }
     let axis = face_axis(face);
@@ -424,6 +484,32 @@ builtin_blocks! {
     CobblestoneVerticalSlabZ = 93, "minerust:cobblestone_vertical_slab_z";
     /// Cobblestone slab standing vertically against the +Z side of its cell.
     CobblestoneVerticalSlabZHigh = 94, "minerust:cobblestone_vertical_slab_z_high";
+    /// Torch standing on the floor; warm block light.
+    Torch = 95, "minerust:torch";
+    /// Torch on a wall, facing north (the wall is on its south side).
+    WallTorchNorth = 96, "minerust:wall_torch_north";
+    /// Torch on a wall, facing east.
+    WallTorchEast = 97, "minerust:wall_torch_east";
+    /// Torch on a wall, facing south.
+    WallTorchSouth = 98, "minerust:wall_torch_south";
+    /// Torch on a wall, facing west.
+    WallTorchWest = 99, "minerust:wall_torch_west";
+    /// Climbable ladder on a wall, facing north.
+    Ladder = 100, "minerust:ladder";
+    /// Ladder facing east.
+    LadderEast = 101, "minerust:ladder_east";
+    /// Ladder facing south.
+    LadderSouth = 102, "minerust:ladder_south";
+    /// Ladder facing west.
+    LadderWest = 103, "minerust:ladder_west";
+    /// Small glowing crystals growing from the floor (crossed planes).
+    CrystalCluster = 104, "minerust:crystal_cluster";
+    /// Short grass plant (resource-pack `short_grass` model).
+    ShortGrass = 105, "minerust:short_grass";
+    /// Lower half of tall grass.
+    TallGrass = 106, "minerust:tall_grass";
+    /// Upper half of tall grass (rests on the lower half).
+    TallGrassTop = 107, "minerust:tall_grass_top";
 }
 
 impl fmt::Debug for BlockType {
@@ -507,6 +593,23 @@ pub struct BlockDef {
     /// Blocks sharing this family are orientations of the same item; placing
     /// one picks the family member that matches the clicked face.
     pub family: String,
+    /// Detail geometry of a [`BlockShape::Model`] block (empty otherwise).
+    pub model: Vec<ModelBox>,
+    /// Where a model block rests.
+    pub attach: Attach,
+    /// Resource-pack model variants (`pack_model`), as ranges of
+    /// [`BlockRegistry::model_quads`]; one is picked per position.
+    pub pack_variants: Vec<PackVariant>,
+}
+
+/// One baked resource-pack variant of a block.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PackVariant {
+    /// First quad in [`BlockRegistry::model_quads`].
+    pub start: u32,
+    pub count: u32,
+    /// Relative chance (blockstate `weight`).
+    pub weight: u32,
 }
 
 /// One entry of `blocks.json`. Every field is optional so a later pack can
@@ -536,6 +639,30 @@ struct BlockEntry {
     facing: Option<Facing>,
     half: Option<Half>,
     family: Option<String>,
+    model: Option<Vec<ModelBoxEntry>>,
+    attach: Option<Attach>,
+    /// Minecraft blockstate to take the block's model from, e.g.
+    /// `"oak_leaves"` or `"tall_grass[half=lower]"`.
+    pack_model: Option<String>,
+}
+
+/// One box of a model in `blocks.json`: corners in pixels (`0..=16`).
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct ModelBoxEntry {
+    from: [f32; 3],
+    to: [f32; 3],
+    #[serde(default)]
+    uv: ModelUvEntry,
+}
+
+/// Optional texture origins (top-left pixel) per face group of a model box.
+#[derive(Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
+struct ModelUvEntry {
+    top: Option<[u8; 2]>,
+    bottom: Option<[u8; 2]>,
+    side: Option<[u8; 2]>,
 }
 
 /// Texture names (or raw layer numbers) per face group.
@@ -583,6 +710,41 @@ pub struct BlockRegistry {
     defs: Vec<BlockDef>,
     count: usize,
     by_key: HashMap<String, BlockType>,
+    /// Every baked resource-pack quad (see [`BlockDef::pack_variants`]).
+    model_quads: Vec<BakedQuad>,
+    /// Texture names given the layers from `BASE_TEXTURE_LAYERS` up.
+    extra_textures: Vec<String>,
+}
+
+/// Maximum number of baked resource-pack quads (the GPU table's capacity).
+pub const MAX_MODEL_QUADS: usize = 4096;
+
+/// Texture-array layer of a resource-pack texture file name: one of the
+/// base layers when the name matches, else a new layer from the spare range.
+fn pack_texture_layer(extra: &mut Vec<String>, name: &str, fallback: u8) -> u8 {
+    use crate::constants::{BASE_TEXTURE_LAYERS, TEXTURE_LAYERS};
+    if let Some(layer) = crate::render::texture::base_layer_named(name) {
+        return layer;
+    }
+    if let Some(index) = extra.iter().position(|n| n == name) {
+        return (BASE_TEXTURE_LAYERS as usize + index) as u8;
+    }
+    if !crate::core::resource_packs::has_texture(name) {
+        log(
+            LogLevel::Warning,
+            &format!("Resource pack: texture `{name}` not found, using the block's own texture"),
+        );
+        return fallback;
+    }
+    if (BASE_TEXTURE_LAYERS as usize + extra.len()) < TEXTURE_LAYERS as usize {
+        extra.push(name.to_string());
+        return (BASE_TEXTURE_LAYERS as usize + extra.len() - 1) as u8;
+    }
+    log(
+        LogLevel::Warning,
+        &format!("Resource pack: no texture layer left for `{name}`, using the block's own texture"),
+    );
+    fallback
 }
 
 /// The block registry, loaded on first use from every content pack.
@@ -661,6 +823,47 @@ impl BlockRegistry {
             .iter()
             .map(|e| resolve(e, &texture_layers))
             .collect();
+        // Resource-pack models, baked once into one quad table.
+        let mut model_quads: Vec<BakedQuad> = Vec::new();
+        let mut extra_textures: Vec<String> = Vec::new();
+        let packs = crate::core::resource_packs::java_pack_roots();
+        for (def, entry) in defs.iter_mut().zip(&entries) {
+            let Some(spec) = entry.pack_model.as_deref() else {
+                continue;
+            };
+            let cube = def.shape == BlockShape::Cube;
+            let fallback = def.tex_side;
+            let Some(models) = pack_model::bake_block(&packs, spec, true, cube, &mut |name| {
+                pack_texture_layer(&mut extra_textures, name, fallback)
+            }) else {
+                continue;
+            };
+            for model in models {
+                if model_quads.len() + model.quads.len() > MAX_MODEL_QUADS {
+                    log(
+                        LogLevel::Warning,
+                        &format!("Block `{}`: resource-pack model table is full", def.key),
+                    );
+                    break;
+                }
+                def.pack_variants.push(PackVariant {
+                    start: model_quads.len() as u32,
+                    count: model.quads.len() as u32,
+                    weight: model.weight,
+                });
+                model_quads.extend(model.quads);
+            }
+            if def.shape == BlockShape::Model && def.model.is_empty() {
+                // Aim at (and outline) what the pack model draws.
+                let quads = def.pack_variants.first().map_or(&[][..], |v| {
+                    &model_quads[v.start as usize..(v.start + v.count) as usize]
+                });
+                if let Some(bounds) = quad_bounds(quads) {
+                    def.boxes = [bounds, BlockBox::CUBE];
+                    def.box_count = 1;
+                }
+            }
+        }
         let count = defs.len();
         let by_key = defs
             .iter()
@@ -672,7 +875,19 @@ impl BlockRegistry {
             defs,
             count,
             by_key,
+            model_quads,
+            extra_textures,
         }
+    }
+
+    /// Every baked resource-pack quad, indexed by [`PackVariant`] ranges.
+    pub fn model_quads(&self) -> &[BakedQuad] {
+        &self.model_quads
+    }
+
+    /// Texture file names of the layers from `BASE_TEXTURE_LAYERS` up.
+    pub fn extra_textures(&self) -> &[String] {
+        &self.extra_textures
     }
 
     /// Number of registered block types.
@@ -720,7 +935,10 @@ fn merge_entry(base: &mut BlockEntry, over: BlockEntry) {
         shape,
         facing,
         half,
-        family
+        family,
+        model,
+        attach,
+        pack_model
     );
 }
 
@@ -776,7 +994,19 @@ fn resolve(entry: &BlockEntry, layers: &HashMap<String, u8>) -> BlockDef {
     let facing = entry.facing.unwrap_or(Facing::South);
     let half = entry.half.unwrap_or(Half::Bottom);
     let partial = shape != BlockShape::Cube || has("partial");
-    let (boxes, box_count) = shape_boxes(shape, axis, facing, half);
+    let attach = entry.attach.unwrap_or_default();
+    let model = if shape == BlockShape::Model {
+        model_boxes(entry.model.as_deref().unwrap_or(&[]), attach, facing)
+    } else {
+        Vec::new()
+    };
+    let (boxes, box_count) = if shape == BlockShape::Model {
+        // Selection, raycast and (for solid models) collision use the
+        // model's bounding box.
+        ([model_bounds(&model), BlockBox::CUBE], 1)
+    } else {
+        shape_boxes(shape, axis, facing, half)
+    };
     BlockDef {
         key: entry.key.clone(),
         name: entry.name.clone().unwrap_or_else(|| entry.key.clone()),
@@ -813,7 +1043,89 @@ fn resolve(entry: &BlockEntry, layers: &HashMap<String, u8>) -> BlockDef {
         boxes,
         box_count,
         family: entry.family.clone().unwrap_or_else(|| entry.key.clone()),
+        model,
+        attach,
+        pack_variants: Vec::new(),
     }
+}
+
+/// Bounding box of baked quads clamped to the cell, `None` for no quads.
+fn quad_bounds(quads: &[BakedQuad]) -> Option<BlockBox> {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for corner in quads.iter().flat_map(|q| q.corners.iter()) {
+        for axis in 0..3 {
+            min[axis] = min[axis].min(corner[axis].clamp(0.0, 1.0));
+            max[axis] = max[axis].max(corner[axis].clamp(0.0, 1.0));
+        }
+    }
+    (min[0] <= max[0]).then(|| {
+        let mut b = BlockBox { min, max };
+        for axis in 0..3 {
+            if b.max[axis] - b.min[axis] < 1.0 / 16.0 {
+                let centre = (b.min[axis] + b.max[axis]) * 0.5;
+                b.min[axis] = (centre - 1.0 / 32.0).max(0.0);
+                b.max[axis] = (centre + 1.0 / 32.0).min(1.0);
+            }
+        }
+        b
+    })
+}
+
+/// Model boxes in cell units, turned from the authored (north-facing)
+/// orientation to `facing` for wall-mounted blocks.
+fn model_boxes(entries: &[ModelBoxEntry], attach: Attach, facing: Facing) -> Vec<ModelBox> {
+    // Proper rotations about the vertical axis, in pixel units.
+    let turn = |x: f32, z: f32| -> (f32, f32) {
+        if attach != Attach::Wall {
+            return (x, z);
+        }
+        match facing {
+            Facing::North => (x, z),
+            Facing::South => (16.0 - x, 16.0 - z),
+            Facing::East => (16.0 - z, x),
+            Facing::West => (z, 16.0 - x),
+        }
+    };
+    entries
+        .iter()
+        .map(|entry| {
+            let (ax, az) = turn(entry.from[0], entry.from[2]);
+            let (bx, bz) = turn(entry.to[0], entry.to[2]);
+            let lo = [ax.min(bx), entry.from[1].min(entry.to[1]), az.min(bz)];
+            let hi = [ax.max(bx), entry.from[1].max(entry.to[1]), az.max(bz)];
+            let side = entry.uv.side;
+            ModelBox {
+                min: lo.map(|v| (v / 16.0).clamp(0.0, 1.0)),
+                max: hi.map(|v| (v / 16.0).clamp(0.0, 1.0)),
+                uv: [side, side, entry.uv.bottom, entry.uv.top, side, side],
+            }
+        })
+        .collect()
+}
+
+/// Bounding box of a model; planes get a sliver of thickness so rays and
+/// the outline still find them. An empty model selects the whole cell.
+fn model_bounds(model: &[ModelBox]) -> BlockBox {
+    if model.is_empty() {
+        return BlockBox::CUBE;
+    }
+    let mut min = [1.0f32; 3];
+    let mut max = [0.0f32; 3];
+    for b in model {
+        for axis in 0..3 {
+            min[axis] = min[axis].min(b.min[axis]);
+            max[axis] = max[axis].max(b.max[axis]);
+        }
+    }
+    for axis in 0..3 {
+        if max[axis] - min[axis] < 1.0 / 16.0 {
+            let centre = (min[axis] + max[axis]) * 0.5;
+            min[axis] = (centre - 1.0 / 32.0).max(0.0);
+            max[axis] = (centre + 1.0 / 32.0).min(1.0);
+        }
+    }
+    BlockBox { min, max }
 }
 
 /// Builds the cell-local boxes of a shape.
@@ -896,6 +1208,8 @@ fn shape_boxes(shape: BlockShape, axis: Axis, facing: Facing, half: Half) -> ([B
             };
             ([box_, BlockBox::CUBE], 1)
         }
+        // Built from the model in `resolve`.
+        BlockShape::Model => ([BlockBox::CUBE, BlockBox::CUBE], 1),
     }
 }
 
@@ -1118,6 +1432,66 @@ impl BlockType {
         self.def().partial
     }
 
+    /// `true` for [`BlockShape::Model`] detail blocks (torches, ladders, …).
+    #[inline]
+    pub fn is_model(&self) -> bool {
+        self.def().shape == BlockShape::Model
+    }
+
+    /// Detail boxes of a model block (empty for every other shape).
+    #[inline]
+    pub fn model_boxes(&self) -> &'static [ModelBox] {
+        &self.def().model
+    }
+
+    /// Resource-pack model variants of this block (empty without one).
+    #[inline]
+    pub fn pack_variants(&self) -> &'static [PackVariant] {
+        &self.def().pack_variants
+    }
+
+    /// The resource-pack variant used at a world position (weighted, stable
+    /// per position like Minecraft's random block models).
+    pub fn pack_variant_at(&self, x: i32, y: i32, z: i32) -> Option<PackVariant> {
+        let variants = self.pack_variants();
+        if variants.len() <= 1 {
+            return variants.first().copied();
+        }
+        let mut h = (x as u32).wrapping_mul(0x8da6_b343)
+            ^ (y as u32).wrapping_mul(0xd816_3841)
+            ^ (z as u32).wrapping_mul(0xcb1a_b31f);
+        h ^= h >> 16;
+        h = h.wrapping_mul(0x7feb_352d);
+        h ^= h >> 15;
+        let total: u32 = variants.iter().map(|v| v.weight).sum();
+        let mut pick = h % total.max(1);
+        for variant in variants {
+            if pick < variant.weight {
+                return Some(*variant);
+            }
+            pick -= variant.weight;
+        }
+        variants.last().copied()
+    }
+
+    /// Where a model block rests.
+    #[inline]
+    pub fn attach(&self) -> Attach {
+        self.def().attach
+    }
+
+    /// `true` when the player can aim at the block (to break it or build
+    /// against it): solid blocks and detail models.
+    #[inline]
+    pub fn is_targetable(&self) -> bool {
+        self.is_solid() || self.is_model()
+    }
+
+    /// `true` for blocks the player can climb (tag `climbable`, ladders).
+    pub fn is_climbable(&self) -> bool {
+        self.has_tag("climbable")
+    }
+
     /// Blocks sharing a family are orientations of the same placeable item.
     #[inline]
     pub fn family(&self) -> &'static str {
@@ -1186,6 +1560,34 @@ impl BlockType {
         };
         match def.shape {
             BlockShape::Cube => *self,
+            BlockShape::Model => {
+                // `face_dir` points from the clicked block to the new cell, so
+                // a side click hangs the block on that wall, facing away.
+                let wall_facing = match face_dir {
+                    0 => Some(Facing::West),
+                    1 => Some(Facing::East),
+                    4 => Some(Facing::North),
+                    5 => Some(Facing::South),
+                    _ => None,
+                };
+                if let Some(variant) =
+                    wall_facing.and_then(|facing| self.model_variant(Attach::Wall, Some(facing)))
+                {
+                    return variant;
+                }
+                if let Some(variant) = self.model_variant(Attach::Floor, None) {
+                    return variant;
+                }
+                // Wall-only blocks (ladders) placed on a floor face the player.
+                let towards_player = match player_facing {
+                    Facing::North => Facing::South,
+                    Facing::South => Facing::North,
+                    Facing::East => Facing::West,
+                    Facing::West => Facing::East,
+                };
+                self.model_variant(Attach::Wall, Some(towards_player))
+                    .unwrap_or(*self)
+            }
             BlockShape::Stairs => {
                 // `face_dir` points from the clicked block to the new cell, so
                 // the clicked wall sits on the opposite side of the new cell.
@@ -1253,6 +1655,19 @@ impl BlockType {
                     .unwrap_or(*self)
             }
         }
+    }
+
+    /// Model block of this family with the given mount (and facing, for
+    /// wall blocks).
+    fn model_variant(&self, attach: Attach, facing: Option<Facing>) -> Option<BlockType> {
+        let family = self.def().family.as_str();
+        BlockType::all().find(|block| {
+            let def = block.def();
+            def.family == family
+                && def.shape == BlockShape::Model
+                && def.attach == attach
+                && facing.is_none_or(|facing| def.facing == facing)
+        })
     }
 
     fn family_variant(
@@ -1399,6 +1814,79 @@ impl BlockType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pack_models_bake_grass_and_leaf_decorations() {
+        // Short grass falls back to the embedded vanilla cross.
+        let grass = BlockType::ShortGrass.pack_variants();
+        assert_eq!(grass.len(), 1);
+        assert_eq!(grass[0].count, 4);
+        assert!(BlockType::ShortGrass.is_targetable() && !BlockType::ShortGrass.is_solid());
+        assert!(BlockType::TallGrassTop.facing().rests_on(BlockType::TallGrassTop.attach(), 0, -1, 0));
+        let quads = block_registry().model_quads();
+        assert!(quads.len() <= MAX_MODEL_QUADS);
+        // Leaves are plain cubes (no resource-pack decoration).
+        assert!(BlockType::Leaves.pack_variants().is_empty());
+        assert!(BlockType::CherryLeaves.pack_variants().is_empty());
+    }
+
+    #[test]
+    fn wall_models_turn_away_from_their_wall() {
+        // Authored facing north: the wall is on the +Z side.
+        let north = BlockType::Ladder.model_boxes()[0];
+        assert!((north.max[2] - 1.0).abs() < SHAPE_EPS && (north.min[2] - 15.0 / 16.0).abs() < SHAPE_EPS);
+        let south = BlockType::LadderSouth.model_boxes()[0];
+        assert!(south.min[2].abs() < SHAPE_EPS && (south.max[2] - 1.0 / 16.0).abs() < SHAPE_EPS);
+        let east = BlockType::LadderEast.model_boxes()[0];
+        assert!(east.min[0].abs() < SHAPE_EPS && (east.max[0] - 1.0 / 16.0).abs() < SHAPE_EPS);
+        let west = BlockType::LadderWest.model_boxes()[0];
+        assert!((west.max[0] - 1.0).abs() < SHAPE_EPS);
+    }
+
+    #[test]
+    fn model_blocks_are_partial_targetable_and_non_solid() {
+        for block in [BlockType::Torch, BlockType::WallTorchEast, BlockType::Ladder, BlockType::CrystalCluster, BlockType::DeadBush] {
+            assert!(block.is_model(), "{block:?}");
+            assert!(block.is_partial() && block.is_transparent() && !block.is_solid());
+            assert!(block.is_targetable());
+        }
+        assert!(BlockType::Ladder.is_climbable());
+        assert!(!BlockType::Torch.is_climbable());
+        assert_eq!(BlockType::Torch.light_emission(), 12);
+        // Crossed planes keep a selectable bounding box.
+        let bounds = BlockType::CrystalCluster.collision_boxes()[0];
+        assert!(bounds.max[0] - bounds.min[0] > 0.9 && bounds.max[2] - bounds.min[2] > 0.9);
+        assert_eq!(BlockType::CrystalCluster.model_boxes()[0].flat_axis(), Some(0));
+    }
+
+    #[test]
+    fn torches_and_ladders_mount_on_the_clicked_face() {
+        let torch = BlockType::Torch;
+        assert_eq!(torch.placed_block(3, Facing::North, [0.5; 3]), BlockType::Torch);
+        // face_dir 0: the new cell is on the clicked block's -X side, so the
+        // torch hangs on its +X wall and faces west.
+        assert_eq!(torch.placed_block(0, Facing::North, [0.5; 3]), BlockType::WallTorchWest);
+        assert_eq!(torch.placed_block(1, Facing::North, [0.5; 3]), BlockType::WallTorchEast);
+        assert_eq!(torch.placed_block(4, Facing::North, [0.5; 3]), BlockType::WallTorchNorth);
+        assert_eq!(torch.placed_block(5, Facing::North, [0.5; 3]), BlockType::WallTorchSouth);
+        let ladder = BlockType::Ladder;
+        assert_eq!(ladder.placed_block(1, Facing::North, [0.5; 3]), BlockType::LadderEast);
+        // On a floor a ladder faces the player.
+        assert_eq!(ladder.placed_block(3, Facing::North, [0.5; 3]), BlockType::LadderSouth);
+        assert_eq!(BlockType::CrystalCluster.placed_block(1, Facing::North, [0.5; 3]), BlockType::CrystalCluster);
+    }
+
+    #[test]
+    fn models_rest_on_their_support() {
+        let torch = BlockType::Torch;
+        assert!(torch.facing().rests_on(torch.attach(), 0, -1, 0));
+        assert!(!torch.facing().rests_on(torch.attach(), 1, 0, 0));
+        // A west-facing wall torch hangs on the block to its east.
+        let wall = BlockType::WallTorchWest;
+        assert!(wall.facing().rests_on(wall.attach(), 1, 0, 0));
+        assert!(!wall.facing().rests_on(wall.attach(), -1, 0, 0));
+        assert!(!wall.facing().rests_on(wall.attach(), 0, -1, 0));
+    }
     use crate::constants::TEXTURE_LAYERS;
 
     #[test]

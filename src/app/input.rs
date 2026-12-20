@@ -91,6 +91,15 @@ impl State {
             context,
         );
         if let Some(action) = layout.hit_test(x, y) {
+            if let Some(slider) = layout.slider(action)
+                && slider.rect.contains(x, y)
+            {
+                // Clicking anywhere on the row jumps the knob there; the
+                // button stays held to drag it (see `drag_menu_slider`).
+                self.menu_state.dragging_slider = true;
+                let fraction = crate::ui::menu::slider_fraction(slider.rect, layout.scale, x);
+                self.set_render_distance(super::settings::render_distance_at(fraction), false);
+            }
             if let Some((index, _)) = layout
                 .items
                 .iter()
@@ -159,11 +168,79 @@ impl State {
                 settings.game = self.game_options;
                 settings.save();
             }
+            // Changed by dragging or ←/→ (`step_menu_slider`); Enter steps up
+            // and wraps to the minimum.
+            MenuAction::RenderDistance => {
+                let next = self.game_options.render_distance + 1;
+                let next = if next > minerust::RENDER_DISTANCE { minerust::MIN_RENDER_DISTANCE } else { next };
+                self.set_render_distance(next, true);
+            }
             MenuAction::FocusUsername => self.menu_state.select_field(MenuField::Username),
             MenuAction::FocusServerAddress => {
                 self.menu_state.select_field(MenuField::ServerAddress)
             }
         }
+    }
+
+    /// Applies a new render distance (chunks in each direction) right away:
+    /// chunks entering the square are generated and drawn, ones leaving it
+    /// stop drawing and are unloaded past the unload margin. `save` writes
+    /// `settings.toml` (skipped mid-drag, done on release).
+    pub fn set_render_distance(&mut self, chunks: i32, save: bool) {
+        let chunks = minerust::set_render_distance(chunks);
+        if chunks != self.game_options.render_distance {
+            self.game_options.render_distance = chunks;
+            self.visible_chunk_columns_dirty = true;
+        }
+        if save {
+            let mut settings = super::settings::Settings::load();
+            settings.game = self.game_options;
+            settings.save();
+        }
+    }
+
+    /// Moves the held slider to the cursor (left button down on it).
+    pub fn drag_menu_slider(&mut self, x: f32) {
+        let layout = MenuLayout::new(
+            self.config.width,
+            self.config.height,
+            self.menu_state.screen,
+            MenuContext {
+                has_world: self.has_entered_world,
+                save_available: self.save_available,
+            },
+        );
+        let Some(slider) = layout.slider(MenuAction::RenderDistance) else {
+            self.menu_state.dragging_slider = false;
+            return;
+        };
+        let fraction = crate::ui::menu::slider_fraction(slider.rect, layout.scale, x);
+        self.set_render_distance(super::settings::render_distance_at(fraction), false);
+    }
+
+    /// Releases a held slider and saves its value.
+    pub fn release_menu_slider(&mut self) {
+        if std::mem::take(&mut self.menu_state.dragging_slider) {
+            self.set_render_distance(self.game_options.render_distance, true);
+        }
+    }
+
+    /// ←/→ on the selected slider. Returns `false` when no slider is selected.
+    pub fn step_menu_slider(&mut self, delta: i32) -> bool {
+        let layout = MenuLayout::new(
+            self.config.width,
+            self.config.height,
+            self.menu_state.screen,
+            MenuContext {
+                has_world: self.has_entered_world,
+                save_available: self.save_available,
+            },
+        );
+        if self.menu_state.selected_action(&layout) != Some(MenuAction::RenderDistance) {
+            return false;
+        }
+        self.set_render_distance(self.game_options.render_distance + delta, true);
+        true
     }
 
     fn release_game_cursor(&mut self) {
@@ -478,21 +555,6 @@ impl State {
             4
         };
 
-        if self.camera.intersects_block(px, py, pz) {
-            return None;
-        }
-
-        for player in self.remote_players.values() {
-            let player_pos = glam::Vec3::new(player.x, player.y, player.z);
-            if check_intersection(player_pos, px, py, pz) {
-                return None;
-            }
-        }
-
-        if !self.accept_line_placement(place_pos) {
-            return None;
-        }
-
         let stack = self.inventory.selected_stack()?;
         let block = minerust::item_registry()
             .get(stack.item)
@@ -500,6 +562,23 @@ impl State {
         let forward = self.camera.forward();
         let facing = minerust::Facing::from_horizontal(forward.x, forward.z);
         let block = block.placed_block(face_dir, facing, hit.local);
+
+        // Non-solid blocks (torches, ladders) may go where a player stands.
+        if block.is_solid() {
+            if self.camera.intersects_block(px, py, pz) {
+                return None;
+            }
+            for player in self.remote_players.values() {
+                let player_pos = glam::Vec3::new(player.x, player.y, player.z);
+                if check_intersection(player_pos, px, py, pz) {
+                    return None;
+                }
+            }
+        }
+
+        if !self.accept_line_placement(place_pos) {
+            return None;
+        }
 
         self.record_line_placement(place_pos);
         self.placement.cooldown = BLOCK_PLACE_REPEAT_INTERVAL;
