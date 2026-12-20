@@ -2,7 +2,7 @@
 
 # Minerust
 
-**A voxel sandbox and GPU-driven rendering engine written in Rust.**
+**A voxel sandbox with a GPU-driven, ray-traced renderer, written in Rust.**
 
 [![CI](https://github.com/B4rtekk1/Minerust/actions/workflows/ci.yml/badge.svg)](https://github.com/B4rtekk1/Minerust/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/B4rtekk1/Minerust?include_prereleases&sort=semver)](https://github.com/B4rtekk1/Minerust/releases)
@@ -10,18 +10,14 @@
 [![wgpu](https://img.shields.io/badge/wgpu-30-4C8CBF)](https://wgpu.rs/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
+<img src="docs/images/media/flythrough.gif" alt="Flying over a cherry-blossom archipelago with ray-traced water reflections" width="100%">
+
+[**Download**](https://github.com/B4rtekk1/Minerust/releases) ·
 [Features](#features) ·
 [Getting started](#getting-started) ·
 [Controls](#controls) ·
 [Documentation](#documentation) ·
 [Contributing](#contributing)
-
-</div>
-
-<div align="center">
-
-<img src="docs/images/screenshots/lake-volcano.png" alt="Zatoka z widokiem na wulkan" width="49%">
-<img src="docs/images/screenshots/painted-cliffs.png" alt="Malowane klify nad oceanem" width="49%">
 
 </div>
 
@@ -35,6 +31,61 @@ TCP multiplayer.
 > [!NOTE]
 > Minerust is experimental and under active development. Save formats,
 > rendering internals and gameplay can change between versions.
+
+## Highlights
+
+| | |
+|---|---|
+| **Ray-traced lighting** | Sun shadows, reflections, one-bounce global illumination and god rays, traced through a voxel grid with a brick distance field. |
+| **GPU-driven terrain** | Frustum and Hi-Z occlusion culling run in compute shaders and write indirect draw lists. The CPU never touches individual chunks at draw time. |
+| **23 biomes** | Deterministic, seed-based worlds: volcanoes, painted mesas, alpine ranges, cherry groves, islands, caves, rivers and more. |
+| **Streaming** | Multi-threaded, distance-prioritised generation and meshing up to a 32-chunk render distance. |
+| **A real sandbox** | Mining, building, stairs and slabs, inventory, tools with durability, saves and TCP multiplayer. |
+
+## Gallery
+
+<div align="center">
+
+<img src="docs/images/screenshots/lake-volcano.png" alt="A bay with a glowing volcano on the horizon" width="49%">
+<img src="docs/images/screenshots/painted-cliffs.png" alt="Painted cliffs above the ocean" width="49%">
+<img src="docs/images/screenshots/lake-coast.jpg" alt="A turquoise lake below desert terraces and cherry groves" width="49%">
+<img src="docs/images/screenshots/cherry-islands.jpg" alt="Cherry-blossom islets scattered across the sea" width="49%">
+<img src="docs/images/screenshots/sunset-god-rays.jpg" alt="Sunlight scattering through haze over desert hills" width="49%">
+<img src="docs/images/screenshots/moonlit-water.jpg" alt="Moon and stars over reflective water at dusk" width="49%">
+
+<sub>All captured in-game on an RTX 3050 Laptop GPU. A higher-quality
+<a href="docs/images/media/flythrough.mp4">MP4 of the fly-over</a> is in the repository.</sub>
+
+</div>
+
+## Quick start
+
+```bash
+git clone https://github.com/B4rtekk1/Minerust.git
+cd Minerust
+cargo run --release
+```
+
+Or grab a prebuilt Windows or Linux build from the
+[releases page](https://github.com/B4rtekk1/Minerust/releases), unpack it and
+run `minerust`. Details, dependencies and the dedicated server are in
+[Getting started](#getting-started).
+
+## How a frame is built
+
+```mermaid
+flowchart LR
+    A[Seed] --> B[Chunk generation<br/>background threads]
+    B --> C[Greedy / quad meshing]
+    C --> D[(GPU arenas<br/>12-byte packed quads)]
+    D --> E[Compute culling<br/>frustum + Hi-Z]
+    E --> F[Indirect draws<br/>+ depth prepass]
+    F --> G[Voxel ray tracing<br/>shadows, GI, reflections]
+    G --> H[Water, god rays,<br/>TAA, bloom]
+    H --> I[HDR composite]
+```
+
+The full pass-by-pass breakdown is in [docs/architecture.md](docs/architecture.md).
 
 ## Features
 
@@ -51,7 +102,8 @@ TCP multiplayer.
 - **PBR terrain materials** (normal, roughness and metallic maps).
 - **Water** with reflections, refraction, Fresnel, foam and underwater fog.
 - Depth prepass, procedural sky with a day/night cycle, sun and moon,
-  configurable MSAA (4×, 2×, off), HDR composite with tonemapping.
+  configurable anti-aliasing (TAA, MSAA 4×/2×, off), HDR composite with
+  tonemapping.
 - Far terrain switches to greedily merged meshes beyond 160 blocks.
 
 ### World
@@ -164,7 +216,8 @@ saved to `graphics.cfg` in the platform config directory.
 | [docs/folder-structure.md](docs/folder-structure.md) | What every folder and module contains |
 | [docs/README.md](docs/README.md) | Map of all documentation, including per-module guides in `src/*/README.md` |
 
-## Repository layout
+<details>
+<summary>Repository layout</summary>
 
 ```text
 Minerust/
@@ -185,10 +238,15 @@ Minerust/
 └── tools/         Asset generation scripts
 ```
 
+</details>
+
 ## Roadmap
 
+- [x] GPU-driven terrain with Hi-Z occlusion culling
+- [x] Ray-traced shadows, reflections and one-bounce GI
+- [x] Temporal anti-aliasing
+- [x] Saves and early TCP multiplayer
 - [ ] Half-resolution, temporally accumulated GI and reflections
-- [ ] Temporal anti-aliasing
 - [ ] LOD stitching so the 2×2×2 far mesh can be drawn
 - [ ] Crafting and furnace processing
 - [ ] Mob spawning and AI
