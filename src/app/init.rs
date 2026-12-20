@@ -135,9 +135,9 @@ impl State {
         // Instance & surface
         // ------------------------------------------------------------------ //
 
-        // Use all available backends; on Windows, wgpu will prefer DX12 over
-        // Vulkan because DX12 typically yields better frame times there.
-        let backend = wgpu::Backends::all();
+        // Use all available backends. `WGPU_BACKEND` (e.g. `dx12`, `vulkan`)
+        // restricts the choice, for drivers that crash on one of them.
+        let backend = wgpu::Backends::all().with_env();
 
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: backend,
@@ -249,6 +249,23 @@ impl State {
             })
             .await
             .expect("Failed to create GPU device");
+
+        // wgpu's default handler panics with the error text on stderr only;
+        // log it first so crash reports carry the validation message.
+        device.on_uncaptured_error(Arc::new(|error| {
+            log(LogLevel::Error, &format!("wgpu error: {error}"));
+            panic!("wgpu error: {error}");
+        }));
+        device.set_device_lost_callback(|reason, message| {
+            // `Destroyed` is the normal drop at exit.
+            if reason == wgpu::DeviceLostReason::Destroyed {
+                return;
+            }
+            log(
+                LogLevel::Error,
+                &format!("GPU device lost ({reason:?}): {message}"),
+            );
+        });
 
         // ------------------------------------------------------------------ //
         // Swap-chain (surface) configuration
