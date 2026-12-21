@@ -135,9 +135,17 @@ impl State {
         // Instance & surface
         // ------------------------------------------------------------------ //
 
-        // Use all available backends. `WGPU_BACKEND` (e.g. `dx12`, `vulkan`)
-        // restricts the choice, for drivers that crash on one of them.
-        let backend = wgpu::Backends::all().with_env();
+        // Platform-native default backend: DX12 on Windows, Metal on macOS,
+        // everything else (Linux, ...) uses all available backends.
+        // `WGPU_BACKEND` (e.g. `dx12`, `vulkan`) overrides the choice, for
+        // drivers that crash on one of them.
+        #[cfg(target_os = "windows")]
+        let default_backends = wgpu::Backends::DX12;
+        #[cfg(target_os = "macos")]
+        let default_backends = wgpu::Backends::METAL;
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let default_backends = wgpu::Backends::all();
+        let backend = default_backends.with_env();
 
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: backend,
