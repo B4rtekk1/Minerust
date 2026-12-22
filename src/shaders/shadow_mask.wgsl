@@ -19,7 +19,8 @@
 // idles beside a busy one) traces the pixel's own ray, and only on a real
 // shadow edge (coarse samples on the same surface that disagree) four more
 // rays on a rotated grid inside the pixel footprint, which replaces the
-// former per-fragment `fwidth` anti-aliasing.
+// former per-fragment `fwidth` anti-aliasing. TAA averages jittered frames
+// instead, so with it the extra rays are off (`SUPERSAMPLE_EDGES`).
 //
 // Sun rays run exactly through the near grid (`trace_sun_near`, appended
 // verbatim from terrain.wgsl by `shadow_mask_source()` in
@@ -79,6 +80,12 @@ struct RayArgs {
 @group(0) @binding(9) var<storage, read_write> ray_count: atomic<u32>;
 
 const RAYS_WORKGROUP: u32 = 64u;
+
+/// Trace four more rays per pixel on shadow edges. The renderer turns it off
+/// with TAA: the jittered frames it averages already sample the edge at
+/// different sub-pixel points, and the extra rays (0.45 ms at 1080p in a
+/// wide view) changed neither the converged image nor its flicker.
+override SUPERSAMPLE_EDGES: bool = true;
 
 /// Height field over the whole view distance (FarGrid in shadow_grid.rs):
 /// per chunk slot a tag [cx, cz, max height, 0]; per slot 80 height words:
@@ -143,10 +150,13 @@ const PREPASS_NORMALS = array<vec3<f32>, 6>(
 struct Surface {
     pos: vec3<f32>,
     normal: vec3<f32>,
-    /// World-space footprint of one pixel step along screen x / y.
+    valid: bool,
+};
+
+/// World-space footprint of one pixel step along screen x / y.
+struct Footprint {
     dx: vec3<f32>,
     dy: vec3<f32>,
-    valid: bool,
 };
 
 /// Difference towards whichever neighbour lies on the same surface (the
@@ -163,6 +173,15 @@ fn footprint(c: vec3<f32>, lo: vec4<f32>, hi: vec4<f32>) -> vec3<f32> {
     return vec3<f32>(0.0);
 }
 
+/// Footprint of the pixel whose own sample lies at `c`. Unprojects four
+/// neighbours, so only edge pixels and samples without a normal code ask.
+fn pixel_footprint(pixel: vec2<i32>, size: vec2<i32>, c: vec3<f32>) -> Footprint {
+    return Footprint(
+        footprint(c, world_at(pixel - vec2<i32>(1, 0), size), world_at(pixel + vec2<i32>(1, 0), size)),
+        footprint(c, world_at(pixel - vec2<i32>(0, 1), size), world_at(pixel + vec2<i32>(0, 1), size)),
+    );
+}
+
 fn surface_at(pixel: vec2<i32>, size: vec2<i32>) -> Surface {
     var s: Surface;
     let c = world_at(pixel, size);
@@ -171,8 +190,6 @@ fn surface_at(pixel: vec2<i32>, size: vec2<i32>) -> Surface {
         return s;
     }
     s.pos = c.xyz;
-    s.dx = footprint(c.xyz, world_at(pixel - vec2<i32>(1, 0), size), world_at(pixel + vec2<i32>(1, 0), size));
-    s.dy = footprint(c.xyz, world_at(pixel - vec2<i32>(0, 1), size), world_at(pixel + vec2<i32>(0, 1), size));
     let to_camera = uniforms.camera_pos - c.xyz;
     // The depth prepass wrote the exact face normal next to the resolved
     // depth (0 for geometry it did not draw; bits 3.. hold the material).
@@ -184,7 +201,8 @@ fn surface_at(pixel: vec2<i32>, size: vec2<i32>) -> Surface {
     }
     // Otherwise every block face is axis aligned: snap the reconstructed
     // normal to its dominant axis and point it at the camera.
-    var n = cross(s.dx, s.dy);
+    let f = pixel_footprint(pixel, size, c.xyz);
+    var n = cross(f.dx, f.dy);
     if dot(n, n) < 1e-12 {
         n = to_camera;
     }
@@ -382,9 +400,10 @@ fn traced_pixel(pixel: vec2<i32>, size: vec2<i32>, n: Neighbourhood) -> f32 {
     for (var i = 0; i < 4; i++) {
         edge = edge || (n.same[i] && n.values[i] != visibility);
     }
-    if edge && dot(s.normal, uniforms.sun_dir) > 0.0 && in_trace_range(s) {
-        let o1 = s.dx * 0.125 + s.dy * 0.375;
-        let o2 = s.dx * -0.375 + s.dy * 0.125;
+    if SUPERSAMPLE_EDGES && edge && dot(s.normal, uniforms.sun_dir) > 0.0 && in_trace_range(s) {
+        let f = pixel_footprint(pixel, size, world_at(pixel, size).xyz);
+        let o1 = f.dx * 0.125 + f.dy * 0.375;
+        let o2 = f.dx * -0.375 + f.dy * 0.125;
         visibility = (visibility
             + traced(s, o1) + traced(s, -o1)
             + traced(s, o2) + traced(s, -o2)) * 0.2;

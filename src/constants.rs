@@ -7,10 +7,12 @@ pub const CHUNK_SIZE: i32 = 16;
 pub const CAVE_CELL_SIZE: i32 = 4;
 pub const SUBCHUNK_HEIGHT: i32 = 16;
 pub const NUM_SUBCHUNKS: i32 = WORLD_HEIGHT / SUBCHUNK_HEIGHT;
-/// Maximum and default render distance in chunks. GPU buffer budgets are
-/// sized for it; the distance actually used is [`render_distance`], set
-/// from the player's settings at startup.
-pub const RENDER_DISTANCE: i32 = 32;
+/// Maximum render distance in chunks. GPU buffer budgets are sized for it;
+/// the distance actually used is [`render_distance`], set from the player's
+/// settings at startup.
+pub const RENDER_DISTANCE: i32 = if crate::MOBILE { 12 } else { 32 };
+/// Render distance in chunks until the player changes it.
+pub const DEFAULT_RENDER_DISTANCE: i32 = if crate::MOBILE { 6 } else { RENDER_DISTANCE };
 /// Smallest render distance the settings accept.
 pub const MIN_RENDER_DISTANCE: i32 = 4;
 pub const SIMULATION_DISTANCE: i32 = RENDER_DISTANCE / 2;
@@ -18,7 +20,7 @@ pub const GENERATION_DISTANCE: i32 = RENDER_DISTANCE + 2;
 pub const SEA_LEVEL: i32 = 64;
 
 static RENDER_DISTANCE_SETTING: std::sync::atomic::AtomicI32 =
-    std::sync::atomic::AtomicI32::new(RENDER_DISTANCE);
+    std::sync::atomic::AtomicI32::new(DEFAULT_RENDER_DISTANCE);
 
 /// Sets the render distance (chunks), clamped to
 /// [`MIN_RENDER_DISTANCE`]`..=`[`RENDER_DISTANCE`], and returns the value
@@ -143,7 +145,12 @@ pub const TEXTURE_LAYERS: u32 = 64;
 pub const BASE_TEXTURE_LAYERS: u32 = 56;
 
 /// Default presentation mode; selects Immediate, Mailbox, or Fifo by support.
-pub const DEFAULT_PRESENT_MODE: wgpu::PresentMode = wgpu::PresentMode::AutoNoVsync;
+/// Phones always sync to the display: frames it never shows only cost heat.
+pub const DEFAULT_PRESENT_MODE: wgpu::PresentMode = if crate::MOBILE {
+    wgpu::PresentMode::Fifo
+} else {
+    wgpu::PresentMode::AutoNoVsync
+};
 
 /// Maximum number of chunk-generation requests submitted to workers per frame.
 pub const MAX_CHUNKS_PER_FRAME: usize = 16;

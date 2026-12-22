@@ -64,6 +64,9 @@ pub mod save;
 mod shader_utils;
 
 pub use constants::*;
+/// Whether this is the light build for phones: a cheap renderer and a short
+/// render distance (the `mobile` feature, always on in the Android app).
+pub const MOBILE: bool = cfg!(feature = "mobile");
 pub use constants::{get_chunk_worker_count, get_mesh_worker_count};
 pub use core::{
     Attach, Axis, Biome, BlockBox, BlockShape, BlockType, Chunk, Facing, FoodItem, Half, ItemDefinition,

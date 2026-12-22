@@ -1,0 +1,96 @@
+plugins {
+    id 'com.android.application'
+}
+
+// ./gradlew assembleRelease -Pabis=arm64-v8a,x86_64   (x86_64: emulators)
+def abis = (findProperty('abis') ?: 'arm64-v8a').split(',').collect { it.trim() }
+def rustTargets = [
+    'arm64-v8a': 'aarch64-linux-android',
+    'x86_64'   : 'x86_64-linux-android',
+]
+def repository = rootProject.projectDir.parentFile
+def nativeLibs = layout.buildDirectory.dir('rustLibs').get().asFile
+
+android {
+    namespace 'com.minerust.game'
+    compileSdk 36
+    buildToolsVersion '36.0.0'
+    ndkVersion '29.0.14206865'
+
+    defaultConfig {
+        applicationId 'com.minerust.game'
+        // ./gradlew assembleRelease -Pbench: a second app with its own data,
+        // for benchmarks (see README.md).
+        if (project.hasProperty('bench')) {
+            applicationIdSuffix '.bench'
+        }
+        minSdk 28
+        targetSdk 36
+        versionCode 1
+        versionName '0.1.0'
+        ndk { abiFilters(*abis) }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            // Installable as it is. Replace with your own key to publish.
+            signingConfig signingConfigs.debug
+        }
+    }
+    sourceSets.main.jniLibs.srcDirs = [nativeLibs]
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    lint { checkReleaseBuilds false }
+}
+
+// The game itself: one shared library per ABI, always optimized (an
+// unoptimized build is far too slow to play). One cargo run builds all ABIs in
+// parallel and decides what is out of date.
+def triples = abis.collect { abi ->
+    def triple = rustTargets[abi]
+    if (triple == null) {
+        throw new GradleException("Unsupported ABI '$abi'; use ${rustTargets.keySet()}")
+    }
+    triple
+}
+def cargoBuild = tasks.register('cargoBuild', Exec) {
+    workingDir repository
+    def os = org.gradle.internal.os.OperatingSystem.current()
+    def host = os.isWindows() ? 'windows-x86_64' : os.isMacOsX() ? 'darwin-x86_64' : 'linux-x86_64'
+    def bin = new File(android.ndkDirectory, "toolchains/llvm/prebuilt/$host/bin")
+    def arguments = ['cargo', 'build', '--locked', '--profile', 'android',
+                     '--features', 'mobile', '--example', 'minerust_android']
+    triples.each { triple ->
+        def variable = triple.replace('-', '_')
+        def clang = new File(bin, "${triple}${android.defaultConfig.minSdk}-clang${os.isWindows() ? '.cmd' : ''}").path
+        environment "CARGO_TARGET_${variable.toUpperCase()}_LINKER", clang
+        environment "CC_$variable", clang
+        environment "AR_$variable", new File(bin, "llvm-ar${os.isWindows() ? '.exe' : ''}").path
+        arguments.addAll(['--target', triple])
+    }
+    commandLine arguments
+}
+def copyRust = tasks.register('copyRust', Sync) {
+    dependsOn cargoBuild
+    abis.eachWithIndex { abi, i ->
+        from(new File(repository, "target/${triples[i]}/android/examples")) {
+            include 'libminerust_android.so'
+            into abi
+        }
+    }
+    into nativeLibs
+}
+
+// Only the files android/native/lib.rs unpacks. Third-party texture packs
+// from assets/ must not end up in the APK.
+def gameAssets = tasks.register('gameAssets', Copy) {
+    from(new File(repository, 'assets')) {
+        include 'textures.png', 'blocks.json', 'items.json'
+    }
+    into layout.buildDirectory.dir('gameAssets')
+}
+android.sourceSets.main.assets.srcDirs = [layout.buildDirectory.dir('gameAssets').get().asFile]
+
+tasks.named('preBuild') { dependsOn copyRust, gameAssets }

@@ -125,40 +125,6 @@ impl SavedWorld {
         generator_version: GeneratorVersion,
         generation: GenerationConfig,
     ) -> Self {
-        let mut saved_chunks = Vec::new();
-
-        for (&(cx, cz), chunk) in chunks.iter() {
-            if !chunk.player_modified {
-                continue;
-            }
-
-            let mut saved_subchunks = HashMap::new();
-            for (sy, subchunk) in chunk.subchunks.iter().enumerate() {
-                // Check if subchunk is actually modified or just empty
-                if subchunk.is_empty {
-                    continue;
-                }
-
-                let mut blocks = Vec::with_capacity(
-                    CHUNK_SIZE as usize * SUBCHUNK_HEIGHT as usize * CHUNK_SIZE as usize,
-                );
-                for lx in 0..CHUNK_SIZE as usize {
-                    for ly in 0..SUBCHUNK_HEIGHT as usize {
-                        for lz in 0..CHUNK_SIZE as usize {
-                            blocks.push(subchunk.get_block(lx as i32, ly as i32, lz as i32));
-                        }
-                    }
-                }
-                saved_subchunks.insert(sy as u8, blocks);
-            }
-
-            saved_chunks.push(SavedChunk {
-                cx,
-                cz,
-                subchunks: saved_subchunks,
-            });
-        }
-
         SavedWorld {
             seed,
             generator_version,
@@ -169,13 +135,61 @@ impl SavedWorld {
             player_yaw: player_rot.0,
             player_pitch: player_rot.1,
             inventory: SavedInventory::from_inventory(inventory, crate::item_registry()),
-            chunks: saved_chunks,
+            chunks: saved_chunks(chunks),
         }
+    }
+
+    /// Also saves the player's edits in columns that are not loaded
+    /// (`World::unloaded_edits`).
+    pub fn add_chunks<S: std::hash::BuildHasher>(
+        &mut self,
+        chunks: &HashMap<(i32, i32), crate::chunk::Chunk, S>,
+    ) {
+        self.chunks.extend(saved_chunks(chunks));
     }
 }
 
+/// The player-modified columns among `chunks`.
+fn saved_chunks<S: std::hash::BuildHasher>(
+    chunks: &HashMap<(i32, i32), crate::chunk::Chunk, S>,
+) -> Vec<SavedChunk> {
+    let mut saved_chunks = Vec::new();
+
+    for (&(cx, cz), chunk) in chunks.iter() {
+        if !chunk.player_modified {
+            continue;
+        }
+
+        let mut saved_subchunks = HashMap::new();
+        for (sy, subchunk) in chunk.subchunks.iter().enumerate() {
+            // Check if subchunk is actually modified or just empty
+            if subchunk.is_empty {
+                continue;
+            }
+
+            let mut blocks = Vec::with_capacity(
+                CHUNK_SIZE as usize * SUBCHUNK_HEIGHT as usize * CHUNK_SIZE as usize,
+            );
+            for lx in 0..CHUNK_SIZE as usize {
+                for ly in 0..SUBCHUNK_HEIGHT as usize {
+                    for lz in 0..CHUNK_SIZE as usize {
+                        blocks.push(subchunk.get_block(lx as i32, ly as i32, lz as i32));
+                    }
+                }
+            }
+            saved_subchunks.insert(sy as u8, blocks);
+        }
+
+        saved_chunks.push(SavedChunk {
+            cx,
+            cz,
+            subchunks: saved_subchunks,
+        });
+    }
+    saved_chunks
+}
+
 pub fn save_world<P: AsRef<Path>>(path: P, world: &SavedWorld) -> Result<(), String> {
-    let mut file = File::create(path).map_err(|e| format!("Could not create file: {}", e))?;
     let encoded = postcard::to_stdvec(world)
         .map_err(|e| format!("Serialization error: {}", e))?;
     let mut output = Vec::with_capacity(SAVE_MAGIC.len() + 4 + encoded.len());
@@ -188,7 +202,15 @@ pub fn save_world<P: AsRef<Path>>(path: P, world: &SavedWorld) -> Result<(), Str
         output.push(world.generation.quality.as_u8());
     }
     output.extend_from_slice(&encoded);
+    // Written next to the old save and swapped in once complete: a phone may
+    // kill the game while it saves in the background.
+    let path = path.as_ref();
+    let partial = path.with_extension("partial.minerust");
+    let mut file =
+        File::create(&partial).map_err(|e| format!("Could not create file: {}", e))?;
     file.write_all(&output)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&partial, path))
         .map_err(|e| format!("Could not write save file: {}", e))
 }
 

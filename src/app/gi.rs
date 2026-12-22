@@ -13,15 +13,15 @@
 //! `reflect_temporal`). The terrain shading pass reads the result and cache through
 //! [`Gi::terrain_bind_group`] (group 3 of the terrain pipelines).
 //!
-//! Memory at 1080p (960×540 samples): about 46 MB of half-resolution targets
+//! Memory at 1080p (960×540 samples): about 38 MB of half-resolution targets
 //! plus a 2×2×2-block world-space cache.
 
 use bytemuck::{Pod, Zeroable};
 use minerust::render::shadow_grid::{ShadowGrid, gi_source};
 
 const WORKGROUP: u32 = 8;
-/// Face plane, depth and material layer per sample.
-const GEOMETRY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
+/// Face plane, depth and material layer per sample (`pack_geometry`).
+const GEOMETRY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Uint;
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// ReSTIR reservoir: emitter point and contribution weight W.
 const RESERVOIR_POINT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
@@ -33,6 +33,10 @@ const CACHE_SPACING: f32 = 2.0;
 const CACHE_WORKGROUP: u32 = 4;
 /// À-trous steps (half-resolution pixels), one pass each.
 const ATROUS_STEPS: [i32; 3] = [1, 2, 4];
+
+/// First of the five timestamp slots ending the GI parts after the trace:
+/// ReSTIR, temporal, à-trous, reflections, cache (`GpuTimestampProfiler`).
+const TIMESTAMP_PARTS: u32 = 28;
 
 /// `GiParams` in gi.wgsl.
 #[repr(C)]
@@ -210,7 +214,16 @@ impl Gi {
             label: Some("Terrain GI Layout"),
             entries: &[
                 unfilterable_texture(0),
-                unfilterable_texture(1),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -607,6 +620,8 @@ impl Gi {
 
     /// Uploads this frame's parameters and records the GI passes. Must run
     /// after the depth resolve and before the terrain shading pass.
+    /// `timestamps` are the slots for the start and end of the ray trace;
+    /// the later parts end at `TIMESTAMP_PARTS`.
     pub fn encode(
         &mut self,
         queue: &wgpu::Queue,
@@ -648,22 +663,25 @@ impl Gi {
             self.targets.size[1].div_ceil(WORKGROUP),
         ];
         let set = &self.targets.groups[self.parity()];
-        let mut first_pass = true;
+        // The first pass starts the GI interval; the last pass of each part
+        // ends that part's (`GpuFrameProfile::gi_parts_ms`).
+        let mut begin = timestamps.map(|(_, begin, _)| begin);
         let mut run = |encoder: &mut wgpu::CommandEncoder,
                        label: &str,
                        pipeline: &wgpu::ComputePipeline,
                        bind_group: &wgpu::BindGroup,
-                       groups: [u32; 2]| {
-            let start = std::mem::take(&mut first_pass);
+                       groups: [u32; 2],
+                       end: Option<u32>| {
+            let begin = std::mem::take(&mut begin);
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(label),
-                timestamp_writes: timestamps.filter(|_| start).map(|(query_set, start, _)| {
-                    wgpu::ComputePassTimestampWrites {
+                timestamp_writes: timestamps
+                    .filter(|_| begin.is_some() || end.is_some())
+                    .map(|(query_set, _, _)| wgpu::ComputePassTimestampWrites {
                         query_set,
-                        beginning_of_pass_write_index: Some(start),
-                        end_of_pass_write_index: None,
-                    }
-                }),
+                        beginning_of_pass_write_index: begin,
+                        end_of_pass_write_index: end,
+                    }),
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bind_group, &[]);
@@ -680,6 +698,7 @@ impl Gi {
             &self.trace_pipeline,
             &set.trace,
             trace_groups,
+            timestamps.map(|(_, _, end)| end),
         );
         run(
             encoder,
@@ -687,6 +706,7 @@ impl Gi {
             &self.restir_spatial_pipeline,
             &set.restir_spatial,
             groups,
+            None,
         );
         run(
             encoder,
@@ -694,6 +714,7 @@ impl Gi {
             &self.restir_final_pipeline,
             &set.restir_final,
             groups,
+            Some(TIMESTAMP_PARTS),
         );
         run(
             encoder,
@@ -701,6 +722,7 @@ impl Gi {
             &self.temporal_pipeline,
             &set.temporal,
             groups,
+            Some(TIMESTAMP_PARTS + 1),
         );
         for (i, bind_group) in set.atrous.iter().enumerate() {
             let last = i + 1 == set.atrous.len();
@@ -710,6 +732,7 @@ impl Gi {
                 if last { &self.atrous_final_pipeline } else { &self.atrous_pipeline },
                 bind_group,
                 groups,
+                last.then_some(TIMESTAMP_PARTS + 2),
             );
         }
         run(
@@ -718,6 +741,7 @@ impl Gi {
             &self.reflect_trace_pipeline,
             &set.reflect_trace,
             groups,
+            None,
         );
         run(
             encoder,
@@ -725,6 +749,7 @@ impl Gi {
             &self.reflect_temporal_pipeline,
             &set.reflect_temporal,
             groups,
+            Some(TIMESTAMP_PARTS + 3),
         );
         let cache_groups = [
             CACHE_SIZE[0].div_ceil(CACHE_WORKGROUP),
@@ -733,10 +758,10 @@ impl Gi {
         ];
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("GI Irradiance Cache Update"),
-            timestamp_writes: timestamps.map(|(query_set, _, end)| wgpu::ComputePassTimestampWrites {
+            timestamp_writes: timestamps.map(|(query_set, _, _)| wgpu::ComputePassTimestampWrites {
                 query_set,
                 beginning_of_pass_write_index: None,
-                end_of_pass_write_index: Some(end),
+                end_of_pass_write_index: Some(TIMESTAMP_PARTS + 4),
             }),
         });
         pass.set_pipeline(&self.cache_pipeline);

@@ -7,7 +7,7 @@ use winit::{
     dpi::PhysicalPosition,
     event::{DeviceEvent, ElementState, Event, KeyEvent, MouseScrollDelta, WindowEvent},
     event_loop::{ControlFlow, EventLoop},
-    keyboard::{KeyCode, PhysicalKey},
+    keyboard::{Key, KeyCode, PhysicalKey},
     window::{CursorGrabMode, Fullscreen, Window},
 };
 
@@ -18,6 +18,8 @@ use super::performance::process_cpu_time_ms;
 use super::render::RenderError;
 use super::server::run_dedicated_server;
 use super::state::State;
+#[cfg(target_os = "android")]
+use winit::keyboard::NamedKey;
 
 /// Creates the event loop, preferring X11 (XWayland) over native Wayland on
 /// Linux machines running the NVIDIA driver.
@@ -361,27 +363,52 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    // Build the window. On failure, log the error and return it instead
-    // of panicking so the caller can handle it gracefully.
+    run_client(event_loop, args.seed)
+}
+
+/// Runs the game on Android, where the system starts it with an activity
+/// instead of a command line.
+#[cfg(target_os = "android")]
+pub fn run_android_game(
+    app: winit::platform::android::activity::AndroidApp,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use winit::platform::android::EventLoopBuilderExtAndroid;
+    super::lifecycle::set_android_app(app.clone());
+    run_client(EventLoop::builder().with_android_app(app).build()?, None)
+}
+
+/// Opens the game window and creates everything drawn in it.
+#[allow(deprecated)] // `run` below needs the loop's own `create_window`.
+fn open_window(
+    create: impl FnOnce(winit::window::WindowAttributes) -> Result<Window, winit::error::OsError>,
+) -> Result<State, winit::error::OsError> {
     let window_attributes = Window::default_attributes()
         .with_title("Minerust")
         .with_inner_size(winit::dpi::LogicalSize::new(1280, 720))
         .with_transparent(true)
         // Start the window in borderless fullscreen on the current monitor.
         .with_fullscreen(Some(Fullscreen::Borderless(None)));
-
-    let window = match event_loop.create_window(window_attributes) {
-        Ok(w) => w,
-        Err(e) => {
-            log(LogLevel::Error, &format!("Failed to create window: {}", e));
-            return Err(Box::new(e) as Box<dyn std::error::Error>);
-        }
-    };
+    let window = create(window_attributes)
+        .inspect_err(|e| log(LogLevel::Error, &format!("Failed to create window: {}", e)))?;
 
     // `State::new` is async (wgpu adapter/device requests are futures), but
     // the rest of the game is synchronous; `pollster::block_on` bridges them
     // without pulling in a full async runtime for the client path.
-    let mut state = pollster::block_on(State::new(window));
+    Ok(pollster::block_on(State::new(window)))
+}
+
+/// The windowed game: runs until the player quits. `seed` skips the menu.
+fn run_client(
+    event_loop: EventLoop<()>,
+    seed: Option<u32>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // On Android the window only exists between `Resumed` and `Suspended`
+    // (see the handlers of those events).
+    let mut state = if cfg!(target_os = "android") {
+        None
+    } else {
+        Some(open_window(|attributes| event_loop.create_window(attributes))?)
+    };
 
     event_loop
         .run(move |event, elwt| {
@@ -389,6 +416,40 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
             // batch of OS events and we can request a redraw every frame.
             // Switched to `WaitUntil` when idle (see `AboutToWait` handler).
             elwt.set_control_flow(ControlFlow::Poll);
+
+            // ── Android: app shown and hidden ─────────────────────────────── //
+            #[cfg(target_os = "android")]
+            match event {
+                Event::Resumed => {
+                    match &mut state {
+                        Some(state) => state.resume_surface(),
+                        None => match open_window(|attributes| elwt.create_window(attributes)) {
+                            Ok(new) => state = Some(new),
+                            Err(_) => elwt.exit(),
+                        },
+                    }
+                    if let Some(state) = &state {
+                        state.window.request_redraw();
+                    }
+                    return;
+                }
+                Event::Suspended => {
+                    if let Some(state) = &mut state {
+                        state.suspend();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+            let Some(state) = state.as_mut() else {
+                elwt.set_control_flow(ControlFlow::Wait);
+                return;
+            };
+            if state.surface.is_none() {
+                // Hidden: nothing to draw until the app is resumed.
+                elwt.set_control_flow(ControlFlow::Wait);
+                return;
+            }
 
             match event {
                 // ── Window resized ────────────────────────────────────────── //
@@ -408,7 +469,7 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
                     // MINERUST_AUTOSTART=<seed> enters a fixed world straight
                     // away, for reproducible profiling and benchmarks.
                     if !state.has_entered_world && state.game_state == GameState::Menu {
-                        if let Some(seed) = args.seed.or_else(|| std::env::var("MINERUST_AUTOSTART")
+                        if let Some(seed) = seed.or_else(|| std::env::var("MINERUST_AUTOSTART")
                             .ok()
                             .and_then(|s| s.parse::<u32>().ok()))
                         {
@@ -438,6 +499,8 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
                     let frame_start = Instant::now();
 
                     // Run game logic (camera, physics, chunk uploads, networking).
+                    #[cfg(feature = "mobile")]
+                    state.update_touch();
                     state.bench_before_frame();
                     state.update();
                     state.bench_pin_camera();
@@ -494,8 +557,44 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
 
                     // Uncapped gameplay requests the next frame immediately;
                     // capped states are paced from `AboutToWait` instead.
-                    if frame_interval(&state).is_none() {
+                    if frame_interval(state).is_none() {
                         state.window.request_redraw();
+                    }
+                }
+
+                // ── Touch input ───────────────────────────────────────────── //
+                #[cfg(feature = "mobile")]
+                Event::WindowEvent {
+                    event: WindowEvent::Touch(touch),
+                    ..
+                } => {
+                    state.handle_touch(touch);
+                    if state.menu_state.quit_requested {
+                        elwt.exit();
+                    }
+                }
+
+                // ── Android's back button ─────────────────────────────────── //
+                #[cfg(target_os = "android")]
+                Event::WindowEvent {
+                    event:
+                        WindowEvent::KeyboardInput {
+                            event:
+                                KeyEvent {
+                                    logical_key: Key::Named(NamedKey::BrowserBack),
+                                    state: key_state,
+                                    repeat: false,
+                                    ..
+                                },
+                            ..
+                        },
+                    ..
+                } => {
+                    if key_state == ElementState::Pressed {
+                        state.handle_back_button();
+                        if state.menu_state.quit_requested {
+                            elwt.exit();
+                        }
                     }
                 }
 
@@ -516,6 +615,7 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
                                     state: key_state,
                                     repeat,
                                     text,
+                                    logical_key,
                                     ..
                                 },
                             ..
@@ -541,7 +641,12 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
                         && !menu_edit_shortcut
                         && state.menu_state.is_editing()
                     {
-                        if let Some(ref txt) = text {
+                        // Android reports the character only as the key.
+                        let text = text.as_deref().or(match &logical_key {
+                            Key::Character(text) if cfg!(target_os = "android") => Some(text),
+                            _ => None,
+                        });
+                        if let Some(txt) = text {
                             for ch in txt.chars() {
                                 state.menu_state.handle_char(ch);
                             }
@@ -674,13 +779,7 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
 
                             Action::Pause if pressed => {
                                 // Pause without disconnecting the active world.
-                                state.menu_state.open_screen(MenuScreen::Pause);
-                                state.game_state = GameState::Menu;
-                                state.mouse_captured = false;
-                                state.input = Default::default();
-                                state.digging = Default::default();
-                                let _ = state.window.set_cursor_grab(CursorGrabMode::None);
-                                state.window.set_cursor_visible(true);
+                                state.open_pause_menu();
                             }
 
                             Action::Fullscreen if pressed => {
@@ -932,7 +1031,7 @@ pub fn run_game() -> Result<(), Box<dyn std::error::Error>> {
                 // ~30 fps, so a static screen does not keep the GPU at 100 %.
                 // The redraw is requested only once the frame deadline has
                 // passed; otherwise the loop sleeps until it.
-                Event::AboutToWait => match frame_interval(&state) {
+                Event::AboutToWait => match frame_interval(state) {
                     Some(interval) => {
                         let deadline = state.last_redraw + interval;
                         if Instant::now() >= deadline {

@@ -330,7 +330,17 @@ pub enum MenuAction {
 }
 
 /// The help content shown on the controls screen.
-pub const CONTROLS: &[&str] = &[
+pub const CONTROLS: &[&str] = if minerust::MOBILE { TOUCH_CONTROLS } else { KEYBOARD_CONTROLS };
+const TOUCH_CONTROLS: &[&str] = &[
+    "LEFT THUMB     Move (push far to sprint)",
+    "DRAG           Look around",
+    "TAP            Place block",
+    "HOLD           Mine block",
+    "ARROW UP / DOWN     Jump / sneak",
+    "TAP HOTBAR     Select slot",
+    "INVENTORY: HOLD SLOT     Take half",
+];
+const KEYBOARD_CONTROLS: &[&str] = &[
     "W A S D     Move",
     "SPACE       Jump",
     "SHIFT       Sprint",
@@ -406,7 +416,7 @@ impl MenuLayout {
     pub fn new(width: u32, height: u32, screen: MenuScreen, context: MenuContext) -> Self {
         let w = width as f32;
         let h = height as f32;
-        let labels: Vec<(Option<MenuAction>, MenuItemKind, bool, String)> = match screen {
+        let mut labels: Vec<(Option<MenuAction>, MenuItemKind, bool, String)> = match screen {
             MenuScreen::Main => {
                 let mut items = Vec::new();
                 if context.has_world {
@@ -585,11 +595,33 @@ impl MenuLayout {
                 items
             }
         };
+        if minerust::MOBILE {
+            // Options of effects the light renderer does not have.
+            labels.retain(|(action, ..)| {
+                !matches!(
+                    action,
+                    Some(
+                        MenuAction::ToggleRenderMode
+                            | MenuAction::ToggleWater
+                            | MenuAction::CycleAntiAliasing
+                            | MenuAction::ToggleFog
+                            | MenuAction::ToggleShadows
+                            | MenuAction::ToggleReflectionDistance
+                    )
+                )
+            });
+        }
+        // Phones have small, very dense screens: rows grow with them.
+        let max_scale = if minerust::MOBILE { 3.0 } else { 1.3 };
         let base_height = labels.len() as f32 * 56.0 + 116.0;
-        let height_scale = (((h - 32.0).max(1.0) / base_height).min(1.3)).max(0.68);
-        let width_scale = (((w - 48.0).max(1.0) / 360.0).min(1.3)).max(0.58);
+        let height_scale = (((h - 32.0).max(1.0) / base_height).min(max_scale)).max(0.68);
+        let width_scale = (((w - 48.0).max(1.0) / 360.0).min(max_scale)).max(0.58);
         let scale = height_scale.min(width_scale);
-        let panel_w = (h * 0.58).clamp(420.0, 640.0).min(w.max(1.0));
+        let panel_w = if minerust::MOBILE {
+            (500.0 * scale).min((w - 16.0).max(1.0))
+        } else {
+            (h * 0.58).clamp(420.0, 640.0).min(w.max(1.0))
+        };
         let padding = (24.0 * scale).min(panel_w * 0.08);
         let row_h = 48.0 * scale;
         let gap = 8.0 * scale;

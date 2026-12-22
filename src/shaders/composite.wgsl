@@ -80,6 +80,14 @@ var<private> uvs: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
     vec2<f32>(0.0, -1.0)
 );
 
+/// The 2×2 shaft texels around `uv` (see god_rays_apply.wgsl).
+fn gather_god_rays(uv: vec2<f32>) -> ShaftTexels {
+    return ShaftTexels(
+        textureGather(0, god_rays_texture, bloom_sampler, uv),
+        textureGather(3, god_rays_texture, bloom_sampler, uv),
+    );
+}
+
 fn sample_scene(uv: vec2<f32>) -> vec3<f32> {
     return textureSampleLevel(scene_texture, composite_sampler, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
 }

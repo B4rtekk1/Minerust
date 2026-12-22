@@ -161,13 +161,16 @@ pub fn create_texture_atlas_optimized(
     // The Minecraft PBR loader supplies albedo and material layers directly.
     // Plain PNG/cache/procedural inputs are augmented by the derived PBR fallback.
     let with_pbr;
-    let atlas_data = if atlas_data.len() == albedo_bytes * 4 {
+    let atlas_data = if minerust::MOBILE {
+        // The light renderer only reads the colours.
+        &atlas_data[..albedo_bytes]
+    } else if atlas_data.len() == albedo_bytes * 4 {
         atlas_data
     } else {
         with_pbr = minerust::texture::build_pbr_layers(atlas_data, atlas_width);
         with_pbr.as_slice()
     };
-    let total_layers = MATERIAL_LAYER_COUNT;
+    let total_layers = if minerust::MOBILE { TEXTURE_LAYERS } else { MATERIAL_LAYER_COUNT };
 
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Texture Atlas"),

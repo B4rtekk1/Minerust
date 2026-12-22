@@ -15,59 +15,11 @@ use crate::logger::{LogLevel, log};
 use crate::ui::menu::{GameState, MenuState};
 use minerust::chunk_loader::ChunkLoader;
 use minerust::{
-    Camera, DiggingState, IndirectBufferBudget, IndirectManager, InputState, OutlineVertex,
-    SEA_LEVEL, Uniforms, Vertex, WORLD_HEIGHT, World, build_crosshair,
+    Camera, DiggingState, IndirectBufferBudget, IndirectManager, InputState, SEA_LEVEL,
+    Uniforms, Vertex, WORLD_HEIGHT, World, build_crosshair,
 };
 
-use super::state::{State, depth_resolve_source};
-
-fn create_menu_background_texture(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-) -> (wgpu::Texture, wgpu::TextureView) {
-    let image = image::load_from_memory(include_bytes!("../../assets/menu.png"))
-        .expect("Failed to decode assets/menu.png")
-        .to_rgba8();
-    let (width, height) = image.dimensions();
-
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Menu Background Texture"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        image.as_raw(),
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(4 * width),
-            rows_per_image: Some(height),
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
-
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    (texture, view)
-}
+use super::state::State;
 
 /// Converts an array of six frustum planes from `glam::Vec4` into
 /// a plain `[[f32; 4]; 6]` that can be sent directly to a GPU buffer.
@@ -143,7 +95,11 @@ impl State {
         let default_backends = wgpu::Backends::DX12;
         #[cfg(target_os = "macos")]
         let default_backends = wgpu::Backends::METAL;
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        // Vertex shaders read storage buffers, which many phones' OpenGL
+        // drivers do not allow.
+        #[cfg(target_os = "android")]
+        let default_backends = wgpu::Backends::VULKAN;
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
         let default_backends = wgpu::Backends::all();
         let backend = default_backends.with_env();
 
@@ -211,7 +167,8 @@ impl State {
         if adapter_features.contains(wgpu::Features::INDIRECT_FIRST_INSTANCE) {
             requested_features |= wgpu::Features::INDIRECT_FIRST_INSTANCE;
             log(LogLevel::Info, "Adapter supports INDIRECT_FIRST_INSTANCE");
-        } else {
+        } else if !minerust::MOBILE {
+            // The light renderer issues direct draws, which always allow it.
             panic!("Packed terrain vertex pulling requires INDIRECT_FIRST_INSTANCE");
         }
 
@@ -229,7 +186,9 @@ impl State {
         if adapter_features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES) {
             requested_features |= wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
         }
-        let supports_timestamp_queries = adapter_features.contains(wgpu::Features::TIMESTAMP_QUERY);
+        // (The light renderer has no passes worth timing separately.)
+        let supports_timestamp_queries =
+            !minerust::MOBILE && adapter_features.contains(wgpu::Features::TIMESTAMP_QUERY);
         if supports_timestamp_queries {
             requested_features |= wgpu::Features::TIMESTAMP_QUERY;
             log(LogLevel::Info, "Adapter supports TIMESTAMP_QUERY");
@@ -289,18 +248,21 @@ impl State {
             .find(|f| f.is_srgb())
             .unwrap_or(surface_caps.formats[0]);
 
-        // The scene is rendered in linear half-float HDR and tone-mapped to
-        // the surface by the composite pass.
-        let hdr_format = wgpu::TextureFormat::Rgba16Float;
-
         let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, // TEMP-CAPTURE
+            // TEMP-CAPTURE: COPY_SRC, where the surface allows it.
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | (surface_caps.usages & wgpu::TextureUsages::COPY_SRC),
             format: surface_format,
             width: size.width,
             height: size.height,
             // Prefer Immediate, then Mailbox, then Fifo according to support.
             // In particular, Wayland surfaces may not support Immediate.
-            present_mode: minerust::DEFAULT_PRESENT_MODE,
+            // Benchmarks can lift the display's frame rate limit.
+            present_mode: if std::env::var("MINERUST_PRESENT").is_ok_and(|v| v == "novsync") {
+                wgpu::PresentMode::AutoNoVsync
+            } else {
+                minerust::DEFAULT_PRESENT_MODE
+            },
             // A game window must never expose the desktop through its
             // swap-chain. Prefer an opaque compositor surface; premultiplied
             // alpha occasionally makes the whole window translucent on Windows.
@@ -317,13 +279,9 @@ impl State {
         surface.configure(&device, &config);
 
         // ------------------------------------------------------------------ //
-        // MSAA & depth textures
+        // Settings
         // ------------------------------------------------------------------ //
 
-        // 4× MSAA reduces aliasing on geometry edges with a reasonable
-        // memory/bandwidth cost.  All color render passes write to the MSAA
-        // texture; it is resolved to the swap-chain image at the end of each
-        // frame.
         // Player settings (`settings.toml`). The render distance must be set
         // before the world and chunk loader are created below.
         let settings = super::settings::Settings::load();
@@ -337,87 +295,13 @@ impl State {
         let game_options = settings.game;
         minerust::set_render_distance(game_options.render_distance);
         let keybinds = super::keybinds::Keybinds::load();
-        let requested_samples = graphics.anti_aliasing.sample_count();
-        let samples_supported = |format: wgpu::TextureFormat| {
-            adapter
-                .get_texture_format_features(format)
-                .flags
-                .sample_count_supported(requested_samples)
-        };
-        // 1 and 4 are always available; other counts depend on the adapter
-        // (and on TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES being enabled).
-        let msaa_sample_count = if matches!(requested_samples, 1 | 4)
-            || (device
-                .features()
-                .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
-                && samples_supported(hdr_format)
-                && samples_supported(wgpu::TextureFormat::Depth32Float))
-        {
-            requested_samples
-        } else {
-            log(
-                LogLevel::Warning,
-                &format!("{requested_samples}x MSAA is not supported here; using 4x"),
-            );
-            4
-        };
 
-        // A multisampled Depth32Float texture is used for all geometry passes
-        // (terrain, water, sun, sky).  A separate single-sampled depth texture
-        // is used for SSR so that the water shader can sample the opaque scene
-        // depth at full precision.
-        let depth_texture = Self::create_depth_texture(&device, &config, msaa_sample_count);
-        let normal_target = Self::create_normal_target(&device, &config, msaa_sample_count);
-        let msaa_texture_view =
-            Self::create_msaa_texture(&device, &config, hdr_format, msaa_sample_count);
-
-        // ------------------------------------------------------------------ //
-        // Shader compilation
-        // ------------------------------------------------------------------ //
-
-        // All shaders are embedded at compile time via `include_str!` so no
-        // file-system access is required at runtime.
-
-        /// Compiles a WGSL shader from a string literal embedded in the binary.
-        // (macro-like helper used only inside this function for brevity)
-        let hiz_shader = minerust::render::shader::create_shader_module(&device, wgpu::ShaderModuleDescriptor {
-            label: Some("Hi-Z Shader"),
-            // Downsamples the depth buffer into a mip chain for GPU occlusion culling.
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/hiz.wgsl").into()),
-        });
-        let terrain_shader = minerust::render::shader::create_shader_module(&device, wgpu::ShaderModuleDescriptor {
-            label: Some("Terrain Shader"),
-            // Main opaque geometry pass: texture atlas lookup and lighting.
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/terrain.wgsl").into()),
-        });
-        let water_shader = minerust::render::shader::create_shader_module(&device, wgpu::ShaderModuleDescriptor {
-            label: Some("Water Shader"),
-            // Translucent water pass: SSR, refraction and Fresnel blend.
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/water.wgsl").into()),
-        });
         let ui_shader = minerust::render::shader::create_shader_module(&device, wgpu::ShaderModuleDescriptor {
             label: Some("UI Shader"),
             // Renders flat UI geometry (crosshair, hotbar) in screen space with
             // alpha blending; no depth test.
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/ui.wgsl").into()),
         });
-        let outline_shader = minerust::render::shader::create_shader_module(&device, wgpu::ShaderModuleDescriptor {
-            label: Some("Outline Shader"),
-            // Draws the targeted block outline in world space.
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/outline.wgsl").into()),
-        });
-        let sun_shader = minerust::render::shader::create_shader_module(&device, wgpu::ShaderModuleDescriptor {
-            label: Some("Sun Shader"),
-            // Renders the sun / moon disc billboard oriented toward the camera.
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/sun.wgsl").into()),
-        });
-        let sky_shader = minerust::render::shader::create_shader_module(&device, wgpu::ShaderModuleDescriptor {
-            label: Some("Sky Shader"),
-            // Procedural sky dome rendered at the far plane; uses
-            // `LessEqual` depth compare so it appears behind all geometry.
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/sky.wgsl").into()),
-        });
-
         // ------------------------------------------------------------------ //
         // Uniform buffer
         // ------------------------------------------------------------------ //
@@ -447,7 +331,7 @@ impl State {
                 rain_factor: 0.0,
                 sky_visibility: 1.0,
                 menu_blur: 1.0,
-                fog_far: if game_options.fog { (minerust::render_distance() * minerust::CHUNK_SIZE) as f32 } else { 0.0 },
+                fog_far: game_options.fog_far(),
                 reflection_distance: (minerust::render_distance() * minerust::CHUNK_SIZE) as f32 * 0.5,
                 render_radius: minerust::render_distance() as f32,
                 _reflection_padding: [0.0; 2],
@@ -479,330 +363,6 @@ impl State {
             anisotropy_clamp: 1,
             ..Default::default()
         });
-        // Bilinear at every level: material layers (normals, roughness,
-        // emission, details) must not snap between texels like the albedo.
-        // One filtered fetch replaces four `textureLoad`s and a manual lerp.
-        let material_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("Material Sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            anisotropy_clamp: 1,
-            ..Default::default()
-        });
-
-        // ------------------------------------------------------------------ //
-        // Bind group layouts
-        // ------------------------------------------------------------------ //
-
-        // Layout shared by the terrain, sky, and sun pipelines.
-        // Bindings:
-        //   0 – Uniforms (vertex + fragment)
-        //   1 – Texture atlas array (fragment)
-        //   2 – Atlas sampler (fragment)
-        let uniform_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("uniform_bind_group_layout"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX
-                            | wgpu::ShaderStages::FRAGMENT
-                            | wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2Array,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                    // 3 – Voxel sun-shadow occupancy bits (fragment)
-                    // 4 – Shadow grid header and slot table (fragment; the
-                    //     vertex stage reads baked model quads from it)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 4,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // 5 – Bilinear material sampler (fragment)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 5,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
-            });
-        let shadow_grid = minerust::render::shadow_grid::ShadowGrid::new(&device);
-
-        // ------------------------------------------------------------------ //
-        // SSR (Screen-Space Reflections) targets
-        // ------------------------------------------------------------------ //
-
-        // Resolve opaque color for water refraction/reflection and create the
-        // full-resolution depth pyramid used by realistic screen-space reflections.
-        let (ssr_color_texture, ssr_color_view) =
-            super::resize::create_ssr_targets(&device, &config, hdr_format);
-        let (ssr_hiz_texture, ssr_hiz_view, ssr_hiz_mips, ssr_hiz_size) =
-            super::resize::create_ssr_hiz_targets(&device, &config);
-        // Deferred sun shadows, traced from the resolved depth above.
-        let shadow_mask = super::shadow_mask::ShadowMask::new(
-            &device,
-            &config,
-            &uniform_buffer,
-            &ssr_hiz_view,
-            &shadow_grid,
-        );
-        // Deferred GI, traced from the same resolved depth.
-        let gi = super::gi::Gi::new(
-            &device,
-            &config,
-            &super::gi::GiInputs {
-                uniform_buffer: &uniform_buffer,
-                resolved_depth: &ssr_hiz_view,
-                shadow_grid: &shadow_grid,
-                texture_atlas: &texture_view,
-                texture_sampler: &texture_sampler,
-            },
-        );
-
-        // Keep the existing nearest-neighbor sampling of opaque scene color.
-        let ssr_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("SSR Sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
-
-        // ------------------------------------------------------------------ //
-        // Water bind group layout & bind group
-        // ------------------------------------------------------------------ //
-
-        // Extends the base uniform/atlas layout with SSR bindings:
-        //   8 – SSR color texture (fragment)
-        //   10 – SSR sampler       (fragment)
-        //   13 – full-resolution non-filterable scene depth (fragment)
-        //   14 – voxel occupancy bits for reflection rays (fragment)
-        //   15 – voxel grid header / slot table (fragment)
-        //   16 – full-range far height field (fragment)
-        //   17 – far-column top/wall materials (fragment)
-        let water_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("water_bind_group_layout"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2Array,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                    // SSR color – the opaque scene rendered before the water pass.
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 8,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    // SSR sampler – nearest neighbor for correct texel fetches.
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 10,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 13,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 14,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 15,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 16,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 17,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
-            });
-
-        let water_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: &water_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&texture_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&texture_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::TextureView(&ssr_color_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: wgpu::BindingResource::Sampler(&ssr_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 13,
-                    resource: wgpu::BindingResource::TextureView(&ssr_hiz_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: shadow_grid.bits_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: shadow_grid.header_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: shadow_grid.far_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: shadow_grid.far_material_buffer().as_entire_binding(),
-                },
-            ],
-            label: Some("water_bind_group"),
-        });
-
-        let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: &uniform_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&texture_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&texture_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: shadow_grid.bits_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: shadow_grid.header_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::Sampler(&material_sampler),
-                },
-            ],
-            label: Some("uniform_bind_group"),
-        });
-
         let quad_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("Quad Vertex Pulling Bind Group Layout"),
@@ -831,304 +391,41 @@ impl State {
             });
 
         // ------------------------------------------------------------------ //
-        // Pipeline layouts
+        // Indirect draw managers
         // ------------------------------------------------------------------ //
 
-        // Terrain / sky / sun / crosshair all share the same uniform layout.
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Render Pipeline Layout"),
-            bind_group_layouts: &[Some(&uniform_bind_group_layout)],
-            immediate_size: 0,
+        // `IndirectManager` maintains GPU-side indirect draw argument buffers
+        // and a compute shader that populates them after the Hi-Z occlusion
+        // cull step.  One manager for opaque terrain, one for water.
+        let mut indirect_manager = IndirectManager::new(&device);
+        let water_indirect_manager =
+            IndirectManager::with_budget(&device, IndirectBufferBudget::WATER);
+
+        // ------------------------------------------------------------------ //
+        // World renderer
+        // ------------------------------------------------------------------ //
+        let super::scene::SceneSetup {
+            scene,
+            uniform_bind_group_layout,
+            uniform_bind_group,
+        } = super::scene::Scene::new(super::scene::SceneInit {
+            adapter: &adapter,
+            device: &device,
+            queue: &queue,
+            config: &config,
+            graphics,
+            uniform_buffer: &uniform_buffer,
+            texture_view: &texture_view,
+            texture_sampler: &texture_sampler,
+            quad_bind_group_layout: &quad_bind_group_layout,
+            indirect_manager: &mut indirect_manager,
+            water_indirect_manager: &water_indirect_manager,
         });
 
-        let terrain_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("Terrain Pipeline Layout"),
-                bind_group_layouts: &[
-                    Some(&uniform_bind_group_layout),
-                    Some(&quad_bind_group_layout),
-                    Some(shadow_mask.terrain_layout()),
-                    Some(gi.terrain_layout()),
-                ],
-                immediate_size: 0,
-            });
-
-        let terrain_depth_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("Terrain Depth Prepass Pipeline Layout"),
-                bind_group_layouts: &[
-                    Some(&uniform_bind_group_layout),
-                    Some(&quad_bind_group_layout),
-                ],
-                immediate_size: 0,
-            });
-
-        let water_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("Water Pipeline Layout"),
-                bind_group_layouts: &[
-                    Some(&water_bind_group_layout),
-                    Some(&quad_bind_group_layout),
-                ],
-                immediate_size: 0,
-            });
-
-        // ------------------------------------------------------------------ //
-        // Render pipelines
-        // ------------------------------------------------------------------ //
-
-        // --- Terrain depth prepass ---
-        // Depth and face normal, so the shadow mask and GI can be traced for
-        // exactly the visible pixels before shading. Opaque blocks only write
-        // their normal; alpha-tested blocks also run the alpha test.
-        let make_terrain_depth_pipeline = |label: &str, fragment_entry: &str| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&terrain_depth_pipeline_layout),
-                cache: None,
-                vertex: wgpu::VertexState {
-                    module: &terrain_shader,
-                    entry_point: Some("vs_depth"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &terrain_shader,
-                    entry_point: Some(fragment_entry),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::R16Uint,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: Some(wgpu::Face::Back),
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState {
-                    count: msaa_sample_count,
-                    mask: !0,
-                    alpha_to_coverage_enabled: false,
-                },
-                multiview_mask: None,
-            })
-        };
-        let terrain_depth_pipeline =
-            make_terrain_depth_pipeline("Terrain Depth Prepass Pipeline", "fs_depth_normal");
-        let terrain_depth_cutout_pipeline =
-            make_terrain_depth_pipeline("Terrain Cutout Depth Prepass Pipeline", "fs_depth_cutout");
-
-        // --- Terrain shading ---
-        // Runs after the depth prepass with an `Equal` test and no depth
-        // writes: every terrain sample is shaded exactly once, early-Z stays
-        // on, and alpha-tested blocks need no `discard` (their cut-out
-        // texels never reached the depth buffer). Both pipelines use
-        // `fs_opaque`; they stay separate because they draw separate lists.
-        // Back-face culled, 4× MSAA.
-        let make_terrain_pipeline = |label: &str, fragment_entry: &str| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&terrain_pipeline_layout),
-                cache: None,
-                vertex: wgpu::VertexState {
-                    module: &terrain_shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &terrain_shader,
-                    entry_point: Some(fragment_entry),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: hdr_format,
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: Some(wgpu::Face::Back),
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::Equal),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState {
-                    count: msaa_sample_count,
-                    mask: !0,
-                    alpha_to_coverage_enabled: false,
-                },
-                multiview_mask: None,
-            })
-        };
-        let render_pipeline = make_terrain_pipeline("Terrain Opaque Pipeline", "fs_opaque");
-        let cutout_pipeline = make_terrain_pipeline("Terrain Cutout Pipeline", "fs_opaque");
-
-        let player_model_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("Player Model Pipeline"),
-                layout: Some(&pipeline_layout),
-                cache: None,
-                vertex: wgpu::VertexState {
-                    module: &terrain_shader,
-                    entry_point: Some("vs_legacy"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(Vertex::desc())],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &terrain_shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: hdr_format,
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: Some(wgpu::Face::Back),
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState {
-                    count: msaa_sample_count,
-                    mask: !0,
-                    alpha_to_coverage_enabled: false,
-                },
-                multiview_mask: None,
-            });
-
-        // --- Water then glass (translucent) ---
-        // Same geometry is drawn twice: water first (writes depth so later
-        // draws cannot punch through it), then glass (read-only depth, back
-        // faces culled). Mixing them in one unsorted pass caused far water to
-        // overwrite near glass and double-sided glass to flicker.
-        let make_translucent_pipeline =
-            |label: &str, entry: &str, cull: Option<wgpu::Face>, depth_write: bool| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(label),
-                    layout: Some(&water_pipeline_layout),
-                    cache: None,
-                    vertex: wgpu::VertexState {
-                        module: &water_shader,
-                        entry_point: Some("vs_water"),
-                        compilation_options: Default::default(),
-                        buffers: &[],
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &water_shader,
-                        entry_point: Some(entry),
-                        compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: hdr_format,
-                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        front_face: wgpu::FrontFace::Ccw,
-                        cull_mode: cull,
-                        ..Default::default()
-                    },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: wgpu::TextureFormat::Depth32Float,
-                        depth_write_enabled: Some(depth_write),
-                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                        stencil: wgpu::StencilState::default(),
-                        bias: wgpu::DepthBiasState::default(),
-                    }),
-                    multisample: wgpu::MultisampleState {
-                        count: msaa_sample_count,
-                        mask: !0,
-                        alpha_to_coverage_enabled: false,
-                    },
-                    multiview_mask: None,
-                })
-            };
-        // No back-face culling: the underside of the water surface must stay
-        // visible when the camera is submerged.
-        let water_pipeline =
-            make_translucent_pipeline("Water Pipeline", "fs_water", None, true);
-        let glass_pipeline = make_translucent_pipeline(
-            "Glass Pipeline",
-            "fs_glass",
-            Some(wgpu::Face::Back),
-            false,
-        );
-
-        // --- Block outline overlay ---
-        // Alpha-blended line list drawn on top of the scene for the block
-        // currently under the crosshair.
-        let outline_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Outline Pipeline"),
-            layout: Some(&pipeline_layout),
-            cache: None,
-            vertex: wgpu::VertexState {
-                module: &outline_shader,
-                entry_point: Some("vs_outline"),
-                compilation_options: Default::default(),
-                buffers: &[Some(OutlineVertex::desc())],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &outline_shader,
-                entry_point: Some("fs_outline"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: hdr_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                // Pull the outline slightly toward the camera so coplanar
-                // block edges do not z-fight with glass/terrain faces.
-                bias: wgpu::DepthBiasState {
-                    constant: -1,
-                    slope_scale: -1.0,
-                    clamp: 0.0,
-                },
-            }),
-            multisample: wgpu::MultisampleState {
-                count: msaa_sample_count,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            multiview_mask: None,
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("UI Pipeline Layout"),
+            bind_group_layouts: &[Some(&uniform_bind_group_layout)],
+            immediate_size: 0,
         });
 
         // --- Crosshair / UI ---
@@ -1161,101 +458,9 @@ impl State {
                 cull_mode: None,
                 ..Default::default()
             },
-            depth_stencil: None, // no depth test for UI
+            depth_stencil: super::scene::hud_depth_stencil(), // no depth test for UI
             multisample: wgpu::MultisampleState {
                 count: 1,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            multiview_mask: None,
-        });
-
-        // --- Sun / Moon billboard ---
-        // Two instanced quads in world space (sun, moon); premultiplied alpha
-        // (opaque disc, additive corona) and depth-tested without depth write
-        // so the disc clips correctly behind terrain.
-        let sun_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Sun Pipeline"),
-            layout: Some(&pipeline_layout),
-            cache: None,
-            vertex: wgpu::VertexState {
-                module: &sun_shader,
-                entry_point: Some("vs_sun"),
-                compilation_options: Default::default(),
-                buffers: &[Some(Vertex::desc())],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &sun_shader,
-                entry_point: Some("fs_sun"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: hdr_format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: msaa_sample_count,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            multiview_mask: None,
-        });
-
-        // --- Sky dome ---
-        // Uses `LessEqual` so it renders at depth = 1.0 (the far plane) and
-        // appears behind every piece of geometry.  No depth writes so it does
-        // not occlude anything.
-        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Sky Pipeline"),
-            layout: Some(&pipeline_layout),
-            cache: None,
-            vertex: wgpu::VertexState {
-                module: &sky_shader,
-                entry_point: Some("vs_sky"),
-                compilation_options: Default::default(),
-                buffers: &[Some(Vertex::desc())],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &sky_shader,
-                entry_point: Some("fs_sky"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: hdr_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(false),
-                // `LessEqual` rather than `Less` because the sky sits at
-                // exactly depth 1.0 and we want it to pass rather than fail.
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: msaa_sample_count,
                 mask: !0,
                 alpha_to_coverage_enabled: false,
             },
@@ -1375,7 +580,7 @@ impl State {
             &mut text_atlas,
             &device,
             wgpu::MultisampleState::default(),
-            None,
+            super::scene::hud_depth_stencil(),
         );
         let mut viewport = Viewport::new(&device, &cache);
         viewport.update(
@@ -1402,471 +607,18 @@ impl State {
         // Hotbar slot name (e.g., "Stone Sword") displayed above the hotbar.
         let hotbar_label_buffer = glyphon::Buffer::new(&mut font_system, Metrics::new(22.0, 28.0));
 
-        // ------------------------------------------------------------------ //
-        // Depth-resolve compute pipeline
-        // ------------------------------------------------------------------ //
-
-        // After the MSAA opaque pass we resolve the multisampled depth buffer
-        // directly into the half-resolution conservative Hi-Z seed.
-        // The water shader reads opaque color and needs no depth copy.
-        let depth_resolve_shader = minerust::render::shader::create_shader_module(&device, wgpu::ShaderModuleDescriptor {
-            label: Some("Depth Resolve Shader"),
-            source: wgpu::ShaderSource::Wgsl(depth_resolve_source(msaa_sample_count).into()),
-        });
-        let depth_resolve_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Depth Resolve Bind Group Layout"),
-                entries: &[
-                    // 2 – full-resolution nearest depth and its face normal
-                    //     (`ssr_hiz` texture)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Uint,
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: msaa_sample_count > 1,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::StorageTexture {
-                            access: wgpu::StorageTextureAccess::WriteOnly,
-                            format: wgpu::TextureFormat::Rg32Float,
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Depth,
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: msaa_sample_count > 1,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::StorageTexture {
-                            access: wgpu::StorageTextureAccess::WriteOnly,
-                            format: wgpu::TextureFormat::R32Float,
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                        },
-                        count: None,
-                    },
-                ],
-            });
-        let depth_resolve_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("Depth Resolve Pipeline Layout"),
-                bind_group_layouts: &[Some(&depth_resolve_bind_group_layout)],
-                immediate_size: 0,
-            });
-        let depth_resolve_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("Depth Resolve Pipeline"),
-                layout: Some(&depth_resolve_pipeline_layout),
-                cache: None,
-                module: &depth_resolve_shader,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-            });
-
-        // ------------------------------------------------------------------ //
-        // God rays: volumetric light shafts (march, temporal, denoise)
-        // ------------------------------------------------------------------ //
-        let god_rays = super::god_rays::GodRays::new(
+        let terrain_quad_bind_group = Self::create_quad_bind_group(
             &device,
-            &super::god_rays::GodRaysInputs {
-                uniform_buffer: &uniform_buffer,
-                depth_view: &ssr_hiz_view,
-                shadow_grid: &shadow_grid,
-            },
-            [config.width, config.height],
-            graphics.god_rays,
+            &quad_bind_group_layout,
+            &indirect_manager,
+            &indirect_manager,
         );
-
-        // ------------------------------------------------------------------ //
-        // Composite pipeline (post-processing blit)
-        // ------------------------------------------------------------------ //
-
-        // After all scene passes have written to `scene_color_texture`, the
-        // composite pass applies any post-processing (e.g., underwater fog,
-        // vignette) and blits the result to the swap-chain surface.
-        let composite_shader = minerust::render::shader::create_shader_module(&device, wgpu::ShaderModuleDescriptor {
-            label: Some("Composite Shader"),
-            source: wgpu::ShaderSource::Wgsl(super::post::composite_source().into()),
-        });
-
-        // Intermediate single-sampled color target.  All MSAA-resolved
-        // geometry ends up here before the final composite blit.
-        let scene_color_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Scene Color Texture"),
-            size: wgpu::Extent3d {
-                width: config.width,
-                height: config.height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: hdr_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let scene_color_view =
-            scene_color_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let (menu_background_texture, menu_background_view) =
-            create_menu_background_texture(&device, &queue);
-
-        let composite_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Composite Bind Group Layout"),
-                entries: &[
-                    // Uniforms for the composite shader (camera, time, underwater flag, etc.)
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    // The resolved scene color to be composited onto the swap-chain.
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                    // Reduced-resolution ray-marched god rays (bilateral upsampled).
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    // Full-resolution depth for bilateral god-rays upsampling.
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 4,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    // Bloom result (post.rs).
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 5,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 6,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                    // Auto exposure state (post.rs).
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 7,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
-            });
-        let post = super::post::PostFx::new(
+        let water_quad_bind_group = Self::create_quad_bind_group(
             &device,
-            &config,
-            &scene_color_view,
-            &super::post::TaaInputs {
-                resolved_depth: &ssr_hiz_view,
-                uniform_buffer: &uniform_buffer,
-                god_rays: god_rays.output_view(),
-            },
-            graphics.anti_aliasing == super::graphics::AntiAliasing::Taa,
+            &quad_bind_group_layout,
+            &water_indirect_manager,
+            &indirect_manager,
         );
-        let composite_inputs = super::resize::CompositeInputs {
-            uniform_buffer: &uniform_buffer,
-            god_rays: god_rays.output_view(),
-            resolved_depth: &ssr_hiz_view,
-            post: &post,
-        };
-        let [scene_a, scene_b] = post.scene_views(&scene_color_view);
-        let composite_bind_groups = [scene_a, scene_b].map(|scene| {
-            super::resize::create_composite_bind_group(
-                &device,
-                &composite_bind_group_layout,
-                scene,
-                &composite_inputs,
-            )
-        });
-        let menu_composite_bind_group = super::resize::create_composite_bind_group(
-            &device,
-            &composite_bind_group_layout,
-            &menu_background_view,
-            &composite_inputs,
-        );
-        let composite_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("Composite Pipeline Layout"),
-                bind_group_layouts: &[Some(&composite_bind_group_layout)],
-                immediate_size: 0,
-            });
-        let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Composite Pipeline"),
-            layout: Some(&composite_pipeline_layout),
-            cache: None,
-            vertex: wgpu::VertexState {
-                module: &composite_shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[], // full-screen triangle from vertex index
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &composite_shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &[(
-                        "GOD_RAYS_IN_TAA",
-                        if post.taa_enabled() { 1.0 } else { 0.0 },
-                    )],
-                    ..Default::default()
-                },
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: None, // opaque blit – no blending needed
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..Default::default()
-            },
-            depth_stencil: None, // no depth test for the final blit
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-        });
-
-        // ------------------------------------------------------------------ //
-        // Indirect draw managers
-        // ------------------------------------------------------------------ //
-
-        // `IndirectManager` maintains GPU-side indirect draw argument buffers
-        // and a compute shader that populates them after the Hi-Z occlusion
-        // cull step.  One manager for opaque terrain, one for water.
-        let mut indirect_manager = IndirectManager::new(&device);
-        let water_indirect_manager =
-            IndirectManager::with_budget(&device, IndirectBufferBudget::WATER);
-
-        // ------------------------------------------------------------------ //
-        // Hierarchical-Z (Hi-Z) occlusion buffer
-        // ------------------------------------------------------------------ //
-
-        // The Hi-Z buffer is a half-resolution mip-chain of R32Float textures that
-        // approximates the scene depth at progressively coarser resolutions.
-        // The occlusion-cull compute shader compares each chunk's AABB against
-        // the nearest (finest) mip level that covers the AABB's projected
-        // screen extent, rejecting chunks whose farthest depth sample is
-        // shallower than the depth at that mip level.
-
-        let hiz_size = minerust::render::depth::hiz_base_size([config.width, config.height]);
-        let hiz_max_dim = hiz_size[0].max(hiz_size[1]);
-        // Number of mip levels needed to downsample to 1×1.
-        let hiz_mips_count = hiz_max_dim.ilog2() + 1;
-
-        let hiz_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Hi-Z Texture"),
-            size: wgpu::Extent3d {
-                width: hiz_size[0],
-                height: hiz_size[1],
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: hiz_mips_count,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R32Float,
-            usage: wgpu::TextureUsages::STORAGE_BINDING   // written by compute
-                | wgpu::TextureUsages::TEXTURE_BINDING, // read by compute & cull
-            view_formats: &[],
-        });
-
-        // Full-mip view used when the cull shader needs to sample any level.
-        let hiz_view = hiz_texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        // Individual single-mip views used as the source/destination pair in
-        // each Hi-Z downsampling dispatch.
-        let hiz_mips = (0..hiz_mips_count)
-            .map(|i| {
-                hiz_texture.create_view(&wgpu::TextureViewDescriptor {
-                    label: Some(&format!("Hi-Z Mip View {}", i)),
-                    base_mip_level: i,
-                    mip_level_count: Some(1),
-                    ..Default::default()
-                })
-            })
-            .collect::<Vec<_>>();
-
-        // Hi-Z compute bind group layout.
-        // Binding 0 – read from mip N (Texture2D<f32>, non-filterable)
-        // Binding 1 – write to mip N+1 (StorageTexture WriteOnly R32Float)
-        let hiz_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Hi-Z Bind Group Layout"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Texture {
-                            // Non-filterable because we take the maximum of a 2×2
-                            // region manually in the shader (conservative depth).
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::StorageTexture {
-                            access: wgpu::StorageTextureAccess::WriteOnly,
-                            format: wgpu::TextureFormat::R32Float,
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                        },
-                        count: None,
-                    },
-                ],
-            });
-
-        let hiz_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("Hi-Z Pipeline"),
-            layout: Some(
-                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("Hi-Z Pipeline Layout"),
-                    bind_group_layouts: &[Some(&hiz_bind_group_layout)],
-                    immediate_size: 0,
-                }),
-            ),
-            module: &hiz_shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-
-        // One bind group per adjacent mip pair (N → N+1).  At runtime we
-        // dispatch the Hi-Z pipeline once per bind group in descending-resolution
-        // order to build the full mip chain.
-        let hiz_bind_groups = (0..hiz_mips_count - 1)
-            .map(|i| {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(&format!("Hi-Z Bind Group {}", i)),
-                    layout: &hiz_bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&hiz_mips[i as usize]),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(
-                                &hiz_mips[(i + 1) as usize],
-                            ),
-                        },
-                    ],
-                })
-            })
-            .collect::<Vec<_>>();
-
-        let depth_resolve_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Depth Resolve Bind Group"),
-            layout: &depth_resolve_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&depth_texture),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&hiz_mips[0]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&ssr_hiz_mips[0]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&normal_target),
-                },
-            ],
-        });
-
-        // One cull bind group reads shared metadata and writes both command
-        // streams, so the AABB/Hi-Z test runs once per subchunk.
-        indirect_manager.update_bind_group(&device, &hiz_view, &water_indirect_manager);
-        let terrain_quad_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Terrain Quad Vertex Pulling Bind Group"),
-            layout: &quad_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: indirect_manager.quad_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: indirect_manager.subchunk_meta_buffer().as_entire_binding(),
-                },
-            ],
-        });
-        let water_quad_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Water Quad Vertex Pulling Bind Group"),
-            layout: &quad_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: water_indirect_manager.quad_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: indirect_manager.subchunk_meta_buffer().as_entire_binding(),
-                },
-            ],
-        });
 
         // ------------------------------------------------------------------ //
         // GPU timestamp profiler
@@ -1880,22 +632,12 @@ impl State {
         // ------------------------------------------------------------------ //
 
         Self {
-            surface,
+            surface: Some(surface),
+            #[cfg(target_os = "android")]
+            instance,
             device,
             queue,
             config,
-            render_pipeline,
-            cutout_pipeline,
-            terrain_depth_pipeline,
-            terrain_depth_cutout_pipeline,
-            shadow_mask,
-            gi,
-            player_model_pipeline,
-            water_pipeline,
-            glass_pipeline,
-            outline_pipeline,
-            sun_pipeline,
-            sky_pipeline,
             crosshair_pipeline,
             sun_vertex_buffer,
             sun_index_buffer,
@@ -1911,14 +653,12 @@ impl State {
             inventory_cursor_vertex_buffer: None,
             inventory_cursor_index_buffer: None,
             outline_mesh: None,
+            scene,
+            quad_bind_group_layout,
             uniform_buffer,
             uniform_bind_group,
             terrain_quad_bind_group,
             water_quad_bind_group,
-            depth_texture,
-            normal_target,
-            msaa_texture_view,
-            msaa_samples: msaa_sample_count,
             world,
             mesh_loader,
             dirty_mesh_queue: std::collections::VecDeque::new(),
@@ -1955,6 +695,8 @@ impl State {
             last_redraw: Instant::now(),
             last_frame: Instant::now(),
             mouse_captured: false,
+            #[cfg(feature = "mobile")]
+            touch: Default::default(),
             chunks_rendered: 0,
             subchunks_rendered: 0,
             game_start_time: Instant::now(), // - std::time::Duration::from_secs_f32(3.14 / 0.005),
@@ -1975,7 +717,6 @@ impl State {
             graphics,
             game_options,
             keybinds,
-            shadow_grid,
             bench: super::bench::Bench::from_env(),
             // `MINERUST_SUN_ANGLE` (radians, 0 = sunrise) pins the start time
             // of day for screenshots and benchmarks.
@@ -2005,15 +746,6 @@ impl State {
             visible_chunk_columns: Vec::new(),
             visible_chunk_cache_center: (i32::MIN, i32::MIN),
             visible_chunk_columns_dirty: true,
-            ssr_color_texture,
-            ssr_color_view,
-            ssr_hiz_texture,
-            ssr_hiz_view,
-            ssr_hiz_mips,
-            ssr_hiz_size,
-            ssr_sampler,
-            water_bind_group,
-            water_bind_group_layout,
             surface_format,
             font_system,
             ui_font,
@@ -2038,28 +770,8 @@ impl State {
             inventory_count_slots: Vec::with_capacity(36),
             inventory_count_counts: Vec::with_capacity(36),
             player_label_buffers: Vec::new(),
-            composite_pipeline,
-            composite_bind_groups,
-            post,
-            menu_composite_bind_group,
-            scene_color_texture,
-            scene_color_view,
-            menu_background_texture,
-            menu_background_view,
             indirect_manager,
             water_indirect_manager,
-            hiz_texture,
-            hiz_view,
-            hiz_mips,
-            hiz_pipeline,
-            hiz_bind_groups,
-            hiz_bind_group_layout,
-            hiz_size,
-            hiz_valid: false,
-            depth_resolve_pipeline,
-            depth_resolve_bind_group,
-            god_rays,
-            supports_indirect_count,
             inventory_ui: Default::default(),
             hotbar_vertex_buffer: None,
             hotbar_index_buffer: None,
@@ -2072,114 +784,27 @@ impl State {
         }
     }
 
-    /// Creates a (possibly multisampled) depth texture and returns a view into it.
-    ///
-    /// The texture uses `Depth32Float` for maximum precision, which is
-    /// required for the Hi-Z chain (which stores raw floating-point depth
-    /// values rather than normalized integers).
-    ///
-    /// # Parameters
-    /// - `device`       – Active wgpu logical device.
-    /// - `config`       – Current surface configuration; width/height are read
-    ///                    from here so the depth texture always matches the
-    ///                    swap-chain resolution.
-    /// - `sample_count` – Number of MSAA samples.  Pass `1` for a
-    ///                    single-sampled texture (e.g., SSR targets) or `4`
-    ///                    for the main multisampled depth buffer.
-    ///
-    /// # Returns
-    /// A `TextureView` wrapping the newly created depth texture.
-    pub fn create_depth_texture(
+    /// Binds a manager's quads and the metadata of all subchunks (owned by
+    /// the terrain manager) for vertex pulling.
+    pub(super) fn create_quad_bind_group(
         device: &wgpu::Device,
-        config: &wgpu::SurfaceConfiguration,
-        sample_count: u32,
-    ) -> wgpu::TextureView {
-        let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Depth Texture"),
-            size: wgpu::Extent3d {
-                width: config.width,
-                height: config.height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            // `TEXTURE_BINDING` is needed so the depth-resolve shader can read
-            // the multisampled depth as a texture.
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        depth_texture.create_view(&wgpu::TextureViewDescriptor::default())
-    }
-
-    /// Prepass code of the depth prepass (`prepass_code` in terrain.wgsl:
-    /// 1 + index into NORMALS in bits 0..3, the atlas layer above, 0 where
-    /// no terrain was drawn), at the scene's
-    /// sample count. The depth resolve copies the nearest sample's code next
-    /// to the resolved depth, so the shadow mask and GI use exact normals
-    /// instead of reconstructing them from depth differences (which fails
-    /// on distant blocks only a pixel or two wide).
-    pub fn create_normal_target(
-        device: &wgpu::Device,
-        config: &wgpu::SurfaceConfiguration,
-        sample_count: u32,
-    ) -> wgpu::TextureView {
-        device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("Prepass Normal Target"),
-                size: wgpu::Extent3d {
-                    width: config.width,
-                    height: config.height,
-                    depth_or_array_layers: 1,
+        layout: &wgpu::BindGroupLayout,
+        quads: &IndirectManager,
+        terrain: &IndirectManager,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Quad Vertex Pulling Bind Group"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: quads.quad_buffer().as_entire_binding(),
                 },
-                mip_level_count: 1,
-                sample_count,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R16Uint,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&wgpu::TextureViewDescriptor::default())
-    }
-
-    /// Creates a multisampled color texture used as the MSAA render target.
-    ///
-    /// All geometry passes render into this texture.  At the end of each frame
-    /// it is resolved to the single-sampled `scene_color_texture` (and
-    /// ultimately to the swap-chain surface) by the wgpu resolve attachment
-    /// mechanism.
-    ///
-    /// # Parameters
-    /// - `device`       – Active wgpu logical device.
-    /// - `config`       – Current surface configuration.
-    /// - `format`       – Surface pixel format (sRGB if available).
-    /// - `sample_count` – Number of MSAA samples (typically 4).
-    ///
-    /// # Returns
-    /// A `TextureView` wrapping the newly created MSAA color texture.
-    pub fn create_msaa_texture(
-        device: &wgpu::Device,
-        config: &wgpu::SurfaceConfiguration,
-        format: wgpu::TextureFormat,
-        sample_count: u32,
-    ) -> wgpu::TextureView {
-        let msaa_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("MSAA Texture"),
-            size: wgpu::Extent3d {
-                width: config.width,
-                height: config.height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            // A render attachment; with anti-aliasing off (one sample) it is
-            // copied instead of resolved, hence `COPY_SRC`.
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        msaa_texture.create_view(&wgpu::TextureViewDescriptor::default())
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: terrain.subchunk_meta_buffer().as_entire_binding(),
+                },
+            ],
+        })
     }
 }

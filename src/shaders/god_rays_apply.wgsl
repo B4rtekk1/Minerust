@@ -4,7 +4,7 @@
 // silhouettes such as leaves against the sky). Appended to both shaders,
 // which must declare `uniforms` (the scene uniforms: inv_view_proj,
 // camera_pos, sun_position, moon_position, is_underwater), `scene_depth`
-// (resolved depth) and `god_rays_texture`.
+// (resolved depth) and `gather_god_rays`.
 
 const GOD_RAYS_MAX_DISTANCE: f32 = 96.0;
 const GOD_RAYS_DEPTH_EXP2_SCALE: f32 = 34.617359;
@@ -25,10 +25,15 @@ fn god_rays_view_distance_at(pixel: vec2<i32>, depth: f32, depth_size: vec2<f32>
     return min(length(god_rays_world_from_ndc(ndc, depth) - uniforms.camera_pos), GOD_RAYS_MAX_DISTANCE);
 }
 
-fn load_god_rays(pixel: vec2<i32>, size: vec2<u32>) -> vec4<f32> {
-    let clamped_pixel = clamp(pixel, vec2<i32>(0), vec2<i32>(size) - vec2<i32>(1));
-    return textureLoad(god_rays_texture, clamped_pixel, 0);
-}
+/// Four shaft texels in `textureGather` order: (0,1), (1,1), (1,0), (0,0).
+/// The including shader defines `gather_god_rays(uv) -> ShaftTexels` with
+/// its own (clamping) sampler.
+struct ShaftTexels {
+    /// In-scattered light (the march is monochrome).
+    light: vec4<f32>,
+    /// March distance.
+    distance: vec4<f32>,
+};
 
 /// What `god_rays_at` needs that is the same for every pixel of a frame:
 /// computed once per thread, not per sample (taa.wgsl upsamples the shafts
@@ -39,7 +44,6 @@ struct GodRaysSetup {
     enabled: bool,
     /// Light colour, already faded by the menu blur.
     color: vec3<f32>,
-    size: vec2<u32>,
     size_f: vec2<f32>,
     depth_size_f: vec2<f32>,
 };
@@ -63,8 +67,7 @@ fn god_rays_setup(blur: f32) -> GodRaysSetup {
     // ground.
     s.color = select(sun_irradiance * vec3<f32>(1.0, 0.97, 0.92), vec3<f32>(0.48, 0.62, 1.0) * 0.12, use_moon)
         * (1.0 - blur);
-    s.size = textureDimensions(god_rays_texture);
-    s.size_f = vec2<f32>(s.size);
+    s.size_f = vec2<f32>(textureDimensions(god_rays_texture));
     s.depth_size_f = vec2<f32>(textureDimensions(scene_depth));
     return s;
 }
@@ -81,44 +84,30 @@ fn god_rays_at(s: GodRaysSetup, pixel: vec2<i32>, depth: f32) -> vec3<f32> {
     let base = vec2<i32>(floor(ray_coord));
     let blend = fract(ray_coord);
 
-    let r00 = load_god_rays(base, s.size);
-    let r10 = load_god_rays(base + vec2<i32>(1, 0), s.size);
-    let r01 = load_god_rays(base + vec2<i32>(0, 1), s.size);
-    let r11 = load_god_rays(base + vec2<i32>(1, 1), s.size);
+    // Addressed by the corner the four texels share.
+    let texels = gather_god_rays((vec2<f32>(base) + vec2<f32>(1.0)) / s.size_f);
 
     // No shafts anywhere in this footprint (sky, caves, shade): skip the
     // depth unprojection and the weights altogether.
-    let peak = max(max(max(r00.rgb, r10.rgb), max(r01.rgb, r11.rgb)), vec3<f32>(0.0));
-    if max(peak.r, max(peak.g, peak.b)) < 0.0004 {
+    if all(texels.light < vec4<f32>(0.0004)) {
         return vec3<f32>(0.0);
     }
-
-    let target_depth = god_rays_view_distance_at(pixel, depth, s.depth_size_f);
-    let rays = array<vec4<f32>, 4>(r00, r10, r01, r11);
 
     // 2×2 bilateral upsample: bilinear weights scaled by depth similarity,
     // so shafts do not bleed across silhouettes such as leaves. The source
     // was already denoised at its own resolution (god_rays.wgsl `denoise`).
-    var weighted_rays = vec3<f32>(0.0);
-    var weight_sum = 0.0;
-    var bilinear_rays = vec3<f32>(0.0);
-    for (var i = 0; i < 4; i++) {
-        let x = i & 1;
-        let y = i >> 1;
-        let wx = select(1.0 - blend.x, blend.x, x == 1);
-        let wy = select(1.0 - blend.y, blend.y, y == 1);
-        let ray = rays[i];
-        let depth_inv_scale = 1.0 / max(max(ray.a, target_depth), 1.0);
-        let depth_weight = exp2(-abs(ray.a - target_depth) * depth_inv_scale * GOD_RAYS_DEPTH_EXP2_SCALE);
-        let weight = wx * wy * depth_weight;
-        weighted_rays += ray.rgb * weight;
-        weight_sum += weight;
-        bilinear_rays += ray.rgb * (wx * wy);
-    }
+    let target_depth = god_rays_view_distance_at(pixel, depth, s.depth_size_f);
+    let inverse = vec2<f32>(1.0) - blend;
+    let bilinear = vec4<f32>(inverse.x, blend.x, blend.x, inverse.x)
+        * vec4<f32>(blend.y, blend.y, inverse.y, inverse.y);
+    let depth_scale = max(max(texels.distance, vec4<f32>(target_depth)), vec4<f32>(1.0));
+    let weights = bilinear
+        * exp2(-abs(texels.distance - vec4<f32>(target_depth)) / depth_scale * GOD_RAYS_DEPTH_EXP2_SCALE);
+    let weight_sum = dot(weights, vec4<f32>(1.0));
     if weight_sum > 1e-4 {
-        return s.color * weighted_rays / weight_sum;
+        return s.color * (dot(texels.light, weights) / weight_sum);
     }
-    return s.color * bilinear_rays;
+    return s.color * dot(texels.light, bilinear);
 }
 
 /// `god_rays_at` for a screen position (composite.wgsl, one call per pixel).

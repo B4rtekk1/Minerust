@@ -106,7 +106,12 @@ pub struct GpuFrameProfile {
     pub opaque_ms: f32,
     pub prepass_ms: f32,
     pub shadow_mask_ms: f32,
+    /// The parts of `shadow_mask_ms`: coarse trace, refine, edge rays.
+    pub shadow_parts_ms: [f32; 3],
     pub gi_ms: f32,
+    /// The parts of `gi_ms`: ray trace with ReSTIR candidates, ReSTIR
+    /// spatial reuse and shading, temporal, à-trous, reflections, cache.
+    pub gi_parts_ms: [f32; 6],
     /// Terrain shading pass (plus player models, sky and sun).
     pub shading_ms: f32,
     pub depth_resolve_ms: f32,
@@ -121,6 +126,8 @@ pub struct GpuFrameProfile {
     pub text_ms: f32,
     /// Volumetric light shafts: march, temporal accumulation and denoise.
     pub god_rays_ms: f32,
+    /// The parts of `god_rays_ms`: sun map, march, temporal and denoise.
+    pub god_rays_parts_ms: [f32; 3],
 }
 
 /// Optional periodic log of averaged GPU pass times, enabled with the
@@ -198,7 +205,11 @@ impl GpuProfileLog {
     }
 }
 
-const GPU_TIMESTAMP_COUNT: u32 = 28;
+/// Slots are numbered by hand where the passes are recorded. wgpu resets
+/// every query between a pass's begin and end index when the pass starts, so
+/// the two must not enclose a slot another pass already wrote this frame:
+/// the resolve then waits forever for it and the driver kills the process.
+const GPU_TIMESTAMP_COUNT: u32 = 37;
 const GPU_TIMESTAMP_READBACKS: usize = 4;
 
 struct GpuTimestampReadback {
@@ -316,8 +327,21 @@ impl GpuTimestampProfiler {
                         cull_ms: ms(0, 1) as f32,
                         opaque_ms: ms(2, 3) as f32,
                         prepass_ms: ms(2, 22) as f32,
-                        shadow_mask_ms: ms(23, 24) as f32,
-                        gi_ms: ms(25, 26) as f32,
+                        shadow_mask_ms: ms(23, 36) as f32,
+                        shadow_parts_ms: [
+                            ms(23, 24) as f32,
+                            ms(24, 35) as f32,
+                            ms(35, 36) as f32,
+                        ],
+                        gi_ms: ms(25, 32) as f32,
+                        gi_parts_ms: [
+                            ms(25, 26) as f32,
+                            ms(26, 28) as f32,
+                            ms(28, 29) as f32,
+                            ms(29, 30) as f32,
+                            ms(30, 31) as f32,
+                            ms(31, 32) as f32,
+                        ],
                         shading_ms: ms(27, 3) as f32,
                         depth_resolve_ms: ms(4, 5) as f32,
                         hiz_ms: ms(6, 7) as f32,
@@ -327,7 +351,12 @@ impl GpuTimestampProfiler {
                         composite_ms: ms(10, 11) as f32,
                         ui_ms: ms(12, 13) as f32,
                         text_ms: ms(14, 15) as f32,
-                        god_rays_ms: ms(20, 21) as f32,
+                        god_rays_ms: ms(20, 34) as f32,
+                        god_rays_parts_ms: [
+                            ms(20, 21) as f32,
+                            ms(21, 33) as f32,
+                            ms(33, 34) as f32,
+                        ],
                     });
                 }
             }
@@ -430,8 +459,12 @@ pub struct State {
     // -------------------------------------------------------------------------
     // wgpu core
     // -------------------------------------------------------------------------
-    /// The wgpu rendering surface backed by the OS window.
-    pub surface: wgpu::Surface<'static>,
+    /// The wgpu rendering surface backed by the OS window. `None` only while
+    /// an Android app is hidden (see lifecycle.rs).
+    pub surface: Option<wgpu::Surface<'static>>,
+    /// Creates a new surface when the app is shown again.
+    #[cfg(target_os = "android")]
+    pub instance: wgpu::Instance,
     /// Logical GPU device; used to create all GPU resources.
     pub device: wgpu::Device,
     /// Command queue for submitting work to the GPU.
@@ -444,38 +477,8 @@ pub struct State {
     // -------------------------------------------------------------------------
     // Render pipelines
     // -------------------------------------------------------------------------
-    /// Main opaque terrain render pipeline.
-    pub render_pipeline: wgpu::RenderPipeline,
-    /// Terrain pipeline for alpha-tested blocks (leaves, dead bushes).
-    pub cutout_pipeline: wgpu::RenderPipeline,
-    /// Depth-only prepass of opaque terrain (no fragment shader).
-    pub terrain_depth_pipeline: wgpu::RenderPipeline,
-    /// Depth prepass of alpha-tested terrain (alpha test only).
-    pub terrain_depth_cutout_pipeline: wgpu::RenderPipeline,
-    /// Deferred sun-shadow mask traced between the prepass and shading.
-    pub shadow_mask: super::shadow_mask::ShadowMask,
-    /// Deferred, denoised one-bounce GI (group 3 of the terrain pipelines).
-    pub gi: super::gi::Gi,
-    /// Legacy vertex-input pipeline used only by dynamic player models.
-    pub player_model_pipeline: wgpu::RenderPipeline,
-    /// Water-only translucent pipeline (writes depth; glass is discarded).
-    pub water_pipeline: wgpu::RenderPipeline,
-    /// Glass-only translucent pipeline (read-only depth, drawn after water).
-    pub glass_pipeline: wgpu::RenderPipeline,
-    /// 3-D block outline overlay pipeline.
-    pub outline_pipeline: wgpu::RenderPipeline,
-    /// Sun disc render pipeline.
-    pub sun_pipeline: wgpu::RenderPipeline,
-    /// Sky background render pipeline.
-    pub sky_pipeline: wgpu::RenderPipeline,
     /// Screen-space crosshair render pipeline.
     pub crosshair_pipeline: wgpu::RenderPipeline,
-    /// Full-screen composite pipeline that resolves MSAA and applies post-FX.
-    pub composite_pipeline: wgpu::RenderPipeline,
-    /// Compute pipeline that resolves the MSAA depth buffer in one pass into
-    /// the full-resolution nearest depth (`ssr_hiz`) and the half-resolution
-    /// Hi-Z seed.
-    pub depth_resolve_pipeline: wgpu::ComputePipeline,
 
     // -------------------------------------------------------------------------
     // Static geometry buffers
@@ -514,6 +517,11 @@ pub struct State {
     // -------------------------------------------------------------------------
     // Uniforms and bind groups
     // -------------------------------------------------------------------------
+    /// Render targets, pipelines and effects of the world view: the full
+    /// renderer, or the light one for phones (`mobile` feature).
+    pub scene: super::scene::Scene,
+    /// Layout of the two vertex-pulling bind groups below.
+    pub quad_bind_group_layout: wgpu::BindGroupLayout,
     /// Uniform buffer containing per-frame data (view-proj, sun direction, etc.).
     pub uniform_buffer: wgpu::Buffer,
     /// Bind group that exposes `uniform_buffer` and the texture atlas to shaders.
@@ -522,58 +530,10 @@ pub struct State {
     pub terrain_quad_bind_group: wgpu::BindGroup,
     /// Descriptor and subchunk metadata buffers for water vertex pulling.
     pub water_quad_bind_group: wgpu::BindGroup,
-    /// Bind group for the water pass (opaque scene color + sampler).
-    pub water_bind_group: wgpu::BindGroup,
-    /// Layout of `water_bind_group`; kept alive so the bind group can be rebuilt
-    /// when the window resizes.
-    pub water_bind_group_layout: wgpu::BindGroupLayout,
-    /// Bind group for the composite pass (scene color + SSR resources).
-    /// One per TAA history parity (`PostFx::output_index`).
-    pub composite_bind_groups: [wgpu::BindGroup; 2],
-    /// TAA, bloom and auto exposure.
-    pub post: super::post::PostFx,
-    /// Bind group for the main-menu background image composite pass.
-    pub menu_composite_bind_group: wgpu::BindGroup,
-    /// Bind group for the depth-resolve compute pass.
-    pub depth_resolve_bind_group: wgpu::BindGroup,
 
     // -------------------------------------------------------------------------
     // Render targets and textures
     // -------------------------------------------------------------------------
-    /// Non-linear (sRGB) depth buffer view used by the main render pass.
-    pub depth_texture: wgpu::TextureView,
-    /// Prepass face normals (`State::create_normal_target`).
-    pub normal_target: wgpu::TextureView,
-    /// MSAA resolve target view (matches the surface format).
-    pub msaa_texture_view: wgpu::TextureView,
-    /// Samples per pixel of the main color/depth targets, fixed at startup
-    /// from the anti-aliasing option (1 = anti-aliasing off).
-    pub msaa_samples: u32,
-    /// Intermediate scene color texture rendered into before compositing.
-    pub scene_color_texture: wgpu::Texture,
-    /// View of `scene_color_texture`.
-    pub scene_color_view: wgpu::TextureView,
-    /// Static menu background image texture loaded from `assets/menu.png`.
-    #[allow(dead_code)]
-    pub menu_background_texture: wgpu::Texture,
-    /// View of `menu_background_texture`.
-    pub menu_background_view: wgpu::TextureView,
-    /// Color texture used as the SSR source (previous-frame or resolved).
-    pub ssr_color_texture: wgpu::Texture,
-    /// View of `ssr_color_texture`.
-    pub ssr_color_view: wgpu::TextureView,
-    /// Full-resolution minimum-depth pyramid used by realistic water SSR.
-    pub ssr_hiz_texture: wgpu::Texture,
-    /// Full-mip view sampled by the water fragment shader.
-    pub ssr_hiz_view: wgpu::TextureView,
-    /// Single-mip views used as compute storage outputs and inputs.
-    pub ssr_hiz_mips: Vec<wgpu::TextureView>,
-    /// Full-resolution dimensions of the SSR Hi-Z base level.
-    pub ssr_hiz_size: [u32; 2],
-    /// Volumetric light shafts, added by the composite pass.
-    pub god_rays: super::god_rays::GodRays,
-    /// Sampler used when reading SSR textures in the water and composite passes.
-    pub ssr_sampler: wgpu::Sampler,
     /// The 16-layer `Texture2DArray` holding all block textures.
     /// Kept alive by the bind group; annotated `#[allow(dead_code)]`.
     #[allow(dead_code)]
@@ -589,22 +549,6 @@ pub struct State {
     // -------------------------------------------------------------------------
     // Hi-Z (hierarchical depth) occlusion culling
     // -------------------------------------------------------------------------
-    /// Full Hi-Z mip-chain texture (R32Float, one mip per halving).
-    pub hiz_texture: wgpu::Texture,
-    /// View of the full Hi-Z mip chain (used by the culling shader).
-    pub hiz_view: wgpu::TextureView,
-    /// One view per mip level of `hiz_texture` (used as compute shader outputs).
-    pub hiz_mips: Vec<wgpu::TextureView>,
-    /// Compute pipeline that downsamples the depth buffer into the Hi-Z pyramid.
-    pub hiz_pipeline: wgpu::ComputePipeline,
-    /// One bind group per mip-to-mip downsampling step.
-    pub hiz_bind_groups: Vec<wgpu::BindGroup>,
-    /// Layout shared by all `hiz_bind_groups`.
-    pub hiz_bind_group_layout: wgpu::BindGroupLayout,
-    /// Half-resolution pixel dimensions of the Hi-Z base level.
-    pub hiz_size: [u32; 2],
-    /// Whether the pyramid has been produced for the current world and surface.
-    pub hiz_valid: bool,
 
     // -------------------------------------------------------------------------
     // World, camera, and input
@@ -636,6 +580,9 @@ pub struct State {
     pub window: Arc<Window>,
     /// Whether the cursor is captured (hidden and locked to the window center).
     pub mouse_captured: bool,
+    /// Fingers on the screen and the on-screen controls.
+    #[cfg(feature = "mobile")]
+    pub touch: super::touch::TouchControls,
     /// Last known cursor position in logical pixels (used for menu interaction).
     pub cursor_position: Option<(f32, f32)>,
     /// Current keyboard modifier state, updated from winit modifier events.
@@ -681,9 +628,6 @@ pub struct State {
     pub subchunks_rendered: u32,
     /// `Instant` of the last keyboard/mouse event (used for input timeout).
     pub last_input_time: Instant,
-    /// Whether the GPU supports `multi_draw_indirect_count`; falls back to a
-    /// fixed draw-count path when `false`.
-    pub supports_indirect_count: bool,
 
     // -------------------------------------------------------------------------
     // Streaming: chunk generation and mesh building
@@ -730,8 +674,6 @@ pub struct State {
     pub keybinds: super::keybinds::Keybinds,
     /// Automated CPU benchmark (`MINERUST_BENCH`), if running.
     pub bench: Option<super::bench::Bench>,
-    /// Voxel occupancy window used to ray-march sun shadows.
-    pub shadow_grid: minerust::render::shadow_grid::ShadowGrid,
     /// Sun position along its daily arc (radians, π/2 = noon).
     pub sun_angle: f32,
     /// -1/0/+1 while the player holds the time-of-day keys.
@@ -1006,6 +948,7 @@ mod depth_resolve_tests {
         .unwrap_or_else(|e| panic!("{e:?}"));
     }
 
+    #[cfg(not(feature = "mobile"))]
     #[test]
     fn composite_shader_parses_and_validates() {
         let source = crate::app::post::composite_source();

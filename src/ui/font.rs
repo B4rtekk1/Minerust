@@ -12,6 +12,8 @@ pub struct Font {
 
 impl Font {
     pub const WINDOWS_FAMILY: &'static str = "Segoe UI";
+    /// Family name inside the font file loaded in `State::new`.
+    pub const BUNDLED_FAMILY: &'static str = "Google Sans 17pt";
 
     pub fn load(_font_system: &mut FontSystem) -> Self {
         #[cfg(target_os = "windows")]
@@ -22,6 +24,9 @@ impl Font {
         }
         let family = if cfg!(target_os = "windows") {
             Family::Name(Self::WINDOWS_FAMILY)
+        } else if cfg!(target_os = "android") {
+            // Android's font folder is not searched; use the bundled font.
+            Family::Name(Self::BUNDLED_FAMILY)
         } else {
             Family::SansSerif
         };

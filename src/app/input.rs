@@ -243,6 +243,13 @@ impl State {
         true
     }
 
+    /// Pauses without disconnecting the active world.
+    pub fn open_pause_menu(&mut self) {
+        self.menu_state.open_screen(crate::ui::menu::MenuScreen::Pause);
+        self.game_state = crate::ui::menu::GameState::Menu;
+        self.release_game_cursor();
+    }
+
     fn release_game_cursor(&mut self) {
         self.mouse_captured = false;
         self.input = Default::default();
@@ -267,7 +274,7 @@ impl State {
 
     pub fn save_world_to_disk(&mut self) -> bool {
         let world = self.world.read();
-        let saved = minerust::SavedWorld::from_world_with_config_and_version(
+        let mut saved = minerust::SavedWorld::from_world_with_config_and_version(
             &world.chunks,
             world.seed,
             (
@@ -280,6 +287,7 @@ impl State {
             world.generator_version,
             world.generation,
         );
+        saved.add_chunks(&world.unloaded_edits);
         match save_world(DEFAULT_WORLD_FILE, &saved) {
             Ok(()) => {
                 log(
@@ -323,7 +331,10 @@ impl State {
                 saved.generator_version,
                 saved.generation,
             );
-            world.generate_chunks_in_radius(0, 0, minerust::render_distance());
+            // The surroundings of the player and, below, the edited columns;
+            // the rest streams in as in a new world.
+            let column = |v: f32| (v / CHUNK_SIZE as f32).floor() as i32;
+            world.generate_chunks_in_radius(column(saved.player_x), column(saved.player_z), 2);
         }
         self.indirect_manager.clear();
         self.water_indirect_manager.clear();
@@ -340,6 +351,7 @@ impl State {
         {
             let mut world = self.world.write();
             for chunk_data in &saved.chunks {
+                world.generate_chunks_in_radius(chunk_data.cx, chunk_data.cz, 0);
                 if let Some(chunk) = world.chunks.get_mut(&(chunk_data.cx, chunk_data.cz)) {
                     for (&sy, block_data) in &chunk_data.subchunks {
                         if let Some(subchunk) = chunk.subchunks.get_mut(sy as usize) {
@@ -380,10 +392,9 @@ impl State {
         self.mesh_loader =
             minerust::MeshLoader::new(self.world.clone(), minerust::get_mesh_worker_count());
         self.deferred_mesh_results.clear();
-        self.post.reset_history();
+        self.scene.reset_history();
         self.chunks_rendered = 0;
         self.subchunks_rendered = 0;
-        self.hiz_valid = false;
         self.visible_chunk_columns.clear();
         self.visible_chunk_cache_center = (i32::MIN, i32::MIN);
         self.visible_chunk_columns_dirty = true;
@@ -416,7 +427,9 @@ impl State {
             wgpu::PresentMode::Fifo => minerust::DEFAULT_PRESENT_MODE,
             _ => wgpu::PresentMode::Fifo,
         };
-        self.surface.configure(&self.device, &self.config);
+        if let Some(surface) = &self.surface {
+            surface.configure(&self.device, &self.config);
+        }
     }
 
     pub(super) fn start_new_world(&mut self) {
@@ -452,13 +465,12 @@ impl State {
         self.mesh_loader =
             minerust::MeshLoader::new(self.world.clone(), minerust::get_mesh_worker_count());
         self.deferred_mesh_results.clear();
-        self.post.reset_history();
+        self.scene.reset_history();
         self.chunks_rendered = 0;
         self.subchunks_rendered = 0;
         self.enqueue_all_dirty_meshes();
         self.indirect_manager.clear();
         self.water_indirect_manager.clear();
-        self.hiz_valid = false;
         self.visible_chunk_columns.clear();
         self.visible_chunk_cache_center = (i32::MIN, i32::MIN);
         self.visible_chunk_columns_dirty = true;

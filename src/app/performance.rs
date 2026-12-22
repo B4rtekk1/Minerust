@@ -35,7 +35,7 @@ pub fn process_cpu_time_ms() -> Option<f64> {
 }
 
 /// Includes CPU time of all threads, including generation and mesh workers.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn process_cpu_time_ms() -> Option<f64> {
     let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
     // SAFETY: clock_gettime initializes the valid output pointer on success.
@@ -48,7 +48,11 @@ pub fn process_cpu_time_ms() -> Option<f64> {
 }
 
 /// Other platforms retain the elapsed wall-clock fallback in the HUD.
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "android"
+)))]
 pub fn process_cpu_time_ms() -> Option<f64> {
     None
 }

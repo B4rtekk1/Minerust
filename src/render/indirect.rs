@@ -3,7 +3,7 @@ use rustc_hash::FxHashMap;
 
 use crate::constants::{CHUNK_UNLOAD_DISTANCE, NUM_SUBCHUNKS};
 use crate::render::frustum::AABB;
-use crate::render::quad::{PackedQuad, TERRAIN_GROUPS, group_terrain_quads};
+use crate::render::quad::{CUTOUT_GROUP, PackedQuad, TERRAIN_GROUPS, group_terrain_quads};
 
 use crate::logger::{LogLevel, log};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,7 +19,7 @@ const MAX_CHUNK_COLUMNS: usize =
 const MAX_SUBCHUNKS: usize = MAX_CHUNK_COLUMNS * NUM_SUBCHUNKS as usize;
 
 /// Smallest initial arena sizes. Geometry grows on demand beyond them.
-const TERRAIN_INITIAL_ARENA_BYTES: usize = 64 * 1024 * 1024;
+const TERRAIN_INITIAL_ARENA_BYTES: usize = if crate::MOBILE { 16 } else { 64 } * 1024 * 1024;
 /// Terrain quads (all LOD variants) per loaded chunk column, measured over
 /// generated terrain (seed 12345 and 777, render distance 32: 17.5 to 20.3
 /// million live quads for about 3,300 columns, ~6,000 per column).
@@ -328,6 +328,10 @@ pub struct SubchunkKey {
     pub subchunk_y: i32,
 }
 
+/// `SubchunkAlloc::groups` of the water arena.
+const WATER_GROUP: usize = 0;
+const GLASS_GROUP: usize = 1;
+
 /// CPU-side record of where a subchunk's data lives inside the unified buffers.
 #[derive(Copy, Clone, Debug)]
 struct SubchunkAlloc {
@@ -335,7 +339,8 @@ struct SubchunkAlloc {
     quad_offset: u32,
     /// Number of quad descriptors belonging to this subchunk.
     quad_count: u32,
-    /// Quads per draw group (terrain only; see `TERRAIN_GROUPS`).
+    /// Quads per draw group (see `TERRAIN_GROUPS`; in the water arena
+    /// `WATER_GROUP` and `GLASS_GROUP`).
     groups: [u32; TERRAIN_GROUPS],
     /// Far and LOD ranges are relative to `quad_offset`, so compaction only
     /// needs to relocate the allocation's base offset.
@@ -570,26 +575,14 @@ impl FreeList {
     }
 }
 
-/// Manages GPU-side geometry and indirect draw commands for all visible subchunks.
-///
-/// `IndirectManager` owns a growable unified quad arena and assigns subregions of
-/// that buffer to individual subchunks via a
-/// free-list allocator.  A GPU compute pass then performs frustum and Hi-Z
-/// occlusion culling each frame, writing surviving draw commands into a separate
-/// indirect command buffer that is consumed by the main render pass.
-///
-pub struct IndirectManager {
-    /// Single large vertex buffer shared by all subchunks.
-    unified_quad_buffer: wgpu::Buffer,
-
+/// GPU side of culling: the compute passes that test every subchunk against
+/// the frustum and the Hi-Z pyramid, and the draw lists they write.
+struct GpuCulling {
     /// Staging buffer for all draw commands before culling (written by CPU).
     #[allow(dead_code)]
     draw_commands_buffer: wgpu::Buffer,
     /// Output buffer for draw commands that survive the culling pass.
     visible_draw_commands_buffer: wgpu::Buffer,
-
-    /// Per-slot AABB and draw-argument metadata consumed by the culling shader.
-    subchunk_meta_buffer: Option<wgpu::Buffer>,
 
     /// Atomic counter incremented by the culling shader for each visible subchunk.
     visible_count_buffer: wgpu::Buffer,
@@ -604,31 +597,11 @@ pub struct IndirectManager {
     draw_buckets_buffer: wgpu::Buffer,
     /// Per-bucket draw counts and scatter cursors (2 × `SORT_BUCKETS`).
     sort_counters_buffer: wgpu::Buffer,
-    /// Static `(0,1,2)(0,2,3)` index pattern shared by every terrain draw.
-    quad_index_buffer: wgpu::Buffer,
     /// Scatters culled terrain draws into bucket order.
     sort_pipeline: wgpu::ComputePipeline,
     /// CPU-readable staging copy of `visible_count_buffer` (for debugging/stats).
     #[allow(dead_code)]
     visible_count_staging: wgpu::Buffer,
-
-    /// Map from subchunk identity to its current buffer allocation.
-    allocations: FxHashMap<SubchunkKey, SubchunkAlloc>,
-    /// High-water mark for vertex allocations (used when no free block fits).
-    next_quad_offset: u32,
-    /// Number of subchunks currently allocated.
-    active_subchunk_count: u32,
-    /// Shared culling slots. Only the terrain manager owns these; its metadata
-    /// contains draw ranges for both terrain and water.
-    cull_allocations: FxHashMap<SubchunkKey, usize>,
-    /// CPU copy of the AABB for every shared metadata slot. This lets a quad
-    /// arena relocation rebuild draw ranges for all live subchunks.
-    cull_aabbs: FxHashMap<SubchunkKey, (AABB, CullBounds)>,
-    /// One past the highest culling slot, bounding the single dispatch.
-    max_slot_bound: u32,
-    free_slots: Vec<usize>,
-
-    /// Free-list for index buffer regions, keyed by block size for O(log n) lookup.
 
     /// Compute pipeline that performs per-subchunk frustum + Hi-Z culling.
     cull_pipeline: wgpu::ComputePipeline,
@@ -641,57 +614,10 @@ pub struct IndirectManager {
 
     /// Nearest-neighbor sampler used to read the Hi-Z mip chain.
     hiz_sampler: wgpu::Sampler,
-
-    /// Free-list for vertex buffer regions, keyed by block size for O(log n) lookup.
-    free_quad_blocks: FreeList,
-    /// Metadata slots freed this frame whose zeroing is still to be
-    /// uploaded; written together (in contiguous runs) once per frame
-    /// instead of one `write_buffer` per subchunk.
-    pending_slot_clears: rustc_hash::FxHashSet<usize>,
-    /// Current capacity of the growable quad arena.
-    max_quads: usize,
-    /// Set after the arena is replaced; the renderer must rebuild its vertex-pulling bind group.
-    quad_buffer_rebind_pending: bool,
-    /// Set when compaction changes existing allocation offsets.
-    cull_metadata_refresh_pending: bool,
-    /// Short label used in logs.
-    label: &'static str,
-    /// Quads in live allocations (excludes free blocks).
-    live_quads: u64,
-    /// A larger arena being allocated on a background thread. Allocating a
-    /// buffer of hundreds of MiB takes the driver tens of milliseconds, so
-    /// growth is started early, off the main thread, and only swapped in
-    /// (a GPU-side copy) once ready.
-    pending_arena: Option<std::sync::mpsc::Receiver<(wgpu::Buffer, usize)>>,
 }
 
-/// Start allocating a larger arena in the background once live geometry
-/// fills this fraction of the current one.
-const ARENA_PREGROW_FILL: f64 = 0.7;
-
-impl IndirectManager {
-    /// Creates a new `IndirectManager` and allocates all GPU-side buffers.
-    ///
-    /// No geometry is uploaded at construction time; call [`upload_subchunk`]
-    /// to populate the buffers before rendering.
-    pub fn new(device: &wgpu::Device) -> Self {
-        Self::with_budget(device, IndirectBufferBudget::TERRAIN)
-    }
-
-    /// Creates a new `IndirectManager` with a custom geometry budget.
-    pub fn with_budget(device: &wgpu::Device, budget: IndirectBufferBudget) -> Self {
-        let max_quads = budget.initial_quads(device);
-        let label = budget.label();
-
-        let unified_quad_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(&format!("{label} Unified Quad Buffer")),
-            size: (max_quads * size_of::<PackedQuad>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-
+impl GpuCulling {
+    fn new(device: &wgpu::Device, is_terrain: bool) -> Self {
         let draw_commands_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Draw Commands Buffer"),
             size: (MAX_SUBCHUNKS * size_of::<DrawIndirect>()) as u64,
@@ -700,7 +626,6 @@ impl IndirectManager {
         });
 
         // Terrain emits up to one draw per visible face direction.
-        let is_terrain = label == IndirectBufferBudget::TERRAIN.label();
         let draws_per_subchunk = if is_terrain {
             MAX_TERRAIN_DRAWS_PER_SUBCHUNK
         } else {
@@ -719,17 +644,6 @@ impl IndirectManager {
                 | wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-
-        // Only the terrain manager owns the shared record buffer. Water uses
-        // that same buffer for vertex pulling and no longer allocates a copy.
-        let subchunk_meta_buffer = (label == IndirectBufferBudget::TERRAIN.label()).then(|| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Shared Subchunk Metadata Buffer"),
-                size: (MAX_SUBCHUNKS * size_of::<SubchunkGpuMeta>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
         });
 
         let visible_count_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -782,22 +696,6 @@ impl IndirectManager {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let pattern_quads = if is_terrain { MAX_QUADS_PER_DRAW } else { 1 };
-        let pattern: Vec<u32> = (0..pattern_quads as u32)
-            .flat_map(|quad| {
-                let v = quad * 4;
-                [v, v + 1, v + 2, v, v + 2, v + 3]
-            })
-            .collect();
-        let quad_index_buffer = wgpu::util::DeviceExt::create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("Quad Index Pattern Buffer"),
-                contents: bytemuck::cast_slice(&pattern),
-                usage: wgpu::BufferUsages::INDEX,
-            },
-        );
-
         let visible_count_staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Visible Count Staging"),
             size: 4,
@@ -992,19 +890,149 @@ impl IndirectManager {
         });
 
         Self {
-            unified_quad_buffer,
             draw_commands_buffer,
             visible_draw_commands_buffer,
-            subchunk_meta_buffer,
             visible_count_buffer,
             cutout_draw_commands_buffer,
             cutout_count_buffer,
             unsorted_draw_commands_buffer,
             draw_buckets_buffer,
             sort_counters_buffer,
-            quad_index_buffer,
             sort_pipeline,
             visible_count_staging,
+            cull_pipeline,
+            cull_bind_group_layout,
+            cull_uniforms_buffer,
+            hiz_sampler,
+            cull_bind_group: None,
+        }
+    }
+}
+
+/// Manages GPU-side geometry and indirect draw commands for all visible subchunks.
+///
+/// `IndirectManager` owns a growable unified quad arena and assigns subregions of
+/// that buffer to individual subchunks via a
+/// free-list allocator.  A GPU compute pass then performs frustum and Hi-Z
+/// occlusion culling each frame, writing surviving draw commands into a separate
+/// indirect command buffer that is consumed by the main render pass.
+///
+pub struct IndirectManager {
+    /// Single large vertex buffer shared by all subchunks.
+    unified_quad_buffer: wgpu::Buffer,
+
+    /// The culling pass and its draw lists; `None` when the CPU culls
+    /// ([`crate::MOBILE`], see [`Self::cull_on_cpu`]).
+    gpu: Option<GpuCulling>,
+
+    /// Per-slot AABB and draw-argument metadata consumed by the culling shader.
+    subchunk_meta_buffer: Option<wgpu::Buffer>,
+
+    /// Static `(0,1,2)(0,2,3)` index pattern shared by every terrain draw.
+    quad_index_buffer: wgpu::Buffer,
+    /// Map from subchunk identity to its current buffer allocation.
+    allocations: FxHashMap<SubchunkKey, SubchunkAlloc>,
+    /// High-water mark for vertex allocations (used when no free block fits).
+    next_quad_offset: u32,
+    /// Number of subchunks currently allocated.
+    active_subchunk_count: u32,
+    /// Shared culling slots. Only the terrain manager owns these; its metadata
+    /// contains draw ranges for both terrain and water.
+    cull_allocations: FxHashMap<SubchunkKey, usize>,
+    /// CPU copy of the AABB for every shared metadata slot. This lets a quad
+    /// arena relocation rebuild draw ranges for all live subchunks.
+    cull_aabbs: FxHashMap<SubchunkKey, (AABB, CullBounds)>,
+    /// One past the highest culling slot, bounding the single dispatch.
+    max_slot_bound: u32,
+    free_slots: Vec<usize>,
+
+    /// Free-list for index buffer regions, keyed by block size for O(log n) lookup.
+
+    /// Free-list for vertex buffer regions, keyed by block size for O(log n) lookup.
+    free_quad_blocks: FreeList,
+    /// Metadata slots freed this frame whose zeroing is still to be
+    /// uploaded; written together (in contiguous runs) once per frame
+    /// instead of one `write_buffer` per subchunk.
+    pending_slot_clears: rustc_hash::FxHashSet<usize>,
+    /// Current capacity of the growable quad arena.
+    max_quads: usize,
+    /// Set after the arena is replaced; the renderer must rebuild its vertex-pulling bind group.
+    quad_buffer_rebind_pending: bool,
+    /// Set when compaction changes existing allocation offsets.
+    cull_metadata_refresh_pending: bool,
+    /// Short label used in logs.
+    label: &'static str,
+    /// Quads in live allocations (excludes free blocks).
+    live_quads: u64,
+    /// A larger arena being allocated on a background thread. Allocating a
+    /// buffer of hundreds of MiB takes the driver tens of milliseconds, so
+    /// growth is started early, off the main thread, and only swapped in
+    /// (a GPU-side copy) once ready.
+    pending_arena: Option<std::sync::mpsc::Receiver<(wgpu::Buffer, usize)>>,
+}
+
+/// Start allocating a larger arena in the background once live geometry
+/// fills this fraction of the current one.
+const ARENA_PREGROW_FILL: f64 = 0.7;
+
+impl IndirectManager {
+    /// Creates a new `IndirectManager` and allocates all GPU-side buffers.
+    ///
+    /// No geometry is uploaded at construction time; call [`upload_subchunk`]
+    /// to populate the buffers before rendering.
+    pub fn new(device: &wgpu::Device) -> Self {
+        Self::with_budget(device, IndirectBufferBudget::TERRAIN)
+    }
+
+    /// Creates a new `IndirectManager` with a custom geometry budget.
+    pub fn with_budget(device: &wgpu::Device, budget: IndirectBufferBudget) -> Self {
+        let max_quads = budget.initial_quads(device);
+        let label = budget.label();
+
+        let unified_quad_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(&format!("{label} Unified Quad Buffer")),
+            size: (max_quads * size_of::<PackedQuad>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+
+        let is_terrain = label == IndirectBufferBudget::TERRAIN.label();
+        let gpu = (!crate::MOBILE).then(|| GpuCulling::new(device, is_terrain));
+
+        // Only the terrain manager owns the shared record buffer. Water uses
+        // that same buffer for vertex pulling and no longer allocates a copy.
+        let subchunk_meta_buffer = (label == IndirectBufferBudget::TERRAIN.label()).then(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Shared Subchunk Metadata Buffer"),
+                size: (MAX_SUBCHUNKS * size_of::<SubchunkGpuMeta>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+
+        let pattern_quads = if is_terrain { MAX_QUADS_PER_DRAW } else { 1 };
+        let pattern: Vec<u32> = (0..pattern_quads as u32)
+            .flat_map(|quad| {
+                let v = quad * 4;
+                [v, v + 1, v + 2, v, v + 2, v + 3]
+            })
+            .collect();
+        let quad_index_buffer = wgpu::util::DeviceExt::create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("Quad Index Pattern Buffer"),
+                contents: bytemuck::cast_slice(&pattern),
+                usage: wgpu::BufferUsages::INDEX,
+            },
+        );
+
+        Self {
+            unified_quad_buffer,
+            gpu,
+            subchunk_meta_buffer,
+            quad_index_buffer,
             allocations: FxHashMap::default(),
             next_quad_offset: 0,
             active_subchunk_count: 0,
@@ -1019,11 +1047,6 @@ impl IndirectManager {
             },
             free_quad_blocks: FreeList::default(),
             pending_slot_clears: Default::default(),
-            cull_pipeline,
-            cull_bind_group_layout,
-            cull_bind_group: None,
-            cull_uniforms_buffer,
-            hiz_sampler,
             max_quads,
             quad_buffer_rebind_pending: false,
             cull_metadata_refresh_pending: false,
@@ -1043,25 +1066,27 @@ impl IndirectManager {
         hiz_view: &wgpu::TextureView,
         water: &IndirectManager,
     ) {
-        self.cull_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let meta = self.subchunk_meta_buffer().as_entire_binding();
+        let (gpu, water) = (self.gpu(), water.gpu());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Cull Bind Group"),
-            layout: &self.cull_bind_group_layout,
+            layout: &gpu.cull_bind_group_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.cull_uniforms_buffer.as_entire_binding(),
+                    resource: gpu.cull_uniforms_buffer.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: self.subchunk_meta_buffer().as_entire_binding(),
+                    resource: meta,
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: self.visible_draw_commands_buffer.as_entire_binding(),
+                    resource: gpu.visible_draw_commands_buffer.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: self.visible_count_buffer.as_entire_binding(),
+                    resource: gpu.visible_count_buffer.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
@@ -1077,30 +1102,33 @@ impl IndirectManager {
                 },
                 wgpu::BindGroupEntry {
                     binding: 7,
-                    resource: wgpu::BindingResource::Sampler(&self.hiz_sampler),
+                    resource: wgpu::BindingResource::Sampler(&gpu.hiz_sampler),
                 },
                 wgpu::BindGroupEntry {
                     binding: 8,
-                    resource: self.cutout_draw_commands_buffer.as_entire_binding(),
+                    resource: gpu.cutout_draw_commands_buffer.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 9,
-                    resource: self.cutout_count_buffer.as_entire_binding(),
+                    resource: gpu.cutout_count_buffer.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 10,
-                    resource: self.unsorted_draw_commands_buffer.as_entire_binding(),
+                    resource: gpu.unsorted_draw_commands_buffer.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 11,
-                    resource: self.draw_buckets_buffer.as_entire_binding(),
+                    resource: gpu.draw_buckets_buffer.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 12,
-                    resource: self.sort_counters_buffer.as_entire_binding(),
+                    resource: gpu.sort_counters_buffer.as_entire_binding(),
                 },
             ],
-        }));
+        });
+        if let Some(gpu) = &mut self.gpu {
+            gpu.cull_bind_group = Some(bind_group);
+        }
     }
 
     /// Uploads or replaces a subchunk's geometry in the unified buffers.
@@ -1203,7 +1231,20 @@ impl IndirectManager {
             let (grouped, groups) = group_terrain_quads(quads);
             (Some(grouped), groups, None)
         } else {
-            (None, [0; TERRAIN_GROUPS], None)
+            // Water arena: water quads first, glass behind them, so each can
+            // be drawn on its own.
+            let is_water = |quad: &PackedQuad| quad.material() < crate::core::block::GLASS_MATERIAL_BASE;
+            let water = quads.iter().filter(|quad| is_water(quad)).count();
+            let mut groups = [0; TERRAIN_GROUPS];
+            groups[WATER_GROUP] = water as u32;
+            groups[GLASS_GROUP] = (quads.len() - water) as u32;
+            let sorted = quads[..water].iter().all(is_water);
+            let grouped = (!sorted).then(|| {
+                let (mut front, back): (Vec<_>, Vec<_>) = quads.iter().copied().partition(is_water);
+                front.extend(back);
+                front
+            });
+            (grouped, groups, None)
         };
         let quads = grouped.as_deref().unwrap_or(quads);
         let quad_count = quads.len() as u32;
@@ -1722,18 +1763,18 @@ impl IndirectManager {
     ) {
         // Counters are reset on the GPU timeline: no per-frame staging
         // uploads (each `queue.write_buffer` allocates a staging copy).
-        encoder.clear_buffer(&water.visible_count_buffer, 0, None);
-        encoder.clear_buffer(&self.cutout_count_buffer, 0, None);
-        encoder.clear_buffer(&self.sort_counters_buffer, 0, None);
+        encoder.clear_buffer(&water.gpu().visible_count_buffer, 0, None);
+        encoder.clear_buffer(&self.gpu().cutout_count_buffer, 0, None);
+        encoder.clear_buffer(&self.gpu().sort_counters_buffer, 0, None);
         if !self.cull_allocations.is_empty() {
             let slots = self.max_slot_bound as u64;
             encoder.clear_buffer(
-                &water.visible_draw_commands_buffer,
+                &water.gpu().visible_draw_commands_buffer,
                 0,
                 Some(slots * size_of::<DrawIndirect>() as u64),
             );
             encoder.clear_buffer(
-                &self.cutout_draw_commands_buffer,
+                &self.gpu().cutout_draw_commands_buffer,
                 0,
                 Some(slots * size_of::<DrawIndexedIndirect>() as u64),
             );
@@ -1747,10 +1788,10 @@ impl IndirectManager {
             hiz_size,
             screen_size,
             underwater_range,
-            &self.cull_uniforms_buffer,
-            &self.visible_count_buffer,
-            &self.visible_draw_commands_buffer,
-            self.cull_bind_group.as_ref(),
+            &self.gpu().cull_uniforms_buffer,
+            &self.gpu().visible_count_buffer,
+            &self.gpu().visible_draw_commands_buffer,
+            self.gpu().cull_bind_group.as_ref(),
             "Culling Pass",
             timestamp_query_set,
             timestamp_start,
@@ -1826,7 +1867,7 @@ impl IndirectManager {
                     }
                 }),
             });
-            cpass.set_pipeline(&self.cull_pipeline);
+            cpass.set_pipeline(&self.gpu().cull_pipeline);
             cpass.set_bind_group(0, bind_group, &[]);
 
             let workgroup_count = (active + 127) / 128;
@@ -1834,10 +1875,15 @@ impl IndirectManager {
 
             // Order the visible terrain draws front to back (wgpu inserts the
             // storage barrier between the two dispatches).
-            cpass.set_pipeline(&self.sort_pipeline);
+            cpass.set_pipeline(&self.gpu().sort_pipeline);
             let max_draws = active * MAX_TERRAIN_DRAWS_PER_SUBCHUNK as u32;
             cpass.dispatch_workgroups(max_draws.div_ceil(128), 1, 1);
         }
+    }
+
+    /// The culling pass and draw lists of the desktop renderer.
+    fn gpu(&self) -> &GpuCulling {
+        self.gpu.as_ref().expect("GPU culling is disabled on mobile")
     }
 
     /// Returns the compact descriptor buffer consumed by vertex-pulling shaders.
@@ -1854,7 +1900,7 @@ impl IndirectManager {
 
     /// Returns a reference to the visible (post-cull) indirect draw command buffer.
     pub fn draw_commands(&self) -> &wgpu::Buffer {
-        &self.visible_draw_commands_buffer
+        &self.gpu().visible_draw_commands_buffer
     }
 
     /// Returns the main visible-count buffer (used as an indirect dispatch argument).
@@ -1865,12 +1911,12 @@ impl IndirectManager {
 
     /// Visible alpha-tested terrain draws (terrain manager only).
     pub fn cutout_draw_commands(&self) -> &wgpu::Buffer {
-        &self.cutout_draw_commands_buffer
+        &self.gpu().cutout_draw_commands_buffer
     }
 
     /// Number of entries in [`Self::cutout_draw_commands`] this frame.
     pub fn cutout_count_buffer(&self) -> &wgpu::Buffer {
-        &self.cutout_count_buffer
+        &self.gpu().cutout_count_buffer
     }
 
     /// Upper bound on terrain draws the culling pass can emit this frame.
@@ -1884,7 +1930,7 @@ impl IndirectManager {
     }
 
     pub fn visible_count_buffer(&self) -> &wgpu::Buffer {
-        &self.visible_count_buffer
+        &self.gpu().visible_count_buffer
     }
 
     /// Returns the number of subchunks currently allocated.
@@ -1917,9 +1963,132 @@ impl IndirectManager {
     }
 }
 
+/// One draw of the CPU culler: quads of the arena, and the metadata slot the
+/// vertex shader reads the subchunk's position from.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct QuadDraw {
+    pub first_quad: u32,
+    pub quads: u32,
+    pub slot: u32,
+}
+
+/// Draws surviving [`IndirectManager::cull_on_cpu`], nearest subchunks first
+/// (water and glass: farthest first, for blending). Reused between frames.
+#[derive(Default)]
+pub struct VisibleDraws {
+    pub opaque: Vec<QuadDraw>,
+    pub cutout: Vec<QuadDraw>,
+    pub water: Vec<QuadDraw>,
+    pub glass: Vec<QuadDraw>,
+    /// Slots in the frustum: (squared distance, key, slot).
+    order: Vec<(f32, SubchunkKey, u32)>,
+}
+
+/// Beyond this horizontal distance the CPU culler draws the merged far mesh.
+/// Closer than on the desktop: vertices cost more on tile-based GPUs, and the
+/// light renderer has less detail to lose.
+const CPU_FAR_DISTANCE: f32 = 64.0;
+
+impl IndirectManager {
+    /// Frustum and face-direction culling on the CPU, for GPUs without fast
+    /// (or any) `multi_draw_indirect_count`: with a phone's short render
+    /// distance only a few thousand subchunks have to be tested. Face groups
+    /// next to each other in the arena are merged into one draw.
+    pub fn cull_on_cpu(
+        &self,
+        water: &IndirectManager,
+        frustum_planes: &[[f32; 4]; 6],
+        eye: [f32; 3],
+        underwater_range: f32,
+        out: &mut VisibleDraws,
+    ) {
+        out.opaque.clear();
+        out.cutout.clear();
+        out.water.clear();
+        out.glass.clear();
+        out.order.clear();
+        for (key, &slot) in &self.cull_allocations {
+            let Some((aabb, _)) = self.cull_aabbs.get(key) else {
+                continue;
+            };
+            let (min, max) = (aabb.min.to_array(), aabb.max.to_array());
+            let visible = frustum_planes.iter().all(|plane| {
+                let distance: f32 = (0..3)
+                    .map(|i| plane[i] * if plane[i] > 0.0 { max[i] } else { min[i] })
+                    .sum();
+                distance + plane[3] >= 0.0
+            });
+            if visible {
+                let distance: f32 = (0..3)
+                    .map(|i| (eye[i].clamp(min[i], max[i]) - eye[i]).powi(2))
+                    .sum();
+                out.order.push((distance, *key, slot as u32));
+            }
+        }
+        out.order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+        for &(_, key, slot) in &out.order {
+            let (aabb, _) = &self.cull_aabbs[&key];
+            let (min, max) = (aabb.min.to_array(), aabb.max.to_array());
+            let horizontal = [0, 2]
+                .map(|i: usize| eye[i].clamp(min[i], max[i]) - eye[i])
+                .iter()
+                .map(|d| d * d)
+                .sum::<f32>()
+                .sqrt();
+            if let Some(alloc) = self.allocations.get(&key)
+                && (underwater_range <= 0.0 || horizontal < underwater_range)
+            {
+                let ranges = alloc.terrain_ranges();
+                let range = if horizontal >= CPU_FAR_DISTANCE {
+                    ranges.far
+                } else {
+                    ranges.near
+                };
+                let mut first_quad = range.quad_offset;
+                for (dir, &quads) in range.groups.iter().enumerate() {
+                    if quads > 0 {
+                        let draw = QuadDraw {
+                            first_quad,
+                            quads,
+                            slot,
+                        };
+                        if dir == CUTOUT_GROUP {
+                            out.cutout.push(draw);
+                        } else if direction_visible(dir, min, max, eye) {
+                            match out.opaque.last_mut() {
+                                Some(last)
+                                    if last.slot == slot
+                                        && last.first_quad + last.quads == first_quad =>
+                                {
+                                    last.quads += quads;
+                                }
+                                _ => out.opaque.push(draw),
+                            }
+                        }
+                    }
+                    first_quad += quads;
+                }
+            }
+            if let Some(alloc) = water.allocations.get(&key) {
+                let (water, glass) = (alloc.groups[WATER_GROUP], alloc.groups[GLASS_GROUP]);
+                for (draws, first_quad, quads) in [
+                    (&mut out.water, alloc.quad_offset, water),
+                    (&mut out.glass, alloc.quad_offset + water, glass),
+                ] {
+                    if quads > 0 {
+                        draws.push(QuadDraw { first_quad, quads, slot });
+                    }
+                }
+            }
+        }
+        out.water.reverse();
+        out.glass.reverse();
+    }
+}
+
 /// CPU mirror of `direction_visible` in `cull.wgsl` (kept in sync by the
 /// test below): can any face of direction `dir` in the AABB face the eye?
-#[cfg(test)]
 fn direction_visible(dir: usize, aabb_min: [f32; 3], aabb_max: [f32; 3], eye: [f32; 3]) -> bool {
     const MARGIN: f32 = 0.05;
     match dir {

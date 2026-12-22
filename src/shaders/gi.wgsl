@@ -90,11 +90,11 @@ struct GiParams {
 @group(0) @binding(5) var texture_sampler: sampler;
 @group(0) @binding(6) var<uniform> gi: GiParams;
 
-/// Surface metadata: x = normal index + 1, y = plane offset, z = linear depth,
-/// w = material atlas layer + 1 (0 = no surface).
-@group(0) @binding(7) var geometry_out: texture_storage_2d<rgba32float, write>;
-@group(0) @binding(8) var geometry: texture_2d<f32>;
-@group(0) @binding(9) var geometry_prev: texture_2d<f32>;
+/// Surface metadata, packed into 8 bytes (`pack_geometry`): almost every
+/// pass reads it for each of its taps.
+@group(0) @binding(7) var geometry_out: texture_storage_2d<rg32uint, write>;
+@group(0) @binding(8) var geometry: texture_2d<u32>;
+@group(0) @binding(9) var geometry_prev: texture_2d<u32>;
 /// Noisy irradiance of this frame (rgb).
 @group(0) @binding(10) var raw_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(11) var raw_in: texture_2d<f32>;
@@ -185,6 +185,36 @@ const AXIS_TANGENTS = array<vec3<f32>, 6>(
     vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(1.0, 0.0, 0.0),
     vec3<f32>(-1.0, 0.0, 0.0), vec3<f32>(1.0, 0.0, 0.0),
 );
+
+/// Steps per block of the packed depth: 20 bits reach 128 blocks, past
+/// CACHE_RANGE, in steps far below every depth tolerance.
+const GEOMETRY_DEPTH_SCALE: f32 = 8192.0;
+
+/// Surface metadata (x = normal index + 1, y = plane offset, z = linear
+/// depth, w = material atlas layer + 1; all 0 = no surface) as two words:
+/// the plane offset, then normal (bits 0..3), layer (3..12) and depth.
+/// `gi_sample` in terrain.wgsl reads the normal and the plane offset.
+fn pack_geometry(g: vec4<f32>) -> vec4<u32> {
+    let depth = u32(clamp(g.z * GEOMETRY_DEPTH_SCALE + 0.5, 0.0, 1048575.0));
+    return vec4<u32>(bitcast<u32>(g.y), u32(g.x) | (u32(g.w) << 3u) | (depth << 12u), 0u, 0u);
+}
+
+fn unpack_geometry(words: vec2<u32>) -> vec4<f32> {
+    return vec4<f32>(
+        f32(words.y & 7u),
+        bitcast<f32>(words.x),
+        f32(words.y >> 12u) / GEOMETRY_DEPTH_SCALE,
+        f32((words.y >> 3u) & 0x1ffu),
+    );
+}
+
+fn geometry_at(q: vec2<i32>) -> vec4<f32> {
+    return unpack_geometry(textureLoad(geometry, q, 0).xy);
+}
+
+fn geometry_prev_at(q: vec2<i32>) -> vec4<f32> {
+    return unpack_geometry(textureLoad(geometry_prev, q, 0).xy);
+}
 
 /// Size of the half-resolution targets, read from a texture the calling
 /// pass does not also write (`trace` writes the geometry it would read).
@@ -603,6 +633,17 @@ fn packed_reservoir(r: Reservoir) -> u32 {
     return r.color | (u32(clamp(r.m, 0.0, 1048575.0)) << 12u);
 }
 
+/// Writes this pass's reservoir. An empty one (M = 0, most of the world)
+/// only stores its packed word: with no colour and no samples, readers
+/// never use the stale point next to it.
+fn store_reservoir(h: vec2<i32>, r: Reservoir) {
+    let packed = packed_reservoir(r);
+    if packed != 0u {
+        textureStore(reservoir_pos_out, h, vec4<f32>(r.point, r.w));
+    }
+    textureStore(reservoir_meta_out, h, vec4<u32>(packed, 0u, 0u, 0u));
+}
+
 /// `true` when nothing blocks the way from the surface to the emitter
 /// point, and the emitter is still there.
 fn emitter_visible(pos: vec3<f32>, normal: vec3<f32>, point: vec3<f32>) -> bool {
@@ -649,6 +690,29 @@ fn emitter_count(home: vec3<i32>, c: i32) -> vec2<u32> {
     return vec2<u32>(base, shadow_bits[base]);
 }
 
+/// Which of the 27 subchunks around `home` hold emitters (bit c, see
+/// `subchunk_offset`), from the per-column masks in the grid header: 9
+/// reads for every sample instead of a list lookup per subchunk.
+fn emitter_subchunks(home: vec3<i32>) -> u32 {
+    if home.y < -1 || home.y > 16 {
+        return 0u;
+    }
+    var mask = 0u;
+    for (var k = 0; k < 9; k++) {
+        let column = home.xz + vec2<i32>(k % 3 - 1, k / 3 - 1);
+        let slot = shadow_grid.slots[(column.x & 15) + (column.y & 15) * 16];
+        if slot.x != column.x || slot.y != column.y {
+            continue;
+        }
+        // The column's bits for home.y - 1, home.y, home.y + 1 (0 outside
+        // the world), spread to every third bit.
+        let levels = (((bitcast<u32>(slot.w) >> 16u) << 2u) >> u32(home.y + 1)) & 7u;
+        let spread = (levels & 1u) | ((levels & 2u) << 2u) | ((levels & 4u) << 4u);
+        mask |= spread << u32(k % 3 + (k / 3) * 9);
+    }
+    return mask;
+}
+
 /// RIS over emitter points around the surface, then visibility reuse.
 fn initial_reservoir(pos: vec3<f32>, normal: vec3<f32>, seed: u32) -> Reservoir {
     var r = empty_reservoir();
@@ -660,14 +724,10 @@ fn initial_reservoir(pos: vec3<f32>, normal: vec3<f32>, seed: u32) -> Reservoir 
     );
     // Bit c: neighbouring subchunk c holds emitters (most are empty). A
     // mask instead of a compacted list keeps everything in registers.
-    var mask = 0u;
+    let mask = emitter_subchunks(home);
     var total = 0u;
-    for (var c = 0; c < 27; c++) {
-        let count = emitter_count(home, c).y;
-        if count > 0u {
-            mask |= 1u << u32(c);
-            total += count;
-        }
+    for (var rest = mask; rest != 0u; rest &= rest - 1u) {
+        total += emitter_count(home, i32(firstTrailingBit(rest))).y;
     }
     if total == 0u {
         // No emitters around: an empty reservoir (M = 0) that the reuse
@@ -735,7 +795,7 @@ fn temporal_reuse(current: Reservoir, surface: vec4<f32>, metadata: vec4<f32>, s
     if any(q < vec2<i32>(0)) || any(q >= size) {
         return current;
     }
-    let old_geometry = textureLoad(geometry_prev, q, 0);
+    let old_geometry = geometry_prev_at(q);
     let prev_distance = length(pos - gi.prev_camera_pos);
     if !same_plane(metadata.xy, old_geometry.xy, plane_tolerance(pos))
         || abs(prev_distance - old_geometry.z) > max(0.15, prev_distance * 0.08) {
@@ -766,17 +826,21 @@ fn restir_begin(h: vec2<i32>, surface: vec4<f32>, metadata: vec4<f32>) {
         let size = vec2<i32>(textureDimensions(raw_out));
         r = temporal_reuse(initial_reservoir(surface.xyz, normal, seed), surface, metadata, seed, size);
     }
-    textureStore(reservoir_pos_out, h, vec4<f32>(r.point, r.w));
-    textureStore(reservoir_meta_out, h, vec4<u32>(packed_reservoir(r), 0u, 0u, 0u));
+    store_reservoir(h, r);
 }
 
 /// One spatial reuse iteration at sample `h`; returns the merged reservoir
 /// and the surface it was evaluated for (w = 0: none).
 fn spatial_reuse(h: vec2<i32>, salt: u32) -> Reservoir {
     let size = half_size();
-    let g = textureLoad(geometry, h, 0);
-    var center = load_reservoir(textureLoad(reservoir_pos_in, h, 0), textureLoad(reservoir_meta_in, h, 0).r);
-    if g.x < 0.5 || center.m <= 0.0 {
+    // Empty (M = 0): no emitters around, nothing to reuse.
+    let packed = textureLoad(reservoir_meta_in, h, 0).r;
+    if (packed >> 12u) == 0u {
+        return empty_reservoir();
+    }
+    let g = geometry_at(h);
+    let center = load_reservoir(textureLoad(reservoir_pos_in, h, 0), packed);
+    if g.x < 0.5 {
         return center;
     }
     let pos = world_at(h * 2, vec2<i32>(uniforms.screen_size)).xyz;
@@ -793,12 +857,16 @@ fn spatial_reuse(h: vec2<i32>, salt: u32) -> Reservoir {
         if any(q < vec2<i32>(0)) || any(q >= size) || all(q == h) {
             continue;
         }
-        let tap = textureLoad(geometry, q, 0);
+        let tap_packed = textureLoad(reservoir_meta_in, q, 0).r;
+        if (tap_packed >> 12u) == 0u {
+            continue;
+        }
+        let tap = geometry_at(q);
         // Same facing (axis normals) and a similar depth.
         if abs(tap.x - g.x) >= 0.5 || abs(tap.z - g.z) > RESTIR_DEPTH_TOLERANCE * g.z {
             continue;
         }
-        let neighbour = load_reservoir(textureLoad(reservoir_pos_in, q, 0), textureLoad(reservoir_meta_in, q, 0).r);
+        let neighbour = load_reservoir(textureLoad(reservoir_pos_in, q, 0), tap_packed);
         rng = pcg(rng);
         reservoir_merge(&r, neighbour, pos, normal, unit_float(rng));
     }
@@ -876,7 +944,7 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     if skipped.x < size.x {
         let surface = gi_surface(skipped);
         let metadata = surface_metadata(surface, skipped);
-        textureStore(geometry_out, skipped, metadata);
+        textureStore(geometry_out, skipped, pack_geometry(metadata));
         textureStore(raw_out, skipped, vec4<f32>(0.0));
         // Every sample keeps a reservoir, traced this frame or not, so
         // spatial reuse stays dense.
@@ -889,7 +957,7 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
         if surface.w > 0.5 && length(surface.xyz - uniforms.camera_pos) <= GI_TRACE_RANGE {
             raw = vec4<f32>(trace_sample(surface, traced), 1.0);
         }
-        textureStore(geometry_out, traced, metadata);
+        textureStore(geometry_out, traced, pack_geometry(metadata));
         textureStore(raw_out, traced, raw);
         restir_begin(traced, surface, metadata);
     }
@@ -905,8 +973,7 @@ fn restir_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let r = spatial_reuse(h, 0x51u);
-    textureStore(reservoir_pos_out, h, vec4<f32>(r.point, r.w));
-    textureStore(reservoir_meta_out, h, vec4<u32>(packed_reservoir(r), 0u, 0u, 0u));
+    store_reservoir(h, r);
 }
 
 /// Second spatial iteration; keeps the result for next frame's temporal
@@ -918,11 +985,10 @@ fn restir_final(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let r = spatial_reuse(h, 0xa7u);
-    textureStore(reservoir_pos_out, h, vec4<f32>(r.point, r.w));
-    textureStore(reservoir_meta_out, h, vec4<u32>(packed_reservoir(r), 0u, 0u, 0u));
+    store_reservoir(h, r);
     var direct = vec3<f32>(0.0);
     let traced = (h.x & 1) == i32((u32(h.y) + gi.frame) & 1u);
-    let g = textureLoad(geometry, h, 0);
+    let g = geometry_at(h);
     if traced && g.x > 0.5 && r.w > 0.0 {
         let pos = world_at(h * 2, vec2<i32>(uniforms.screen_size)).xyz;
         let normal = AXIS_NORMALS[u32(g.x) - 1u];
@@ -952,7 +1018,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(h >= size) {
         return;
     }
-    let g = textureLoad(geometry, h, 0);
+    let g = geometry_at(h);
     let raw = raw_at(h);
     if g.x < 0.5 {
         textureStore(history_out, h, vec4<f32>(0.0));
@@ -988,7 +1054,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
                 if any(q < vec2<i32>(0)) || any(q >= size) {
                     continue;
                 }
-                let old_geometry = textureLoad(geometry_prev, q, 0);
+                let old_geometry = geometry_prev_at(q);
                 // Taps lie up to a texel from the reprojected point, which
                 // on grazing faces is several tenths of a block of distance;
                 // the plane test already pins the face, this only rejects
@@ -1025,7 +1091,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
             if any(q < vec2<i32>(0)) || any(q >= size) {
                 continue;
             }
-            let tap_geometry = textureLoad(geometry, q, 0);
+            let tap_geometry = geometry_at(q);
             let tap_raw = raw_at(q);
             if tap_raw.a <= 0.0 || abs(g.w - tap_geometry.w) >= 0.5
                 || !same_plane(g.xy, tap_geometry.xy, tolerance_here) {
@@ -1107,7 +1173,7 @@ fn atrous_filter(h: vec2<i32>, final_pass: bool) {
     if any(h >= size) {
         return;
     }
-    let g = textureLoad(geometry, h, 0);
+    let g = geometry_at(h);
     if g.x < 0.5 {
         textureStore(filter_out, h, vec4<f32>(0.0));
         return;
@@ -1125,7 +1191,7 @@ fn atrous_filter(h: vec2<i32>, final_pass: bool) {
             if any(q < vec2<i32>(0)) || any(q >= size) {
                 continue;
             }
-            let tap_geometry = textureLoad(geometry, q, 0);
+            let tap_geometry = geometry_at(q);
             if !same_plane(g.xy, tap_geometry.xy, tolerance)
                 || abs(g.w - tap_geometry.w) >= 0.5
                 || abs(g.z - tap_geometry.z) > max(0.08, tolerance * 1.5) {
@@ -1198,7 +1264,7 @@ fn update_cache(@builtin(global_invocation_id) id: vec3<u32>) {
             let h_size = half_size();
             if all(h >= vec2<i32>(0)) && all(h < h_size) {
                 let surface = world_at(h * 2, vec2<i32>(uniforms.screen_size));
-                let metadata = textureLoad(geometry, h, 0);
+                let metadata = geometry_at(h);
                 if surface.w > 0.5 && metadata.x > 0.5 && metadata.w > 0.5
                     && distance(surface.xyz, world_pos) <= gi.cache_spacing * 0.9 {
                     let filtered = textureLoad(cache_current, h, 0);
@@ -1278,7 +1344,7 @@ fn reflect_trace(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(h >= half_size()) {
         return;
     }
-    let g = textureLoad(geometry, h, 0);
+    let g = geometry_at(h);
     var result = vec4<f32>(0.0);
     if g.x > 0.5 && g.w > 0.5 && g.z < REFLECTION_RANGE {
         let pos = world_at(h * 2, vec2<i32>(uniforms.screen_size)).xyz;
@@ -1351,7 +1417,7 @@ fn reflect_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let current = reflection_value(raw);
     let roughness = abs(raw.a) - 1.0;
-    let g = textureLoad(geometry, h, 0);
+    let g = geometry_at(h);
     let pos = world_at(h * 2, vec2<i32>(uniforms.screen_size)).xyz;
     let tolerance = plane_tolerance(pos);
 
@@ -1387,7 +1453,7 @@ fn reflect_temporal(@builtin(global_invocation_id) id: vec3<u32>) {
                 if any(q < vec2<i32>(0)) || any(q >= size) {
                     continue;
                 }
-                let old_geometry = textureLoad(geometry_prev, q, 0);
+                let old_geometry = geometry_prev_at(q);
                 let same_depth = abs(prev_distance - old_geometry.z) <= max(0.15, prev_distance * 0.08);
                 if !same_plane(g.xy, old_geometry.xy, tolerance) || !same_depth
                     || abs(g.w - old_geometry.w) >= 0.5 {

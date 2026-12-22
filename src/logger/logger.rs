@@ -57,8 +57,41 @@ pub fn log(level: LogLevel, message: &str) {
         log_message.level.as_str(),
         log_message.message
     );
+    #[cfg(not(target_os = "android"))]
     print!("{}", formatted);
+    #[cfg(target_os = "android")]
+    logcat::write(&log_message.level, &log_message.message);
     if let Some(ref mut file) = *LOG_FILE.lock().unwrap() {
         let _ = file.write_all(formatted.as_bytes());
+    }
+}
+
+/// Android discards stdout; messages go to the system log instead
+/// (`adb logcat -s minerust`).
+#[cfg(target_os = "android")]
+mod logcat {
+    use super::LogLevel;
+    use std::ffi::{CString, c_char, c_int};
+
+    #[link(name = "log")]
+    unsafe extern "C" {
+        fn __android_log_write(priority: c_int, tag: *const c_char, text: *const c_char) -> c_int;
+    }
+
+    pub fn write(level: &LogLevel, message: &str) {
+        // `android_LogPriority` in android/log.h.
+        let priority = match level {
+            LogLevel::Debug => 3,
+            LogLevel::Info => 4,
+            LogLevel::Warning => 5,
+            LogLevel::Error => 6,
+        };
+        // Longer lines would be cut off.
+        for line in message.lines() {
+            if let Ok(text) = CString::new(line) {
+                // SAFETY: both pointers are valid NUL-terminated strings.
+                unsafe { __android_log_write(priority, c"minerust".as_ptr(), text.as_ptr()) };
+            }
+        }
     }
 }

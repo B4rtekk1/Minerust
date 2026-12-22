@@ -350,49 +350,20 @@ impl State {
         // A growing/compacting arena has a new buffer identity. Rebind it before
         // the render pass while retaining every existing subchunk allocation.
         if self.indirect_manager.take_quad_buffer_rebind() {
-            let layout = self.render_pipeline.get_bind_group_layout(1);
-            self.terrain_quad_bind_group =
-                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("Terrain Quad Vertex Pulling Bind Group"),
-                    layout: &layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.indirect_manager.quad_buffer().as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: self
-                                .indirect_manager
-                                .subchunk_meta_buffer()
-                                .as_entire_binding(),
-                        },
-                    ],
-                });
+            self.terrain_quad_bind_group = Self::create_quad_bind_group(
+                &self.device,
+                &self.quad_bind_group_layout,
+                &self.indirect_manager,
+                &self.indirect_manager,
+            );
         }
         if self.water_indirect_manager.take_quad_buffer_rebind() {
-            let layout = self.water_pipeline.get_bind_group_layout(1);
-            self.water_quad_bind_group =
-                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("Water Quad Vertex Pulling Bind Group"),
-                    layout: &layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self
-                                .water_indirect_manager
-                                .quad_buffer()
-                                .as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: self
-                                .indirect_manager
-                                .subchunk_meta_buffer()
-                                .as_entire_binding(),
-                        },
-                    ],
-                });
+            self.water_quad_bind_group = Self::create_quad_bind_group(
+                &self.device,
+                &self.quad_bind_group_layout,
+                &self.water_indirect_manager,
+                &self.indirect_manager,
+            );
         }
 
         // Upload failure is now reserved for metadata-slot exhaustion; geometry
@@ -1266,14 +1237,13 @@ impl State {
             self.mesh_loader =
                 minerust::MeshLoader::new(self.world.clone(), minerust::get_mesh_worker_count());
         self.deferred_mesh_results.clear();
-        self.post.reset_history();
+            self.scene.reset_history();
             self.dirty_mesh_queue.clear();
             self.dirty_mesh_queued.clear();
             self.chunks_rendered = 0;
             self.subchunks_rendered = 0;
             self.indirect_manager.clear_gpu_data(&self.queue);
             self.water_indirect_manager.clear_gpu_data(&self.queue);
-            self.hiz_valid = false;
             self.visible_chunk_columns.clear();
             self.visible_chunk_cache_center = (i32::MIN, i32::MIN);
             self.visible_chunk_columns_dirty = true;

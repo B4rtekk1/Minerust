@@ -53,6 +53,11 @@ pub struct World {
     /// All currently loaded chunk columns, keyed by `(cx, cz)`.
     pub chunks: FxHashMap<(i32, i32), Chunk>,
 
+    /// Columns with player edits that are too far away to be loaded. They
+    /// replace the generated column when the player comes back, and are saved
+    /// with the world.
+    pub unloaded_edits: FxHashMap<(i32, i32), Chunk>,
+
     /// Chunk coordinates at which the last unload sweep was triggered.
     /// Set to `i32::MIN` initially so the first call to
     /// `update_chunks_around_player` always runs regardless of player position.
@@ -182,6 +187,7 @@ impl World {
     ) -> Self {
         World {
             chunks: FxHashMap::default(),
+            unloaded_edits: FxHashMap::default(),
             last_cleanup_cx: i32::MIN,
             last_cleanup_cz: i32::MIN,
             seed,
@@ -238,8 +244,11 @@ impl World {
         std::mem::take(&mut *self.dirty_columns.lock())
     }
 
-    /// Inserts a generated column and records it as changed for caches.
+    /// Inserts a generated column and records it as changed for caches. If the
+    /// player edited this column before it was unloaded, the edited one returns
+    /// instead.
     pub fn insert_chunk(&mut self, cx: i32, cz: i32, chunk: Chunk) {
+        let chunk = self.unloaded_edits.remove(&(cx, cz)).unwrap_or(chunk);
         self.chunks.insert((cx, cz), chunk);
         self.mark_column_dirty(cx, cz);
     }
@@ -351,6 +360,16 @@ impl World {
             removed.rendered_columns += u32::from(subchunks > 0);
             removed.rendered_subchunks += subchunks;
             removed.chunks.push((cx, cz));
+            if chunk.player_modified {
+                let mut chunk = std::mem::replace(chunk, Chunk::new(cx, cz));
+                for subchunk in &mut chunk.subchunks {
+                    // Its meshes are dropped with the column.
+                    subchunk.num_quads = 0;
+                    subchunk.num_water_quads = 0;
+                    subchunk.mark_mesh_dirty();
+                }
+                self.unloaded_edits.insert((cx, cz), chunk);
+            }
             false
         });
         for &(cx, cz) in &removed.chunks {
@@ -3339,6 +3358,24 @@ mod tests {
                 assert_eq!(world.sky_visibility_at(x, y, z), expected);
             }
         }
+    }
+
+    #[test]
+    fn player_edits_survive_unloading() {
+        let mut world = World::new_empty_with_seed(1);
+        world.insert_chunk(0, 0, Chunk::new(0, 0));
+        world.set_block_player(3, 70, 4, BlockType::Stone);
+        let far = (CHUNK_UNLOAD_DISTANCE + 1) * CHUNK_SIZE;
+        world.unload_chunks_around_player(far as f32, 0.0);
+        assert!(world.chunks.is_empty());
+        assert_eq!(world.unloaded_edits.len(), 1);
+
+        // Coming back: the generator delivers the untouched column.
+        world.insert_chunk(0, 0, Chunk::new(0, 0));
+        assert_eq!(world.get_block(3, 70, 4), BlockType::Stone);
+        assert!(world.unloaded_edits.is_empty());
+        assert!(world.chunks[&(0, 0)].player_modified);
+        assert!(world.chunks[&(0, 0)].subchunks.iter().all(|s| s.mesh_dirty));
     }
 
     #[test]

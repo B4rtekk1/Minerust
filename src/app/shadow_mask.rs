@@ -13,6 +13,9 @@
 use minerust::render::shadow_grid::{ShadowGrid, shadow_mask_source};
 use wgpu::util::DeviceExt;
 
+/// Timestamp slots ending the refine and rays passes
+/// (`GpuTimestampProfiler`).
+const TIMESTAMP_PARTS: u32 = 35;
 const WORKGROUP: u32 = 8;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 /// Coarse samples: visibility and source depth.
@@ -136,11 +139,13 @@ impl ShadowMask {
         uniform_buffer: &wgpu::Buffer,
         resolved_depth: &wgpu::TextureView,
         shadow_grid: &ShadowGrid,
+        supersample_edges: bool,
     ) -> Self {
         let module = minerust::render::shader::create_shader_module(device, wgpu::ShaderModuleDescriptor {
             label: Some("Shadow Mask Shader"),
             source: wgpu::ShaderSource::Wgsl(shadow_mask_source().into()),
         });
+        let constants = [("SUPERSAMPLE_EDGES", f64::from(u8::from(supersample_edges)))];
         let pipeline = |label: &str, entry: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
@@ -148,7 +153,10 @@ impl ShadowMask {
                 cache: None,
                 module: &module,
                 entry_point: Some(entry),
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &constants,
+                    ..Default::default()
+                },
             })
         };
         let trace_pipeline = pipeline("Shadow Mask Trace Pipeline", "trace");
@@ -321,8 +329,8 @@ impl ShadowMask {
 
     /// Records the trace and edge-refine passes. Must run after the depth
     /// resolve and before the terrain shading pass.
-    /// `timestamps` writes the start of the first pass and the end of the
-    /// last one into the given query slots (GPU profiler).
+    /// `timestamps` are the query slots for the start and end of the coarse
+    /// trace; the later passes end at `TIMESTAMP_PARTS` (GPU profiler).
     pub fn encode(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -341,11 +349,11 @@ impl ShadowMask {
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(label),
-                timestamp_writes: timestamps.filter(|_| i == 0).map(|(query_set, start, _)| {
+                timestamp_writes: timestamps.map(|(query_set, start, end)| {
                     wgpu::ComputePassTimestampWrites {
                         query_set,
-                        beginning_of_pass_write_index: Some(start),
-                        end_of_pass_write_index: None,
+                        beginning_of_pass_write_index: (i == 0).then_some(start),
+                        end_of_pass_write_index: Some(if i == 0 { end } else { TIMESTAMP_PARTS }),
                     }
                 }),
             });
@@ -356,10 +364,10 @@ impl ShadowMask {
         // Only the pixels `refine` listed, packed densely (64 per group).
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Shadow Mask Rays"),
-            timestamp_writes: timestamps.map(|(query_set, _, end)| wgpu::ComputePassTimestampWrites {
+            timestamp_writes: timestamps.map(|(query_set, _, _)| wgpu::ComputePassTimestampWrites {
                 query_set,
                 beginning_of_pass_write_index: None,
-                end_of_pass_write_index: Some(end),
+                end_of_pass_write_index: Some(TIMESTAMP_PARTS + 1),
             }),
         });
         pass.set_pipeline(&self.rays_pipeline);

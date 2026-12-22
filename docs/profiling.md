@@ -37,7 +37,13 @@ MINERUST_AUTOSTART=12345 MINERUST_BENCH=30 cargo run --release
 
 The GPU line splits `opaque` into the depth prepass, the shadow mask, the
 GI passes (which include the terrain reflection passes) and the terrain
-shading pass (the in-game overlay shows the same split).
+shading pass (the in-game overlay shows the same split). The line below it
+splits the GI, the god rays and the shadow mask into their own passes.
+
+When adding a timestamp slot (`GpuFrameProfile` in `src/app/state.rs`): wgpu
+resets every query from a pass's begin index to its end index when the pass
+starts. A begin/end pair must therefore never enclose a slot already written
+in the same frame, or resolving the queries hangs the GPU.
 
 For a reliable A/B comparison run each variant at least twice: run-to-run
 noise is around 0.2 ms, and laptop GPUs drift with temperature.
@@ -85,7 +91,7 @@ can be changed in the menu (anti-aliasing applies at the next start).
 
 | Key | Values | Cost |
 |---|---|---|
-| `anti_aliasing` | `taa`, `4x`, `2x`, `off` | `taa` (default): temporal AA, ~0.65 ms at 1080p on an RTX 3050 Laptop including the light-shaft upsampling it takes over from the composite pass, smooths texture and shading aliasing too; MSAA 4× costs roughly 1.4 ms and 2× roughly 0.7 ms and only smooths geometry edges |
+| `anti_aliasing` | `taa`, `4x`, `2x`, `off` | `taa` (default): temporal AA, ~0.6 ms at 1080p on an RTX 3050 Laptop including the light-shaft upsampling it takes over from the composite pass, smooths texture and shading aliasing too; MSAA 4× costs roughly 1.4 ms and 2× roughly 0.7 ms and only smooths geometry edges |
 | `shadows` | `on`, `off` | Ray-traced sun shadows (shadow mask pass) |
 | `god_rays` | `quarter`, `half`, `full` | Resolution of the volumetric light shafts. On an RTX 3050 Laptop at 1080p: half (default) 0.9 ms in a room and looking at the sun through trees (about 0.2 ms of it builds the sun-space occluder map); quarter about 0.45 ms. Before the occluder map (per-sample voxel traces) quarter cost 0.8 / 1.7 ms and half 2.8 / 6.1 ms |
 | `water` | `realistic`, `classic` | `realistic` traces water reflections and keeps the voxel grid streamed for terrain reflections and GI |

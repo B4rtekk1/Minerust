@@ -11,7 +11,7 @@ pub mod texture;
 pub mod atlas_map;
 
 pub use frustum::{AABB, extract_frustum_planes};
-pub use indirect::{DrawIndirect, IndirectBufferBudget, IndirectManager, SubchunkKey};
+pub use indirect::{DrawIndirect, IndirectBufferBudget, IndirectManager, QuadDraw, SubchunkKey, VisibleDraws};
 pub use mesh::{
     add_greedy_quad, add_quad, build_block_outline, build_crosshair, build_item_model,
     build_player_model,

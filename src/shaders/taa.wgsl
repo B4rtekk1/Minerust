@@ -76,6 +76,14 @@ struct Uniforms {
 /// (`god_rays` in god_rays_apply.wgsl, appended to this shader).
 @group(0) @binding(7) var god_rays_texture: texture_2d<f32>;
 
+/// The 2×2 shaft texels around `uv` (see god_rays_apply.wgsl).
+fn gather_god_rays(uv: vec2<f32>) -> ShaftTexels {
+    return ShaftTexels(
+        textureGather(0, god_rays_texture, linear_sampler, uv),
+        textureGather(3, god_rays_texture, linear_sampler, uv),
+    );
+}
+
 /// Weight of the newest frame in a converged, static pixel (≈ the average
 /// of the last 20 frames). It must average more than the 16-phase jitter
 /// cycle (`JITTER_PHASES` in post.rs): at 0.1 (≈ 10 frames) sub-pixel

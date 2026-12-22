@@ -329,6 +329,20 @@ impl Bench {
                 avg(|p| p.ui_ms),
                 avg(|p| p.text_ms),
             );
+            let gi = std::array::from_fn::<f32, 6, _>(|i| {
+                gpu.iter().map(|p| p.gi_parts_ms[i]).sum::<f32>() / g
+            });
+            let rays = std::array::from_fn::<f32, 3, _>(|i| {
+                gpu.iter().map(|p| p.god_rays_parts_ms[i]).sum::<f32>() / g
+            });
+            let shadow = std::array::from_fn::<f32, 3, _>(|i| {
+                gpu.iter().map(|p| p.shadow_parts_ms[i]).sum::<f32>() / g
+            });
+            out += &format!(
+                "  gi split: trace {:.2}  restir {:.2}  temporal {:.2}  a-trous {:.2}  reflections {:.2}  cache {:.2} | god rays split: sun map {:.2}  march {:.2}  filter {:.2} | shadow split: trace {:.2}  refine {:.2}  rays {:.2}\n",
+                gi[0], gi[1], gi[2], gi[3], gi[4], gi[5], rays[0], rays[1], rays[2],
+                shadow[0], shadow[1], shadow[2],
+            );
         }
         let mut worst: Vec<&Sample> = self.samples.iter().collect();
         worst.sort_by(|a, b| b.cpu_ms().total_cmp(&a.cpu_ms()));
@@ -433,7 +447,7 @@ impl State {
         if let Some(path) = bench.path {
             // Exposure adapts to what was seen before; hold it once the
             // references are taken so captures differ only in lighting.
-            self.post.exposure_frozen = bench.frame as f32 >= (PATH_SETTLE_SECONDS - 1.5) * bench.fps;
+            self.scene.freeze_exposure(bench.frame as f32 >= (PATH_SETTLE_SECONDS - 1.5) * bench.fps);
             let (mut pos, yaw, capture) = bench.path_pose(path, bench.frame);
             bench.frame += 1;
             // Stand on the cave floor nearest the interpolated height.
@@ -643,8 +657,8 @@ impl State {
             let span = world.chunks.keys().map(|&(x, z)| (x - cx).abs().max((z - cz).abs())).max();
             (world.chunks.len(), span.unwrap_or(0))
         };
-        println!(
-            "World: render distance {}, {loaded} chunks loaded (out to {span}), {} columns visible, {} meshed",
+        let report = format!(
+            "World: render distance {}, {loaded} chunks loaded (out to {span}), {} columns visible, {} meshed\n{report}",
             minerust::render_distance(),
             self.visible_chunk_columns.len(),
             self.chunks_rendered,

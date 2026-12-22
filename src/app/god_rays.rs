@@ -49,18 +49,20 @@ pub struct GodRaysInputs<'a> {
 
 struct Targets {
     size: [u32; 2],
-    history: wgpu::Texture,
-    accum: wgpu::Texture,
     output_view: wgpu::TextureView,
     march_bind_group: wgpu::BindGroup,
-    temporal_bind_group: wgpu::BindGroup,
-    denoise_bind_group: wgpu::BindGroup,
+    /// By frame parity: `[p]` writes accumulation `p` and reads last
+    /// frame's `1 - p`, so the history needs no copy.
+    temporal_bind_groups: [wgpu::BindGroup; 2],
+    denoise_bind_groups: [wgpu::BindGroup; 2],
 }
 
 struct Pipelines {
     sun_map: wgpu::ComputePipeline,
     sun_map_bind_group: wgpu::BindGroup,
     sun_map_view: wgpu::TextureView,
+    sun_map_sampler: wgpu::Sampler,
+    march_layout: wgpu::BindGroupLayout,
     march: wgpu::ComputePipeline,
     temporal: wgpu::ComputePipeline,
     denoise: wgpu::ComputePipeline,
@@ -144,11 +146,31 @@ impl GodRays {
                 },
             ],
         });
+        // Explicit layout: the automatic one would ask for a filterable map
+        // and a filtering sampler, and R32Float need not be filterable.
+        let march_layout = march_layout(device);
+        let march = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("God Rays March Pipeline"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("God Rays March Pipeline Layout"),
+                bind_group_layouts: &[Some(&march_layout)],
+                immediate_size: 0,
+            })),
+            cache: None,
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+        });
         let pipelines = Pipelines {
             sun_map: sun_map_pipeline,
             sun_map_bind_group,
             sun_map_view,
-            march: pipeline("God Rays March Pipeline", "main"),
+            sun_map_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("God Rays Sun Map Sampler"),
+                ..Default::default()
+            }),
+            march_layout,
+            march,
             temporal: pipeline("God Rays Temporal Pipeline", "temporal"),
             denoise: pipeline("God Rays Denoise Pipeline", "denoise"),
             params,
@@ -179,9 +201,9 @@ impl GodRays {
         &self.targets.output_view
     }
 
-    /// Records the three passes and the history copy. `timestamps` are the
-    /// query indices written at the start of the march and the end of the
-    /// denoise pass.
+    /// Records the four passes. `timestamps` are the
+    /// query indices written at the start and end of the sun map; the march
+    /// and the denoise pass end at slots 33 and 34 (`GpuTimestampProfiler`).
     pub fn encode(
         &mut self,
         queue: &wgpu::Queue,
@@ -202,6 +224,7 @@ impl GodRays {
         self.prev_view_proj = view_proj;
         self.prev_camera_pos = camera_pos;
         self.history_valid = true;
+        let parity = (self.frame & 1) as usize;
         self.frame = self.frame.wrapping_add(1);
 
         let [width, height] = self.targets.size;
@@ -234,7 +257,7 @@ impl GodRays {
                     wgpu::ComputePassTimestampWrites {
                         query_set,
                         beginning_of_pass_write_index: begin,
-                        end_of_pass_write_index: None,
+                        end_of_pass_write_index: end,
                     }
                 }),
             });
@@ -249,34 +272,61 @@ impl GodRays {
             &self.pipelines.march,
             &self.targets.march_bind_group,
             None,
-            None,
+            Some(33),
         );
         run(
             encoder,
             "God Rays Temporal Pass",
             &self.pipelines.temporal,
-            &self.targets.temporal_bind_group,
+            &self.targets.temporal_bind_groups[parity],
             None,
             None,
-        );
-        encoder.copy_texture_to_texture(
-            self.targets.accum.as_image_copy(),
-            self.targets.history.as_image_copy(),
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
         );
         run(
             encoder,
             "God Rays Denoise Pass",
             &self.pipelines.denoise,
-            &self.targets.denoise_bind_group,
+            &self.targets.denoise_bind_groups[parity],
             None,
-            end,
+            Some(34),
         );
     }
+}
+
+/// Bindings of the march (`main` in god_rays.wgsl).
+fn march_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty,
+        count: None,
+    };
+    let buffer = |ty| wgpu::BindingType::Buffer {
+        ty,
+        has_dynamic_offset: false,
+        min_binding_size: None,
+    };
+    let texture = wgpu::BindingType::Texture {
+        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+        view_dimension: wgpu::TextureViewDimension::D2,
+        multisampled: false,
+    };
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("God Rays March Layout"),
+        entries: &[
+            entry(0, buffer(wgpu::BufferBindingType::Uniform)),
+            entry(1, texture),
+            entry(3, buffer(wgpu::BufferBindingType::Storage { read_only: true })),
+            entry(4, wgpu::BindingType::StorageTexture {
+                access: wgpu::StorageTextureAccess::WriteOnly,
+                format: FORMAT,
+                view_dimension: wgpu::TextureViewDimension::D2,
+            }),
+            entry(9, buffer(wgpu::BufferBindingType::Uniform)),
+            entry(11, texture),
+            entry(12, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering)),
+        ],
+    })
 }
 
 impl Pipelines {
@@ -305,19 +355,16 @@ impl Pipelines {
                 dimension: wgpu::TextureDimension::D2,
                 format: FORMAT,
                 usage: wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::COPY_DST,
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             })
         };
         let raw = texture("God Rays Raw");
-        let history = texture("God Rays History");
-        let accum = texture("God Rays Accumulated");
+        let accum = [texture("God Rays Accumulated 0"), texture("God Rays Accumulated 1")];
         let output = texture("God Rays Output");
         let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
-        let (raw_view, history_view, accum_view, output_view) =
-            (view(&raw), view(&history), view(&accum), view(&output));
+        let (raw_view, output_view) = (view(&raw), view(&output));
+        let accum_views = [view(&accum[0]), view(&accum[1])];
 
         let texture_entry = |binding, view| wgpu::BindGroupEntry {
             binding,
@@ -333,7 +380,7 @@ impl Pipelines {
         };
         let march_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("God Rays March Bind Group"),
-            layout: &self.march.get_bind_group_layout(0),
+            layout: &self.march_layout,
             entries: &[
                 uniforms.clone(),
                 texture_entry(1, inputs.depth_view),
@@ -345,33 +392,39 @@ impl Pipelines {
                 },
                 texture_entry(4, &raw_view),
                 texture_entry(11, &self.sun_map_view),
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: wgpu::BindingResource::Sampler(&self.sun_map_sampler),
+                },
                 params.clone(),
             ],
         });
-        let temporal_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("God Rays Temporal Bind Group"),
-            layout: &self.temporal.get_bind_group_layout(0),
-            entries: &[
-                uniforms,
-                texture_entry(5, &raw_view),
-                texture_entry(7, &history_view),
-                texture_entry(8, &accum_view),
-                params,
-            ],
+        let temporal_bind_groups = [0, 1].map(|p| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("God Rays Temporal Bind Group"),
+                layout: &self.temporal.get_bind_group_layout(0),
+                entries: &[
+                    uniforms.clone(),
+                    texture_entry(5, &raw_view),
+                    texture_entry(7, &accum_views[1 - p]),
+                    texture_entry(8, &accum_views[p]),
+                    params.clone(),
+                ],
+            })
         });
-        let denoise_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("God Rays Denoise Bind Group"),
-            layout: &self.denoise.get_bind_group_layout(0),
-            entries: &[texture_entry(5, &accum_view), texture_entry(6, &output_view)],
+        let denoise_bind_groups = [0, 1].map(|p| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("God Rays Denoise Bind Group"),
+                layout: &self.denoise.get_bind_group_layout(0),
+                entries: &[texture_entry(5, &accum_views[p]), texture_entry(6, &output_view)],
+            })
         });
         Targets {
             size,
-            history,
-            accum,
             output_view,
             march_bind_group,
-            temporal_bind_group,
-            denoise_bind_group,
+            temporal_bind_groups,
+            denoise_bind_groups,
         }
     }
 }

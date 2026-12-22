@@ -23,8 +23,8 @@ const HEADER: &str = "\
 #   shadows        = true | false
 #   god_rays       = \"quarter\" | \"half\" | \"full\" (resolution of the light shafts)
 # [game]
-#   render_distance   = 4..32 chunks
-#   fog               = true | false
+#   render_distance   = 4..32 chunks (4..12 on phones)
+#   fog               = true | false (no effect on phones)
 #   fov               = 30..120 degrees (vertical)
 #   mouse_sensitivity = multiplier, 1.0 is the default speed
 
@@ -50,7 +50,7 @@ pub struct GameOptions {
 impl Default for GameOptions {
     fn default() -> Self {
         Self {
-            render_distance: minerust::RENDER_DISTANCE,
+            render_distance: minerust::DEFAULT_RENDER_DISTANCE,
             fog: true,
             full_reflection_distance: false,
             fov: 70.0,
@@ -81,6 +81,16 @@ impl GameOptions {
 
     pub fn fov_radians(&self) -> f32 {
         self.fov.to_radians()
+    }
+
+    /// Distance (blocks) at which haze hides the terrain; 0 without haze. The
+    /// light renderer never has any, whatever an older settings file says.
+    pub fn fog_far(&self) -> f32 {
+        if self.fog && !minerust::MOBILE {
+            (minerust::render_distance() * minerust::CHUNK_SIZE) as f32
+        } else {
+            0.0
+        }
     }
 
     fn clamped(self) -> Self {

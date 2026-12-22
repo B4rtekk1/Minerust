@@ -93,6 +93,9 @@ var sun_map_out: texture_storage_2d<r32float, write>;
 
 @group(0) @binding(11)
 var sun_map: texture_2d<f32>;
+/// Non-filtering, clamped: only gathers the map's texels.
+@group(0) @binding(12)
+var sun_map_sampler: sampler;
 
 /// Share of the reprojected history kept per frame (about 12 frames).
 const HISTORY_WEIGHT: f32 = 0.92;
@@ -424,11 +427,12 @@ fn sun_map_visibility(coord: vec2<f32>, depth: f32) -> f32 {
     let base = vec2<i32>(floor(coord));
     let f = coord - vec2<f32>(base);
     let d = depth + SUN_MAP_BIAS;
-    let v00 = select(0.0, 1.0, d >= textureLoad(sun_map, base, 0).r);
-    let v10 = select(0.0, 1.0, d >= textureLoad(sun_map, base + vec2<i32>(1, 0), 0).r);
-    let v01 = select(0.0, 1.0, d >= textureLoad(sun_map, base + vec2<i32>(0, 1), 0).r);
-    let v11 = select(0.0, 1.0, d >= textureLoad(sun_map, base + vec2<i32>(1, 1), 0).r);
-    return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
+    // All four texels in one fetch, addressed by the corner they share.
+    // Gather order: (0,1), (1,1), (1,0), (0,0).
+    let corner = (vec2<f32>(base) + vec2<f32>(1.0)) / f32(SUN_MAP_SIZE);
+    let map = textureGather(0, sun_map, sun_map_sampler, corner);
+    let v = select(vec4<f32>(0.0), vec4<f32>(1.0), vec4<f32>(d) >= map);
+    return mix(mix(v.w, v.z, f.x), mix(v.x, v.y, f.x), f.y);
 }
 
 fn march(texel: vec2<u32>, out_size: vec2<u32>) -> vec4<f32> {
@@ -553,18 +557,19 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let current = textureLoad(rays_in, pixel, 0);
-    var m1 = vec3<f32>(0.0);
-    var m2 = vec3<f32>(0.0);
+    // The march writes the same value to r, g and b.
+    var m1 = 0.0;
+    var m2 = 0.0;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
-            let tap = textureLoad(rays_in, clamp(pixel + vec2<i32>(x, y), vec2<i32>(0), size - vec2<i32>(1)), 0).rgb;
+            let tap = textureLoad(rays_in, clamp(pixel + vec2<i32>(x, y), vec2<i32>(0), size - vec2<i32>(1)), 0).r;
             m1 += tap;
             m2 += tap * tap;
         }
     }
     m1 /= 9.0;
     m2 /= 9.0;
-    let sigma = sqrt(max(m2 - m1 * m1, vec3<f32>(0.0)));
+    let sigma = sqrt(max(m2 - m1 * m1, 0.0));
 
     var result = current;
     if temporal_params.history_valid > 0.5 {
@@ -581,7 +586,7 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
                 let coord = prev_uv * vec2<f32>(size) - vec2<f32>(0.5);
                 let base = vec2<i32>(floor(coord));
                 let f = fract(coord);
-                var history = vec3<f32>(0.0);
+                var history = 0.0;
                 var weight_sum = 0.0;
                 for (var i = 0; i < 4; i++) {
                     let offset = vec2<i32>(i & 1, i >> 1);
@@ -589,14 +594,14 @@ fn temporal(@builtin(global_invocation_id) id: vec3<u32>) {
                     let bilinear = select(1.0 - f.x, f.x, offset.x == 1) * select(1.0 - f.y, f.y, offset.y == 1);
                     let same_surface = abs(tap.a - expected) <= HISTORY_DISTANCE_TOLERANCE * max(expected, 1.0);
                     let weight = select(0.0, bilinear, same_surface);
-                    history += tap.rgb * weight;
+                    history += tap.r * weight;
                     weight_sum += weight;
                 }
                 if weight_sum > 0.05 {
                     history = clamp(history / weight_sum,
                         m1 - sigma * HISTORY_CLIP_SIGMA, m1 + sigma * HISTORY_CLIP_SIGMA);
                     let keep = HISTORY_WEIGHT * smoothstep(0.05, 0.6, weight_sum);
-                    result = vec4<f32>(mix(current.rgb, history, keep), current.a);
+                    result = vec4<f32>(vec3<f32>(mix(current.r, history, keep)), current.a);
                 }
             }
         }
@@ -615,7 +620,7 @@ fn denoise(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let center = textureLoad(rays_in, pixel, 0);
-    var sum = center.rgb * 4.0;
+    var sum = center.r * 4.0;
     var weight_sum = 4.0;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
@@ -626,9 +631,9 @@ fn denoise(@builtin(global_invocation_id) id: vec3<u32>) {
             let spatial = select(1.0, 2.0, x == 0 || y == 0);
             let depth_inv_scale = 1.0 / max(max(tap.a, center.a), 1.0);
             let weight = spatial * exp2(-abs(tap.a - center.a) * depth_inv_scale * DENOISE_DEPTH_EXP2_SCALE);
-            sum += tap.rgb * weight;
+            sum += tap.r * weight;
             weight_sum += weight;
         }
     }
-    textureStore(rays_out, pixel, vec4<f32>(sum / weight_sum, center.a));
+    textureStore(rays_out, pixel, vec4<f32>(vec3<f32>(sum / weight_sum), center.a));
 }

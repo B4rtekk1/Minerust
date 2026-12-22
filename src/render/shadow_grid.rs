@@ -531,6 +531,21 @@ pub fn column_lights(chunk: &Chunk) -> Vec<u32> {
     words
 }
 
+/// Bit per subchunk whose list in `lights` ([`column_lights`]) is not empty.
+pub fn emitter_subchunk_mask(lights: &[u32]) -> u32 {
+    lights
+        .chunks_exact(LIGHT_WORDS_PER_SUBCHUNK)
+        .enumerate()
+        .filter(|(_, list)| list[0] > 0)
+        .fold(0, |mask, (sy, _)| mask | 1 << sy)
+}
+
+/// Fourth word of a slot header: one past the highest stained glass (low 16
+/// bits) and the [`emitter_subchunk_mask`] above it.
+fn pack_slot_flags(glass_top: u32, emitter_mask: u32) -> i32 {
+    ((glass_top & 0xffff) | emitter_mask << 16) as i32
+}
+
 /// Builds the occupancy bits and height pyramid of a chunk column.
 pub fn column_bits(chunk: &Chunk) -> ColumnBits {
     let mut words = vec![0u32; WORDS_PER_SLOT];
@@ -1500,23 +1515,26 @@ impl ShadowGrid {
                         0
                     }
                 };
-                // Emitters for the GI's light sampling (a few hundred bytes,
-                // always rewritten so a reused slot never keeps old lights).
-                queue.write_buffer(
-                    &self.bits,
-                    ((LIGHTS_OFFSET + index * LIGHT_WORDS_PER_SLOT) * 4) as u64,
-                    bytemuck::cast_slice(&if column.has_lights {
-                        column_lights(chunk)
-                    } else {
-                        vec![0u32; LIGHT_WORDS_PER_SLOT]
-                    }),
-                );
+                // Emitters for the GI's light sampling. Without any, the
+                // header mask below keeps every reader away from the slot's
+                // old list, so it needs no wiping.
+                let emitter_mask = if column.has_lights {
+                    let lights = column_lights(chunk);
+                    queue.write_buffer(
+                        &self.bits,
+                        ((LIGHTS_OFFSET + index * LIGHT_WORDS_PER_SLOT) * 4) as u64,
+                        bytemuck::cast_slice(&lights),
+                    );
+                    emitter_subchunk_mask(&lights)
+                } else {
+                    0
+                };
                 self.slots[index] = Slot {
                     tag: (cx, cz),
                     version,
                     has_glass: glass.is_some(),
                 };
-                self.header.slots[index] = [cx, cz, column.max_y, glass_top as i32];
+                self.header.slots[index] = [cx, cz, column.max_y, pack_slot_flags(glass_top, emitter_mask)];
                 self.header_dirty = true;
             }
         } else {
@@ -1538,7 +1556,7 @@ impl ShadowGrid {
                 .slots
                 .iter()
                 .filter(|s| s[0] != EMPTY_TAG)
-                .map(|s| s[3])
+                .map(|s| s[3] & 0xffff)
                 .max()
                 .unwrap_or(0) as f32;
             queue.write_buffer(&self.header_buffer, 0, bytemuck::bytes_of(&*self.header));
@@ -1657,6 +1675,25 @@ mod tests {
         assert_eq!(material & 0xff, BlockType::Grass.tex_top() as u32);
         assert_eq!((material >> 8) & 0xff, BlockType::Stone.tex_side() as u32);
         assert!(materials[column_index(0, 0)] == 0);
+    }
+
+    #[test]
+    fn slot_flags_keep_glass_height_and_emitter_subchunks_apart() {
+        let mut lights = vec![0u32; LIGHT_WORDS_PER_SLOT];
+        assert_eq!(emitter_subchunk_mask(&lights), 0);
+        let top = lights.len() / LIGHT_WORDS_PER_SUBCHUNK - 1;
+        lights[0] = 3;
+        lights[top * LIGHT_WORDS_PER_SUBCHUNK] = 1;
+        // Only the count word marks a subchunk, not leftovers in its list.
+        lights[2 * LIGHT_WORDS_PER_SUBCHUNK + 1] = 7;
+        let mask = emitter_subchunk_mask(&lights);
+        assert_eq!(mask, 1 | 1 << top);
+        // Every subchunk has a bit in the upper half of the word.
+        assert!(top < 16);
+        let word = pack_slot_flags(256, mask) as u32;
+        assert_eq!(word & 0xffff, 256);
+        assert_eq!(word >> 16, mask);
+        assert_eq!(pack_slot_flags(0, mask) as u32 & 0xffff, 0);
     }
 
     #[test]

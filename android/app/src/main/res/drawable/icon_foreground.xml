@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A grass block seen from the corner. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#7CC04B" android:pathData="M54,30 L78,42 L54,54 L30,42 Z" />
+    <path android:fillColor="#7A5233" android:pathData="M30,42 L54,54 L54,80 L30,68 Z" />
+    <path android:fillColor="#5E3E26" android:pathData="M78,42 L54,54 L54,80 L78,68 Z" />
+    <path android:fillColor="#64A33B" android:pathData="M30,42 L54,54 L54,60 L48,57 L48,60 L42,57 L42,54 L36,51 L36,54 L30,51 Z" />
+    <path android:fillColor="#4F8A2D" android:pathData="M78,42 L54,54 L54,60 L60,57 L60,61 L66,58 L66,54 L72,51 L72,53 L78,50 Z" />
+</vector>

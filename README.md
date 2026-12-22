@@ -172,6 +172,15 @@ to force native Wayland.
 
 </details>
 
+### Android
+
+[`android/`](android/README.md) builds an APK with a light renderer, a
+shorter render distance and touch controls:
+
+```sh
+cd android && ./gradlew assembleRelease
+```
+
 ### Dedicated server
 
 ```bash

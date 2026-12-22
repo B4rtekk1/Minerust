@@ -38,7 +38,8 @@ struct ShadowGrid {
     /// x: enabled, y: trace distance, z: highest occluder (exclusive).
     params: vec4<f32>,
     /// Per slot: chunk x, chunk z, max y (exclusive), unused.
-    /// w: one past the highest stained glass of the slot (0 = none).
+    /// w: one past the highest stained glass of the slot (0 = none) in the
+    /// low 16 bits, above it a bit per subchunk that holds emitters.
     slots: array<vec4<i32>, 256>,
     /// x: one past the highest stained glass over all slots (0 = none).
     glass: vec4<f32>,
@@ -60,7 +61,7 @@ struct ShadowGrid {
 // Half-resolution irradiance from gi.wgsl (traced, temporally accumulated
 // and variance-guided filtered), its surface metadata, and the dynamic cache.
 @group(3) @binding(0) var gi_irradiance: texture_2d<f32>;
-@group(3) @binding(1) var gi_geometry: texture_2d<f32>;
+@group(3) @binding(1) var gi_geometry: texture_2d<u32>;
 @group(3) @binding(2) var gi_cache: texture_3d<f32>;
 struct GiCacheParams {
     _prev_view_proj: mat4x4<f32>,
@@ -144,9 +145,11 @@ fn gi_sample(frag_xy: vec2<f32>, world_pos: vec3<f32>, normal: vec3<f32>) -> Def
     for (var i = 0; i < 4; i++) {
         let o = vec2<i32>(i & 1, i >> 1);
         let q = clamp(base + o, vec2<i32>(0), size - vec2<i32>(1));
+        // Plane offset and normal index + 1 (`pack_geometry` in gi.wgsl).
         let g = textureLoad(gi_geometry, q, 0).xy;
-        if g.x < 0.5 || dot(normal, NORMALS[u32(g.x) - 1u]) < 0.5
-            || abs(g.y - dot(normal, world_pos)) > tolerance {
+        let face = g.y & 7u;
+        if face == 0u || dot(normal, NORMALS[face - 1u]) < 0.5
+            || abs(bitcast<f32>(g.x) - dot(normal, world_pos)) > tolerance {
             continue;
         }
         let w = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1) + 1e-3;
@@ -415,7 +418,7 @@ fn glass_code(cell: vec3<i32>, slot_index: ptr<function, i32>, slot_glass: ptr<f
     if index != *slot_index {
         *slot_index = index;
         let slot = shadow_grid.slots[index];
-        *slot_glass = slot.x == chunk.x && slot.y == chunk.y && slot.w > 0;
+        *slot_glass = slot.x == chunk.x && slot.y == chunk.y && (slot.w & 0xffff) != 0;
     }
     if !*slot_glass {
         return 0u;
@@ -1373,12 +1376,28 @@ fn vs_depth(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) subc
 /// Deterministically rotate grass and dirt tiles by a quarter turn per block.
 /// The same world-space hash is used by depth, albedo, and PBR sampling.
 fn block_texture_uv(uv: vec2<f32>, world_pos: vec3<f32>, normal_index: u32, tex_index: u32) -> vec2<f32> {
+    return rotated_tile_uv(uv, tile_rotation(world_pos, normal_index, tex_index));
+}
+
+/// Tile coordinates of a face UV, turned by `rotation` quarter turns.
+fn rotated_tile_uv(uv: vec2<f32>, rotation: u32) -> vec2<f32> {
     // Repeat across merged quads, but clamp a single tile's edge: a quad
     // ending exactly at uv = 1 (detail-model planes) would otherwise wrap
     // its last pixels onto the opposite texture edge.
     let tile_uv = select(fract(uv), min(uv, vec2<f32>(0.99999)), uv < vec2<f32>(1.0001));
+    switch rotation {
+        case 1u: { return vec2<f32>(tile_uv.y, 1.0 - tile_uv.x); }
+        case 2u: { return vec2<f32>(1.0 - tile_uv.x, 1.0 - tile_uv.y); }
+        case 3u: { return vec2<f32>(1.0 - tile_uv.y, tile_uv.x); }
+        default: { return tile_uv; }
+    }
+}
+
+/// Quarter turns of the block's tile: hashed from its cell for grass and
+/// dirt, none for every other layer.
+fn tile_rotation(world_pos: vec3<f32>, normal_index: u32, tex_index: u32) -> u32 {
     if tex_index > 2u {
-        return tile_uv;
+        return 0u;
     }
 
     let normal = NORMALS[normal_index];
@@ -1393,12 +1412,7 @@ fn block_texture_uv(uv: vec2<f32>, world_pos: vec3<f32>, normal_index: u32, tex_
     hash *= 0x846ca68bu;
     hash ^= hash >> 16u;
 
-    switch (hash & 3u) {
-        case 1u: { return vec2<f32>(tile_uv.y, 1.0 - tile_uv.x); }
-        case 2u: { return vec2<f32>(1.0 - tile_uv.x, 1.0 - tile_uv.y); }
-        case 3u: { return vec2<f32>(1.0 - tile_uv.y, tile_uv.x); }
-        default: { return tile_uv; }
-    }
+    return hash & 3u;
 }
 
 /// Depth prepass of opaque blocks: the face normal for the shadow mask and
@@ -1751,9 +1765,8 @@ const POM_MAX_STEPS: f32 = 24.0;
 const POM_LOD_FADE_START: f32 = 1.0;
 const POM_LOD_FADE_END: f32 = 2.5;
 
-fn pom_depth(raw_uv: vec2<f32>, in: VertexOutput, lod: f32) -> f32 {
-    let uv = block_texture_uv(raw_uv, in.world_pos, in.normal_index, in.tex_index);
-    let layer = i32(in.tex_index + MATERIAL_DETAIL_LAYER_OFFSET);
+fn pom_depth(raw_uv: vec2<f32>, rotation: u32, layer: i32, lod: f32) -> f32 {
+    let uv = rotated_tile_uv(raw_uv, rotation);
     return 1.0 - textureSampleLevel(texture_atlas, material_sampler, uv, layer, lod).a;
 }
 
@@ -1761,7 +1774,7 @@ fn pom_depth(raw_uv: vec2<f32>, in: VertexOutput, lod: f32) -> f32 {
 /// detail layer's alpha (LabPBR `_n` alpha, 1 = top) and returns the raw
 /// face UV where it hits. Flat materials stop at the first sample. The
 /// depth buffer keeps the flat face, so silhouettes are unchanged.
-fn parallax_uv(in: VertexOutput, view_dir: vec3<f32>, lod: f32) -> vec2<f32> {
+fn parallax_uv(in: VertexOutput, rotation: u32, view_dir: vec3<f32>, lod: f32) -> vec2<f32> {
     let fade = 1.0 - smoothstep(POM_LOD_FADE_START, POM_LOD_FADE_END, lod);
     if fade <= 0.0 || uniforms.is_underwater > 0.5 {
         return in.uv;
@@ -1779,9 +1792,10 @@ fn parallax_uv(in: VertexOutput, view_dir: vec3<f32>, lod: f32) -> vec2<f32> {
     // Grazing views are clamped so the offset stays within about a block.
     let uv_step = -view_ts.xy / max(n_dot_v, 0.25) * (POM_DEPTH * fade) * layer_step;
 
+    let layer = i32(in.tex_index + MATERIAL_DETAIL_LAYER_OFFSET);
     var uv = in.uv;
     var ray_depth = 0.0;
-    var surface_depth = pom_depth(uv, in, lod);
+    var surface_depth = pom_depth(uv, rotation, layer, lod);
     var prev_uv = uv;
     var prev_gap = -surface_depth;
     for (var i = 0; i < i32(POM_MAX_STEPS); i++) {
@@ -1792,7 +1806,7 @@ fn parallax_uv(in: VertexOutput, view_dir: vec3<f32>, lod: f32) -> vec2<f32> {
         prev_gap = ray_depth - surface_depth;
         uv += uv_step;
         ray_depth += layer_step;
-        surface_depth = pom_depth(uv, in, lod);
+        surface_depth = pom_depth(uv, rotation, layer, lod);
     }
     // Refine between the last step above the surface and the first below.
     let gap = ray_depth - surface_depth;
@@ -1808,7 +1822,8 @@ fn parallax_uv(in: VertexOutput, view_dir: vec3<f32>, lod: f32) -> vec2<f32> {
 /// terrain. Sun visibility comes from the deferred shadow mask.
 @fragment
 fn fs_opaque(in: VertexOutput) -> @location(0) vec4<f32> {
-    let flat_uv = block_texture_uv(in.uv, in.world_pos, in.normal_index, in.tex_index);
+    let rotation = tile_rotation(in.world_pos, in.normal_index, in.tex_index);
+    let flat_uv = rotated_tile_uv(in.uv, rotation);
     // Derivatives of the flat face: parallax-shifted UVs jump between steps
     // and would pick wrong mips.
     let uv_dx = dpdx(flat_uv);
@@ -1827,7 +1842,7 @@ fn fs_opaque(in: VertexOutput) -> @location(0) vec4<f32> {
     let pbr_lod = max(0.5 * log2(max(uv_grad, 1e-12)) + 8.0, 0.0);
     let material_lod = select(0.0, pbr_lod, pbr_lod > 0.5);
     let view_dir = normalize(uniforms.camera_pos - in.world_pos);
-    let uv = block_texture_uv(parallax_uv(in, view_dir, material_lod), in.world_pos, in.normal_index, in.tex_index);
+    let uv = rotated_tile_uv(parallax_uv(in, rotation, view_dir, material_lod), rotation);
     let tex = textureSampleGrad(texture_atlas, texture_sampler, uv, i32(in.tex_index), uv_dx, uv_dy);
     let pbr = textureSampleLevel(texture_atlas, material_sampler, uv, i32(in.tex_index + PBR_LAYER_OFFSET), material_lod);
     let emission = textureSampleLevel(texture_atlas, material_sampler, uv, i32(in.tex_index + EMISSIVE_LAYER_OFFSET), material_lod);

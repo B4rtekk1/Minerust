@@ -10,7 +10,6 @@ use minerust::{
     World, build_block_outline, build_item_model, build_player_model, extract_frustum_planes,
 };
 
-use super::graphics::WaterQuality;
 use crate::logger::{LogLevel, log};
 use crate::multiplayer::player::queue_remote_players_labels;
 use crate::ui::menu::{
@@ -38,25 +37,6 @@ fn outline_neighbors(world: &World, bx: i32, by: i32, bz: i32) -> [BlockType; 6]
         world.get_block(bx, by, bz - 1),
         world.get_block(bx, by, bz + 1),
     ]
-}
-
-// Keep all HUD query slots current even when a GPU stage is disabled.
-fn write_empty_gpu_interval(
-    encoder: &mut wgpu::CommandEncoder,
-    query_set: Option<&wgpu::QuerySet>,
-    start: u32,
-    end: u32,
-) {
-    if let Some(query_set) = query_set {
-        let _pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("Inactive GPU Stage Timestamps"),
-            timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
-                query_set,
-                beginning_of_pass_write_index: Some(start),
-                end_of_pass_write_index: Some(end),
-            }),
-        });
-    }
 }
 
 // Sorting relative coordinates once preserves the previous distance/tie order
@@ -180,6 +160,62 @@ impl State {
         self.visible_chunk_columns_dirty = false;
     }
 
+    /// Rebuilds the outline of the targeted block if needed; returns its index
+    /// count (0: nothing to draw).
+    ///
+    /// Rebuilt only when the targeted block or its exposed faces change;
+    /// drawn at the end of the transparent pass so it shares that pass's
+    /// MSAA resolve instead of paying for a second full-screen one.
+    /// Mouse motion turns the camera between `update` and `render`, so
+    /// re-run the (cheap, exact) raycast with the orientation this frame
+    /// is drawn with: otherwise the outline trails the crosshair by a
+    /// frame and lands on air while turning.
+    fn update_block_outline(&mut self) -> u32 {
+        if self.game_state == GameState::Playing && self.mouse_captured {
+            let world = self.world.read();
+            self.highlighted_block = self
+                .camera
+                .raycast(&*world, 5.0)
+                .map(|hit| (hit.block[0], hit.block[1], hit.block[2]));
+        }
+        if self.game_state == GameState::Playing
+            && let Some((bx, by, bz)) = self.highlighted_block
+        {
+            let key = {
+                let world = self.world.read();
+                let block = world.get_block(bx, by, bz);
+                (bx, by, bz, block, outline_neighbors(&*world, bx, by, bz))
+            };
+            if self
+                .outline_mesh
+                .as_ref()
+                .is_none_or(|(cached, ..)| *cached != key)
+            {
+                let (vertices, indices) = build_block_outline(bx, by, bz, key.3, key.4);
+                self.outline_mesh = (!vertices.is_empty() && !indices.is_empty()).then(|| {
+                    let vb = self
+                        .device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("Block Outline VB"),
+                            contents: bytemuck::cast_slice(&vertices),
+                            usage: wgpu::BufferUsages::VERTEX,
+                        });
+                    let ib = self
+                        .device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("Block Outline IB"),
+                            contents: bytemuck::cast_slice(&indices),
+                            usage: wgpu::BufferUsages::INDEX,
+                        });
+                    (key, vb, ib, indices.len() as u32)
+                });
+            }
+            self.outline_mesh.as_ref().map_or(0, |(.., count)| *count)
+        } else {
+            0
+        }
+    }
+
     /// Produces one complete frame and presents it to the OS window.
     ///
     /// # Render pipeline overview
@@ -230,7 +266,10 @@ impl State {
 
         // ── Acquire swap-chain texture ────────────────────────────────────── //
         let render_start = Instant::now();
-        let output = match self.surface.get_current_texture() {
+        let Some(surface) = &self.surface else {
+            return Ok(());
+        };
+        let output = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
             status => return Err(RenderError::Surface(status)),
@@ -372,7 +411,7 @@ impl State {
         // Unjittered matrix for TAA reprojection; everything that renders
         // or reconstructs the scene uses the jittered one below.
         let view_proj_unjittered = proj * view_mat;
-        let jitter = self.post.next_jitter(self.config.width, self.config.height);
+        let jitter = self.scene.next_jitter(&self.config);
         let view_proj = jitter * view_proj_unjittered;
         let view_proj_array: [[f32; 4]; 4] = view_proj.to_cols_array_2d();
         self.frame_profile.camera_matrices_ms = section_start.elapsed().as_secs_f32() * 1000.0;
@@ -415,24 +454,9 @@ impl State {
         let eye_pos = self.camera.eye_position();
         let is_underwater = self.is_underwater;
 
-        // ── Sun-shadow voxel grid ─────────────────────────────────────────── //
-        // Streams changed chunk columns into the occupancy window (a few
-        // per frame, nearest first).
+        // ── Scene data streamed to the GPU ────────────────────────────────── //
         let section_start = Instant::now();
-        if render_world_scene {
-            let world = self.world.read();
-            self.shadow_grid.update(
-                &self.queue,
-                &world,
-                player_cx,
-                player_cz,
-                self.graphics.shadows,
-                self.graphics.water == WaterQuality::Realistic,
-            );
-            drop(world);
-            self.shadow_grid
-                .encode_distance_field(&self.queue, &mut encoder);
-        }
+        self.prepare_scene(&mut encoder, render_world_scene, player_cx, player_cz);
         self.frame_profile.shadow_grid_ms = section_start.elapsed().as_secs_f32() * 1000.0;
 
         // ── Upload uniforms ───────────────────────────────────────────────── //
@@ -447,7 +471,7 @@ impl State {
                 time,
                 sun_position: [sun_x, sun_y, sun_z],
                 is_underwater,
-                screen_size: [self.config.width as f32, self.config.height as f32],
+                screen_size: self.scene.render_size(&self.config).map(|v| v as f32),
                 water_level: SEA_LEVEL as f32 - 1.0,
                 water_quality: self.graphics.water.shader_value(),
                 moon_position,
@@ -458,11 +482,7 @@ impl State {
                 rain_factor: 0.0,
                 sky_visibility: self.sky_visibility,
                 menu_blur: if menu_visible { 1.0 } else { 0.0 },
-                fog_far: if self.game_options.fog {
-                    (minerust::render_distance() * minerust::CHUNK_SIZE) as f32
-                } else {
-                    0.0
-                },
+                fog_far: self.game_options.fog_far(),
                 reflection_distance: (minerust::render_distance() * minerust::CHUNK_SIZE) as f32
                     * if self.game_options.full_reflection_distance {
                         1.0
@@ -540,520 +560,68 @@ impl State {
         self.frame_profile.frame_preparation_ms =
             preparation_start.elapsed().as_secs_f32() * 1000.0;
 
-        // ── Sky color interpolation ──────────────────────────────────────── //
-        // Three anchor colors (day, sunset, night) are blended based on the
-        // sun's Y component so the sky transitions smoothly through the day.
-        let day_factor = sun_dir.y.max(0.0).min(1.0); // 1 at noon
-        let night_factor = (-sun_dir.y).max(0.0).min(1.0); // 1 at midnight
-        let sunset_factor = 1.0 - sun_dir.y.abs(); // 1 at horizon
-
-        let day_sky = (0.53, 0.81, 0.98); // light blue
-        let sunset_sky = (1.0, 0.5, 0.2); // orange
-        let night_sky = (0.001, 0.001, 0.005); // near-black
-
-        let sky_r: f32 = (day_sky.0 * day_factor
-            + sunset_sky.0 * sunset_factor * 0.5
-            + night_sky.0 * night_factor)
-            .min(1.0);
-        let sky_g: f32 = (day_sky.1 * day_factor
-            + sunset_sky.1 * sunset_factor * 0.5
-            + night_sky.1 * night_factor)
-            .min(1.0);
-        let sky_b: f32 = (day_sky.2 * day_factor
-            + sunset_sky.2 * sunset_factor * 0.5
-            + night_sky.2 * night_factor)
-            .min(1.0);
-
-        // ── Main camera GPU cull dispatch ─────────────────────────────────── //
-        // The indirect manager's compute shader reads the Hi-Z texture and
-        // frustum planes to populate per-chunk indirect draw arguments.
-        let frustum_planes_array = frustum_planes_to_array(&frustum_planes);
-        // A zero Hi-Z size makes the compute shader accept every
-        // frustum-visible subchunk. F4 uses this to distinguish temporal
-        // occlusion artifacts from a meshing-streaming backlog.
-        let hiz_size_f = if self.occlusion_culling_enabled && self.hiz_valid {
-            [self.hiz_size[0] as f32, self.hiz_size[1] as f32]
-        } else {
-            [0.0, 0.0]
-        };
-
-        self.indirect_manager.flush_slot_clears(&self.queue);
-        self.indirect_manager.dispatch_culling(
+        // ── World scene ───────────────────────────────────────────────────── //
+        // Everything from culling to the image on the swap chain; see
+        // `scene::desktop` and `scene::mobile`.
+        let outline_index_count = self.update_block_outline();
+        let scene_pass = self.encode_scene(
             &mut encoder,
-            &self.queue,
+            &view,
             timestamp_query_set.as_ref(),
-            0,
-            1,
-            &self.water_indirect_manager,
-            &view_proj,
-            &frustum_planes_array,
-            // The eye, not the feet: back-facing direction culling must use
-            // the point the image is actually rendered from.
-            eye_pos.into(),
-            hiz_size_f,
-            [self.config.width as f32, self.config.height as f32],
-            // Underwater, terrain beyond this range is already fully fogged.
-            if is_underwater > 0.5 {
-                minerust::UNDERWATER_RANGE
-            } else {
-                0.0
+            &super::scene::SceneFrame {
+                view_proj,
+                view_proj_unjittered,
+                inv_view_proj,
+                eye_pos,
+                sun_dir,
+                is_underwater,
+                frustum_planes: frustum_planes_to_array(&frustum_planes),
+                render_world_scene,
+                menu_visible,
+                menu_uses_world_background,
+                outline_index_count,
             },
         );
 
-        // ── Terrain depth prepass ─────────────────────────────────────────── //
-        // Depth only. The resolved depth lets the shadow mask trace one sun
-        // ray per visible pixel before any terrain is shaded, and the
-        // shading pass then runs with an `Equal` depth test (no overdraw).
-        {
-            let mut depth_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Terrain Depth Prepass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.normal_target,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_texture,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                // The "opaque" GPU interval spans prepass, depth resolve,
-                // shadow mask and shading, i.e. all opaque terrain work.
-                timestamp_writes: timestamp_query_set.as_ref().map(|query_set| {
-                    wgpu::RenderPassTimestampWrites {
-                        query_set,
-                        beginning_of_pass_write_index: Some(2),
-                        end_of_pass_write_index: Some(22),
-                    }
-                }),
-                ..Default::default()
-            });
-            depth_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-            depth_pass.set_bind_group(1, &self.terrain_quad_bind_group, &[]);
-            depth_pass.set_index_buffer(
-                self.indirect_manager.quad_index_buffer().slice(..),
-                wgpu::IndexFormat::Uint32,
-            );
-            self.draw_terrain_lists(
-                &mut depth_pass,
-                &self.terrain_depth_pipeline,
-                &self.terrain_depth_cutout_pipeline,
-            );
-        }
-
-        // ── Depth resolve + Hi-Z + shadow mask ────────────────────────────── //
-        // One pass reads every depth sample once and writes both the
-        // full-resolution nearest depth (shadow mask, god rays, water,
-        // composite) and the Hi-Z seed. Culling at the start of this frame
-        // read the previous pyramid; this one is consumed next frame.
-        if render_world_scene {
-            let mut depth_resolve_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Depth Resolve Compute Pass"),
-                timestamp_writes: timestamp_query_set.as_ref().map(|query_set| {
-                    wgpu::ComputePassTimestampWrites {
-                        query_set,
-                        beginning_of_pass_write_index: Some(4),
-                        end_of_pass_write_index: Some(5),
-                    }
-                }),
-            });
-            depth_resolve_pass.set_pipeline(&self.depth_resolve_pipeline);
-            depth_resolve_pass.set_bind_group(0, &self.depth_resolve_bind_group, &[]);
-            depth_resolve_pass.dispatch_workgroups(
-                self.hiz_size[0].div_ceil(16),
-                self.hiz_size[1].div_ceil(16),
-                1,
-            );
-            drop(depth_resolve_pass);
-
-            if self.occlusion_culling_enabled {
-                for i in 0..self.hiz_bind_groups.len() {
-                    let mut hiz_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("Hi-Z Generation Pass Level"),
-                        timestamp_writes: timestamp_query_set.as_ref().and_then(|query_set| {
-                            if i == 0 || i + 1 == self.hiz_bind_groups.len() {
-                                Some(wgpu::ComputePassTimestampWrites {
-                                    query_set,
-                                    beginning_of_pass_write_index: (i == 0).then_some(6),
-                                    end_of_pass_write_index: (i + 1 == self.hiz_bind_groups.len())
-                                        .then_some(7),
-                                })
-                            } else {
-                                None
-                            }
-                        }),
-                    });
-                    hiz_pass.set_pipeline(&self.hiz_pipeline);
-                    hiz_pass.set_bind_group(0, &self.hiz_bind_groups[i], &[]);
-                    let div = 1 << (i + 1);
-                    let mip_width = (self.hiz_size[0] / div).max(1);
-                    let mip_height = (self.hiz_size[1] / div).max(1);
-                    hiz_pass.dispatch_workgroups((mip_width + 15) / 16, (mip_height + 15) / 16, 1);
-                }
-                // A 1x1 base has no downsampling passes but still needs fresh
-                // timestamps; otherwise the HUD would reuse queries from old frames.
-                if self.hiz_bind_groups.is_empty() {
-                    write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 6, 7);
-                }
-                self.hiz_valid = true;
-            } else {
-                self.hiz_valid = false;
-                write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 6, 7);
-            }
-
-            self.shadow_mask.encode(
-                &mut encoder,
-                timestamp_query_set.as_ref().map(|query_set| (query_set, 23, 24)),
-            );
-            self.gi.encode(
-                &self.queue,
-                &mut encoder,
-                view_proj,
-                eye_pos,
-                timestamp_query_set.as_ref().map(|query_set| (query_set, 25, 26)),
-            );
-        } else {
-            self.hiz_valid = false;
-            write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 4, 5);
-            write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 6, 7);
-            write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 23, 24);
-            write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 25, 26);
-        }
-
-        // ── Opaque shading pass ───────────────────────────────────────────── //
-        // Renders: terrain (depth `Equal`, prepass depth) → remote player
-        // models → sky dome → sun/moon. Writes to the 4× MSAA color target
-        // which is resolved simultaneously into `ssr_color_view` (used by
-        // the water pass for reflections).
-        {
-            let mut opaque_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Opaque Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.msaa_texture_view,
-                    // Resolve MSAA into the SSR color target so the water
-                    // shader can sample the opaque scene for reflections
-                    // (copied below instead when anti-aliasing is off).
-                    resolve_target: (self.msaa_samples > 1).then_some(&self.ssr_color_view),
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        // Clear to the sky color computed above.
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: sky_r as f64,
-                            g: sky_g as f64,
-                            b: sky_b as f64,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_texture,
-                    depth_ops: Some(wgpu::Operations {
-                        // Terrain depth from the prepass; player models and
-                        // the sky still depth-test against it.
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: timestamp_query_set.as_ref().map(|query_set| {
-                    wgpu::RenderPassTimestampWrites {
-                        query_set,
-                        beginning_of_pass_write_index: Some(27),
-                        end_of_pass_write_index: Some(3),
-                    }
-                }),
-                ..Default::default()
-            });
-
-            // --- Terrain chunks (indirect) ---
-            // The GPU cull pass emits one draw per visible subchunk face
-            // direction (back-facing directions are skipped).
-            opaque_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-            opaque_pass.set_bind_group(1, &self.terrain_quad_bind_group, &[]);
-            opaque_pass.set_bind_group(2, self.shadow_mask.terrain_bind_group(), &[]);
-            opaque_pass.set_bind_group(3, self.gi.terrain_bind_group(), &[]);
-            // Indexed: 4 pulled vertices per quad via a shared index pattern.
-            opaque_pass.set_index_buffer(
-                self.indirect_manager.quad_index_buffer().slice(..),
-                wgpu::IndexFormat::Uint32,
-            );
-            self.draw_terrain_lists(
-                &mut opaque_pass,
-                &self.render_pipeline,
-                &self.cutout_pipeline,
-            );
-
-            // --- Remote player models ---
-            // Drawn with the terrain pipeline so lighting and fog stay
-            // consistent with the surrounding world geometry.
-            if self.player_model_num_indices > 0 {
-                if let (Some(vb), Some(ib)) = (
-                    &self.player_model_vertex_buffer,
-                    &self.player_model_index_buffer,
-                ) {
-                    opaque_pass.set_pipeline(&self.player_model_pipeline);
-                    opaque_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-                    opaque_pass.set_vertex_buffer(0, vb.slice(..));
-                    opaque_pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                    opaque_pass.draw_indexed(0..self.player_model_num_indices, 0, 0..1);
-                }
-            }
-
-            // --- Sky dome ---
-            // Drawn after all opaque geometry at depth 1.0 with LessEqual and
-            // no depth write: early-Z skips every pixel already covered by
-            // terrain, so the expensive sky shader only runs where sky shows.
-            opaque_pass.set_pipeline(&self.sky_pipeline);
-            opaque_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-            opaque_pass.set_vertex_buffer(0, self.sun_vertex_buffer.slice(..));
-            opaque_pass
-                .set_index_buffer(self.sun_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            opaque_pass.draw_indexed(0..6, 0, 0..1);
-
-            // --- Sun / moon billboard ---
-            // No depth write; depth test enabled so the disc is occluded by
-            // terrain on the horizon.
-            // Instance 0 is the sun, instance 1 the moon (sun.wgsl).
-            opaque_pass.set_pipeline(&self.sun_pipeline);
-            opaque_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-            opaque_pass.set_vertex_buffer(0, self.sun_vertex_buffer.slice(..));
-            opaque_pass
-                .set_index_buffer(self.sun_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            opaque_pass.draw_indexed(0..6, 0, 0..2);
-        }
-
-        self.copy_single_sample_color(&mut encoder, &self.ssr_color_view);
-
-        if render_world_scene {
-            // Volumetric light shafts at the chosen resolution, accumulated
-            // over frames and denoised there, then upsampled and added by
-            // the composite pass.
-            self.god_rays.encode(
-                &self.queue,
-                &mut encoder,
-                view_proj,
-                eye_pos,
-                timestamp_query_set.as_ref().map(|query_set| (query_set, 20, 21)),
-            );
-        }
-
-        // ── Block outline geometry ───────────────────────────────────────── //
-        // Rebuilt only when the targeted block or its exposed faces change;
-        // drawn at the end of the transparent pass so it shares that pass's
-        // MSAA resolve instead of paying for a second full-screen one.
-        // Mouse motion turns the camera between `update` and `render`, so
-        // re-run the (cheap, exact) raycast with the orientation this frame
-        // is drawn with: otherwise the outline trails the crosshair by a
-        // frame and lands on air while turning.
-        if self.game_state == GameState::Playing && self.mouse_captured {
-            let world = self.world.read();
-            self.highlighted_block = self
-                .camera
-                .raycast(&*world, 5.0)
-                .map(|hit| (hit.block[0], hit.block[1], hit.block[2]));
-        }
-        let outline_index_count = if self.game_state == GameState::Playing
-            && let Some((bx, by, bz)) = self.highlighted_block
-        {
-            let key = {
-                let world = self.world.read();
-                let block = world.get_block(bx, by, bz);
-                (bx, by, bz, block, outline_neighbors(&*world, bx, by, bz))
-            };
-            if self
-                .outline_mesh
-                .as_ref()
-                .is_none_or(|(cached, ..)| *cached != key)
-            {
-                let (vertices, indices) = build_block_outline(bx, by, bz, key.3, key.4);
-                self.outline_mesh = (!vertices.is_empty() && !indices.is_empty()).then(|| {
-                    let vb = self
-                        .device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("Block Outline VB"),
-                            contents: bytemuck::cast_slice(&vertices),
-                            usage: wgpu::BufferUsages::VERTEX,
-                        });
-                    let ib = self
-                        .device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("Block Outline IB"),
-                            contents: bytemuck::cast_slice(&indices),
-                            usage: wgpu::BufferUsages::INDEX,
-                        });
-                    (key, vb, ib, indices.len() as u32)
-                });
-            }
-            self.outline_mesh.as_ref().map_or(0, |(.., count)| *count)
-        } else {
-            0
-        };
-
-        // ── Transparent (water) pass ──────────────────────────────────────── //
-        // Loads (does not clear) the existing MSAA color and depth buffers so
-        // water is composited on top of the opaque scene.  Resolves into
-        // `scene_color_view` for the composite pass.
-        {
-            let mut transparent_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Transparent Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.msaa_texture_view,
-                    resolve_target: (self.msaa_samples > 1).then_some(&self.scene_color_view),
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load, // keep opaque scene color
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_texture,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load, // keep opaque depth for z-test
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: timestamp_query_set.as_ref().map(|query_set| {
-                    wgpu::RenderPassTimestampWrites {
-                        query_set,
-                        beginning_of_pass_write_index: Some(8),
-                        end_of_pass_write_index: Some(9),
-                    }
-                }),
-                ..Default::default()
-            });
-
-            // Water first (depth write), then glass (read-only depth) so far
-            // water cannot overwrite nearer panes as draw order changes.
-            for pipeline in [&self.water_pipeline, &self.glass_pipeline] {
-                transparent_pass.set_pipeline(pipeline);
-                transparent_pass.set_bind_group(0, &self.water_bind_group, &[]);
-                transparent_pass.set_bind_group(1, &self.water_quad_bind_group, &[]);
-                if self.supports_indirect_count {
-                    transparent_pass.multi_draw_indirect_count(
-                        self.water_indirect_manager.draw_commands(),
-                        0,
-                        self.water_indirect_manager.visible_count_buffer(),
-                        0,
-                        self.water_indirect_manager.active_count(),
-                    );
-                } else {
-                    transparent_pass.multi_draw_indirect(
-                        self.water_indirect_manager.draw_commands(),
-                        0,
-                        self.water_indirect_manager.active_count(),
-                    );
-                }
-            }
-
-            // --- Targeted block outline ---
-            // Depth-tested against the scene (no depth write), so hidden
-            // edges are rejected.
-            if outline_index_count > 0
-                && let Some((_, vb, ib, _)) = &self.outline_mesh
-            {
-                transparent_pass.set_pipeline(&self.outline_pipeline);
-                transparent_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-                transparent_pass.set_vertex_buffer(0, vb.slice(..));
-                transparent_pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                transparent_pass.draw_indexed(0..outline_index_count, 0, 0..1);
-            }
-        }
-
-        self.copy_single_sample_color(&mut encoder, &self.scene_color_view);
-
-        // ── TAA, bloom and auto exposure ───────────────────────────────── //
-        if render_world_scene {
-            self.post.encode(
-                &mut encoder,
-                &self.queue,
-                &super::post::PostFrame {
-                    view_proj: view_proj_unjittered,
-                    inv_view_proj_jittered: inv_view_proj,
-                    camera_pos: eye_pos,
-                    delta_time: self.frame_time_ms / 1000.0,
-                },
-                timestamp_query_set.as_ref(),
-            );
-        } else {
-            write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 16, 17);
-            write_empty_gpu_interval(&mut encoder, timestamp_query_set.as_ref(), 18, 19);
-        }
-
-        // ── Composite pass (post-processing blit) ─────────────────────────── //
-        // Reads from `scene_color_view` (the fully composited opaque + water
-        // scene) and writes the post-processed result directly to the
-        // swap-chain surface.  The composite shader handles underwater fog
-        // color grading, vignette, and similar full-screen effects.
-        {
-            let mut composite_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Composite Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view, // write directly to the swap-chain image
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None, // no depth test for a full-screen blit
-                timestamp_writes: timestamp_query_set.as_ref().map(|query_set| {
-                    wgpu::RenderPassTimestampWrites {
-                        query_set,
-                        beginning_of_pass_write_index: Some(10),
-                        end_of_pass_write_index: Some(11),
-                    }
-                }),
-                ..Default::default()
-            });
-
-            composite_pass.set_pipeline(&self.composite_pipeline);
-            let composite_bind_group = if menu_visible && !menu_uses_world_background {
-                &self.menu_composite_bind_group
-            } else {
-                &self.composite_bind_groups[self.post.output_index()]
-            };
-            composite_pass.set_bind_group(0, composite_bind_group, &[]);
-            composite_pass.draw(0..3, 0..1); // full-screen triangle
-        }
+        #[cfg(feature = "mobile")]
+        self.prepare_touch_controls();
+        // A phone's inventory panel fills the screen and shows the same slots.
+        let hotbar_visible = self.show_crosshair && !(minerust::MOBILE && self.inventory_open);
 
         // ── UI pass ───────────────────────────────────────────────────────── //
         // Draws the crosshair, coordinate debug overlay, and hotbar using the
         // same `crosshair_pipeline` (alpha-blended, no depth test).  All
         // elements are drawn directly onto the swap-chain surface on top of
         // the composited scene.
+        // On phones this continues the scene's pass: starting another one
+        // would copy the whole screen to memory and back.
+        let mut ui_pass = match scene_pass {
+            Some(pass) => pass,
+            None => encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("UI Pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load, // keep the composited scene
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: timestamp_query_set.as_ref().map(|query_set| {
+                        wgpu::RenderPassTimestampWrites {
+                            query_set,
+                            beginning_of_pass_write_index: Some(12),
+                            end_of_pass_write_index: Some(13),
+                        }
+                    }),
+                    ..Default::default()
+                })
+                .forget_lifetime(),
+        };
         {
-            let mut ui_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("UI Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load, // keep the composited scene
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: timestamp_query_set.as_ref().map(|query_set| {
-                    wgpu::RenderPassTimestampWrites {
-                        query_set,
-                        beginning_of_pass_write_index: Some(12),
-                        end_of_pass_write_index: Some(13),
-                    }
-                }),
-                ..Default::default()
-            });
-
             ui_pass.set_pipeline(&self.crosshair_pipeline);
             ui_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
 
@@ -1206,7 +774,7 @@ impl State {
                 }
 
                 // --- Hotbar ---
-                if self.show_crosshair {
+                if hotbar_visible {
                     if self.hotbar_dirty
                         || self.hotbar_vertex_buffer.is_none()
                         || self.last_hotbar_inventory_revision != self.inventory.revision()
@@ -1230,6 +798,9 @@ impl State {
                         }
                     }
                 }
+
+                #[cfg(feature = "mobile")]
+                self.touch.draw(&mut ui_pass);
             }
         }
 
@@ -1335,30 +906,14 @@ impl State {
                 .as_ref()
                 .expect("Progress bar index buffer should be initialized");
 
-            let mut progress_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Progress Bar Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                ..Default::default()
-            });
-            progress_pass.set_pipeline(&self.crosshair_pipeline);
-            progress_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-            progress_pass.set_vertex_buffer(0, progress_vb.slice(..));
-            progress_pass.set_index_buffer(progress_ib.slice(..), wgpu::IndexFormat::Uint32);
-            progress_pass.draw_indexed(0..12, 0, 0..1);
+            ui_pass.set_vertex_buffer(0, progress_vb.slice(..));
+            ui_pass.set_index_buffer(progress_ib.slice(..), wgpu::IndexFormat::Uint32);
+            ui_pass.draw_indexed(0..12, 0, 0..1);
         }
 
         // ── Menu overlay or remote player labels ──────────────────────────── //
         if menu_visible {
-            self.render_menu(&mut encoder, &view);
+            self.render_menu();
         } else {
             // Projects each remote player's world position into screen space
             // so the text pass can draw their name above their head.
@@ -1404,7 +959,7 @@ impl State {
                         gpu.water_ms,
                         gpu.taa_ms,
                         gpu.bloom_ms,
-                        self.god_rays.resolution().key(),
+                        self.scene.god_rays_label(),
                         gpu.god_rays_ms,
                         gpu.composite_ms,
                         gpu.ui_ms,
@@ -1456,6 +1011,28 @@ impl State {
                     Some(self.config.height as f32),
                 );
                 self.last_debug_text_update = std::time::Instant::now();
+            }
+
+            // ---- Small FPS counter of the mobile version ----
+            // Phones have no F3 key; hidden with the rest of the HUD.
+            let mobile_fps = minerust::MOBILE
+                && !menu_visible
+                && !self.show_debug_overlay
+                && self.show_crosshair;
+            if mobile_fps && self.last_debug_text_update.elapsed() >= Duration::from_millis(250) {
+                self.fps_buffer.set_text(
+                    &format!("FPS: {:.0}", self.current_fps),
+                    &self.ui_font.attrs(),
+                    Shaping::Advanced,
+                    None,
+                );
+                self.fps_buffer.set_size(
+                    Some(self.config.width as f32),
+                    Some(self.config.height as f32),
+                );
+                self.fps_buffer
+                    .shape_until_scroll(&mut self.font_system, false);
+                self.last_debug_text_update = Instant::now();
             }
 
             // ---- Hotbar slot label (in-game only, updated on slot change) ----
@@ -1529,6 +1106,31 @@ impl State {
             // Each `TextArea` pairs a `glyphon::Buffer` with its screen
             // position, clipping bounds, and default color.
             let mut text_areas = Vec::with_capacity(4);
+
+            if mobile_fps {
+                let height = self.config.height as f32;
+                let scale = height / 1080.0;
+                // A dark copy underneath keeps it readable against the sky.
+                for (offset, color) in [
+                    (3.0 * scale, Color::rgba(0, 0, 0, 190)),
+                    (0.0, Color::rgb(255, 255, 255)),
+                ] {
+                    text_areas.push(TextArea {
+                        buffer: &self.fps_buffer,
+                        left: height * 0.08 + offset,
+                        top: height * 0.04 + offset,
+                        scale,
+                        bounds: TextBounds {
+                            left: 0,
+                            top: 0,
+                            right: self.config.width as i32,
+                            bottom: self.config.height as i32,
+                        },
+                        default_color: color,
+                        custom_glyphs: &[],
+                    });
+                }
+            }
 
             if !menu_visible && self.show_debug_overlay {
                 text_areas.push(TextArea {
@@ -1690,9 +1292,9 @@ impl State {
                         let (x, y, width, height) = layout.slot_rect(slot);
                         text_areas.push(TextArea {
                             buffer,
-                            left: x + width - 24.0,
-                            top: y + height - 25.0,
-                            scale: 1.0,
+                            left: x + width - 24.0 * layout.scale,
+                            top: y + height - 25.0 * layout.scale,
+                            scale: layout.scale,
                             bounds: TextBounds {
                                 left: x as i32,
                                 top: y as i32,
@@ -1705,7 +1307,7 @@ impl State {
                     }
                 }
 
-                if self.show_crosshair {
+                if hotbar_visible {
                     while self.hotbar_count_buffers.len() < 9 {
                         self.hotbar_count_buffers.push(glyphon::Buffer::new(
                             &mut self.font_system,
@@ -1815,27 +1417,35 @@ impl State {
                     RenderError::Text
                 })?;
 
-            // Render all glyphs in a single pass on top of everything else.
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Text Render Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                timestamp_writes: timestamp_query_set.as_ref().map(|query_set| {
-                    wgpu::RenderPassTimestampWrites {
-                        query_set,
-                        beginning_of_pass_write_index: Some(14),
-                        end_of_pass_write_index: Some(15),
-                    }
-                }),
-                ..Default::default()
-            });
+            // All glyphs go on top of everything else, in the HUD's pass if
+            // passes are not timed separately.
+            let mut pass = if timestamp_query_set.is_none() {
+                ui_pass
+            } else {
+                drop(ui_pass);
+                encoder
+                    .begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("Text Render Pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            resolve_target: None,
+                            depth_slice: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        timestamp_writes: timestamp_query_set.as_ref().map(|query_set| {
+                            wgpu::RenderPassTimestampWrites {
+                                query_set,
+                                beginning_of_pass_write_index: Some(14),
+                                end_of_pass_write_index: Some(15),
+                            }
+                        }),
+                        ..Default::default()
+                    })
+                    .forget_lifetime()
+            };
             self.text_renderer
                 .render(&self.text_atlas, &self.viewport, &mut pass)
                 .map_err(|e| {
@@ -1955,64 +1565,6 @@ impl State {
         Ok(())
     }
 
-    /// Draws the GPU-culled terrain lists: fully opaque blocks with
-    /// `opaque`, then alpha-tested ones with `cutout`. Bind groups and the
-    /// quad index buffer must already be set.
-    fn draw_terrain_lists(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        opaque: &wgpu::RenderPipeline,
-        cutout: &wgpu::RenderPipeline,
-    ) {
-        for (pipeline, commands, count, max_count) in [
-            (
-                opaque,
-                self.indirect_manager.draw_commands(),
-                self.indirect_manager.visible_count_buffer(),
-                self.indirect_manager.max_terrain_draws(),
-            ),
-            (
-                cutout,
-                self.indirect_manager.cutout_draw_commands(),
-                self.indirect_manager.cutout_count_buffer(),
-                self.indirect_manager.max_cutout_draws(),
-            ),
-        ] {
-            if max_count == 0 {
-                continue;
-            }
-            pass.set_pipeline(pipeline);
-            if self.supports_indirect_count {
-                pass.multi_draw_indexed_indirect_count(commands, 0, count, 0, max_count);
-            } else {
-                // Unused entries were cleared to zero-index draws.
-                pass.multi_draw_indexed_indirect(commands, 0, max_count);
-            }
-        }
-    }
-
-    /// Updates the main-menu labels and the optional server-address input.
-    /// With anti-aliasing off the main color target has a single sample and
-    /// cannot be resolved; copy it to where a resolve would have written.
-    fn copy_single_sample_color(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
-    ) {
-        if self.msaa_samples > 1 {
-            return;
-        }
-        encoder.copy_texture_to_texture(
-            self.msaa_texture_view.texture().as_image_copy(),
-            target.texture().as_image_copy(),
-            wgpu::Extent3d {
-                width: self.config.width,
-                height: self.config.height,
-                depth_or_array_layers: 1,
-            },
-        );
-    }
-
     /// Returns true when every input that affects the shaped menu text still
     /// matches the buffers built on the previous menu frame.
     fn menu_text_unchanged(&self) -> bool {
@@ -2020,8 +1572,8 @@ impl State {
             return false;
         };
         let aa = self.graphics.anti_aliasing;
-        let aa_active = aa.sample_count() == self.msaa_samples
-            && (aa == super::graphics::AntiAliasing::Taa) == self.post.taa_enabled();
+        let aa_active = aa.sample_count() == self.scene.sample_count()
+            && (aa == super::graphics::AntiAliasing::Taa) == self.scene.taa_enabled();
         sig.width == self.config.width
             && sig.height == self.config.height
             && sig.screen == self.menu_state.screen
@@ -2037,7 +1589,7 @@ impl State {
             && sig.water == self.graphics.water
             && sig.anti_aliasing == aa
             && sig.aa_active == aa_active
-            && sig.msaa_samples == self.msaa_samples
+            && sig.msaa_samples == self.scene.sample_count()
             && sig.shadows == self.graphics.shadows
             && sig.fog == self.game_options.fog
             && sig.full_reflection_distance == self.game_options.full_reflection_distance
@@ -2100,8 +1652,8 @@ impl State {
                 Some(MenuAction::ToggleWater) => self.graphics.water.menu_label().to_string(),
                 Some(MenuAction::CycleAntiAliasing) => {
                     let aa = self.graphics.anti_aliasing;
-                    let active = aa.sample_count() == self.msaa_samples
-                        && (aa == super::graphics::AntiAliasing::Taa) == self.post.taa_enabled();
+                    let active = aa.sample_count() == self.scene.sample_count()
+                        && (aa == super::graphics::AntiAliasing::Taa) == self.scene.taa_enabled();
                     if active {
                         aa.menu_label().to_string()
                     } else {
@@ -2155,8 +1707,8 @@ impl State {
             }
         }
         let aa = self.graphics.anti_aliasing;
-        let aa_active = aa.sample_count() == self.msaa_samples
-            && (aa == super::graphics::AntiAliasing::Taa) == self.post.taa_enabled();
+        let aa_active = aa.sample_count() == self.scene.sample_count()
+            && (aa == super::graphics::AntiAliasing::Taa) == self.scene.taa_enabled();
         self.menu_text_signature = Some(MenuTextSignature {
             width: self.config.width,
             height: self.config.height,
@@ -2173,7 +1725,7 @@ impl State {
             water: self.graphics.water,
             anti_aliasing: aa,
             aa_active,
-            msaa_samples: self.msaa_samples,
+            msaa_samples: self.scene.sample_count(),
             shadows: self.graphics.shadows,
             fog: self.game_options.fog,
             full_reflection_distance: self.game_options.full_reflection_distance,
@@ -2182,7 +1734,7 @@ impl State {
     }
 
     /// Menu blur is applied in the composite shader; menu labels are drawn in the text pass.
-    pub fn render_menu(&mut self, _encoder: &mut wgpu::CommandEncoder, _view: &wgpu::TextureView) {}
+    pub fn render_menu(&mut self) {}
 
     /// Projects remote player world positions into screen space for name-tag
     /// rendering.

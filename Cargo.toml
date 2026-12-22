@@ -18,13 +18,34 @@ inherits = "release"
 lto = "fat"
 debug = false
 
+# Library inside the Android app (android/README.md): optimized like `release`,
+# without debug info.
+[profile.android]
+inherits = "release"
+debug = false
+strip = "debuginfo"
+
+# The Android app's native library, an example target because it needs exactly
+# the game's own dependencies.
+[[example]]
+name = "minerust_android"
+path = "android/native/lib.rs"
+crate-type = ["cdylib"]
+required-features = ["mobile"]
+
+[features]
+# The light renderer for phones and its smaller render distance (see
+# src/app/scene/mobile.rs). The Android build (android/) always enables it; on
+# a PC it is only useful for testing.
+mobile = []
+
 [dependencies]
 directories = "6.0.0"
 wgpu = "30.0.1"
 winit = { version = "0.30.13", features = ["serde"] }
 inventory = "0.3.22"
 pollster = "1.0.1"
-bytemuck = { version = "1.25.0", features = ["derive"] }
+bytemuck = { version = "1.25.0" , features = ["derive"] }
 glam = { version = "0.33.6", features = ["bytemuck", "serde"] }
 jiff = "1.1.1"
 glyphon = "0.12.0"
@@ -51,4 +72,8 @@ toml = "0.8"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { version = "0.30.13", features = ["android-native-activity"] }
 libc = "0.2"
