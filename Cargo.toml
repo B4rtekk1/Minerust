@@ -46,7 +46,7 @@ winit = { version = "0.30.13", features = ["serde"] }
 inventory = "0.3.22"
 pollster = "1.0.1"
 bytemuck = { version = "1.25.0" , features = ["derive"] }
-glam = { version = "0.33.6", features = ["bytemuck", "serde"] }
+glam = { version = "0.34.4", features = ["bytemuck", "serde"] }
 jiff = "1.1.1"
 glyphon = "0.12.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "tga"] }
